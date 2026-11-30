@@ -257,9 +257,12 @@ struct Vectorized<float> {
       const __m256 cdf = _mm256_add_ps(one, _mm256_mul_ps(z, p));
       return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), cdf);
     }
+    // erf() answers on the operand, so the x/sqrt(2) scaling has to be the
+    // vector handed over -- evaluating erf(x) here would put every lane that
+    // shares a vector with the tail on the wrong curve.
     return _mm256_mul_ps(
         _mm256_mul_ps(_mm256_set1_ps(0.5f), x),
-        _mm256_add_ps(one, erf().values));
+        _mm256_add_ps(one, Vectorized<float>(z).erf().values));
   }
   Vectorized<float> erfc() const {
     return tensorplay::tpsleef::erfc(values);
