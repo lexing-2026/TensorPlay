@@ -237,6 +237,32 @@ class TestPointwiseOps(unittest.TestCase):
         for a, b in zip(y.tolist(), expected):
             self.assertAlmostEqual(a, b, places=5)
 
+    def test_activation_ops_gelu_mixed_range(self):
+        # The CPU f32 GELU runs a polynomial on |x| <= sqrt(2) * 1.5 and falls
+        # back to erf outside that window.  A fallback that evaluates erf on
+        # the raw operand still passes all-inside and all-outside vectors and
+        # any short tail, so these samples interleave both sides inside a
+        # single vector and end on an odd length.
+        values = [
+            -3.0, 2.5, -2.2, 2.2, -2.12, 2.12, -1.5, 1.5,
+            -1.19, 1.19, -0.5, 0.5, 0.0, 3.0, -0.001, 0.001, 1.0,
+        ]
+
+        def gelu_ref(v):
+            return 0.5 * v * (1.0 + math.erf(v / math.sqrt(2.0)))
+
+        x = tp.tensor(values, dtype=tp.float32)
+        for got, v in zip(x.gelu().tolist(), values):
+            self.assertAlmostEqual(got, gelu_ref(v), places=5)
+
+        wide_values = [values[i % len(values)] for i in range(1024)]
+        wide = tp.tensor(wide_values, dtype=tp.float32)
+        worst = max(
+            abs(got - gelu_ref(v))
+            for got, v in zip(wide.gelu().tolist(), wide_values)
+        )
+        self.assertLess(worst, 1e-5)
+
     def test_clamp_reduced_precision(self):
         # Every value and bound below is exact in both reduced widths, so a
         # wrong result cannot hide inside a rounding allowance: the width only
