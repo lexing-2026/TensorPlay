@@ -639,7 +639,11 @@ Tensor unary_float_op_kernel(const Tensor& self, Func func,
                  if (vec_op != vecunary::VOp::None) {
                      const int uop = static_cast<int>(vec_op);
                      const int udt = static_cast<int>(DType::Float32);
-                     parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
+                     // Drawn ranges, not an even split: a 1M element walk is
+                     // answered in ~10us per range, so a thread that loses its
+                     // core to the copy the previous op left running would
+                     // otherwise hold up the whole call at the join.
+                     parallel_for_balanced(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) {
                          if (!unary_vec_stub(DeviceType::CPU, src, dst, begin,
                                              end, uop, vec_prm.p0, vec_prm.p1,
                                              vec_prm.p2, udt)) {
@@ -652,7 +656,7 @@ Tensor unary_float_op_kernel(const Tensor& self, Func func,
                  }
 #endif
                  if (vec_ok) {
-                     parallel_for(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) { \
+                     parallel_for_balanced(0, n, kUnaryGrain, [&](int64_t begin, int64_t end) { \
                      vecunary::run_f32(vec_op, vec_prm, src, dst, begin, end);
                      });
                      break;
