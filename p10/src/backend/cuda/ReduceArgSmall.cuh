@@ -22,7 +22,7 @@ small_arg_reduce_kernel(
         key = ops.reduce(key, input[i], i);
     }
     for (int offset = reduction::kWarpSize / 2; offset > 0; offset >>= 1) {
-        key = ops.combine(key, reduction::reduce_warp_shuffle_down(key, 0xffffffffu, offset));
+        key = ops.combine(key, reduction::reduce_warp_shuffle_down(key, TP_WARP_MASK, offset));
     }
     __shared__ Key warp_key[kWarps];
     if ((threadIdx.x & (reduction::kWarpSize - 1)) == 0) {
@@ -33,7 +33,7 @@ small_arg_reduce_kernel(
         Key value = threadIdx.x < kWarps ? warp_key[threadIdx.x] : identity;
         for (int offset = reduction::kWarpSize / 2; offset > 0; offset >>= 1) {
             value = ops.combine(value,
-                reduction::reduce_warp_shuffle_down(value, 0xffffffffu, offset));
+                reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
         }
         if (threadIdx.x == 0) *output = ops.project(value);
     }

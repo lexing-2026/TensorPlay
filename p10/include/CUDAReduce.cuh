@@ -28,7 +28,7 @@ namespace tensorplay {
 namespace cuda {
 namespace reduction {
 
-constexpr int kWarpSize = 32;
+constexpr int kWarpSize = TP_WARP_SIZE;
 constexpr int kInlineReduceDims = 64;
 constexpr int kMaxReduceThreads = 512;
 constexpr int kDefaultValuesPerThread = 4;
@@ -867,7 +867,7 @@ __device__ __forceinline__ AccT block_x_reduce(
         config.block_width > kWarpSize ? kWarpSize : config.block_width;
     for (int offset = row_width / 2; offset > 0; offset >>= 1) {
         value = ops.combine(value,
-            reduce_warp_shuffle_down(value, 0xffffffffu, offset));
+            reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
     }
     return value;
 }
@@ -923,7 +923,7 @@ __device__ __forceinline__ std::array<AccT, OutputVecSize> block_x_reduce_vec(
         #pragma unroll
         for (int j = 0; j < OutputVecSize; ++j) {
             value[j] = ops.combine(value[j],
-                reduce_warp_shuffle_down(value[j], 0xffffffffu, offset));
+                reduce_warp_shuffle_down(value[j], TP_WARP_MASK, offset));
         }
     }
     return value;
@@ -1490,7 +1490,7 @@ simple_row_reduce_kernel(
         }
     }
     for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
-        acc = ops.combine(acc, reduce_warp_shuffle_down(acc, 0xffffffffu, offset));
+        acc = ops.combine(acc, reduce_warp_shuffle_down(acc, TP_WARP_MASK, offset));
     }
     if (threadIdx.x == 0) {
         output[row * out_stride] = ops.project(acc);
@@ -1533,7 +1533,7 @@ flat_reduce_kernel(int64_t numel, const InputT* __restrict__ input,
         }
     }
     for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
-        acc = ops.combine(acc, reduce_warp_shuffle_down(acc, 0xffffffffu, offset));
+        acc = ops.combine(acc, reduce_warp_shuffle_down(acc, TP_WARP_MASK, offset));
     }
     // Warp accumulators may be element types that carry a default state,
     // which shared memory cannot construct.  Keep raw aligned storage and let
@@ -1549,7 +1549,7 @@ flat_reduce_kernel(int64_t numel, const InputT* __restrict__ input,
         // serves a block that launches fewer warps than the array holds.
         AccT value = warp_acc[threadIdx.x];
         for (int offset = kFlatReduceWarps / 2; offset > 0; offset >>= 1) {
-            value = ops.combine(value, reduce_warp_shuffle_down(value, 0xffffffffu, offset));
+            value = ops.combine(value, reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
         }
         if (threadIdx.x == 0) output[0] = ops.project(value);
     }

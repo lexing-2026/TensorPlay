@@ -21,7 +21,7 @@ namespace {
 __global__ void csr_count_rows_kernel(int64_t nnz, const int64_t* row_coords,
                                       int64_t* counts) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < nnz) atomicAdd(reinterpret_cast<unsigned long long*>(
+    if (i < nnz) tp_atomic_add64(reinterpret_cast<unsigned long long*>(
                                counts + row_coords[i]),
                            1ull);
 }

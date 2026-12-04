@@ -27,7 +27,7 @@ Fn resolve_symbol(const char* name) {
         return reinterpret_cast<Fn>(symbol);
     }
 #else
-#if defined(USE_METAX)
+#if defined(USE_METAX) || defined(USE_COREX)
     // The compatibility runtime ships the first-generation query: a plain
     // three-argument call with no status out-parameter, where a successful
     // return already means the symbol was found.

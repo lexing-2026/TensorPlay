@@ -24,6 +24,106 @@ __host__ __device__ inline bool tp_at_isnan(T v) {
 template <typename T>
 struct AtomicFPOp;
 
+#if defined(USE_COREX)
+// The Iluvatar toolchain lowers the native 64-bit compare-and-swap to an
+// atom instruction its assembler cannot place, so a 64-bit RMW is carried by
+// a 32-bit exchange over a single device-wide mutex.  The 32-bit exchange is
+// the primitive the ISA does provide.  The mutex has internal linkage: a
+// header is compiled into one object per translation unit, and kernels from
+// one object run in sequence on a stream, so a per-unit mutex is enough.
+__device__ static int tp_atomic64_mutex = 1;
+
+__device__ __forceinline__ unsigned long long tp_atomic_cas64(
+    unsigned long long* address,
+    unsigned long long assumed,
+    unsigned long long newval) {
+  volatile unsigned long long* slot =
+      reinterpret_cast<volatile unsigned long long*>(address);
+  unsigned long long old = 0;
+  int waiting = 1;
+  while (waiting) {
+    if (atomicExch(&tp_atomic64_mutex, 0)) {
+      waiting = 0;
+      old = *slot;
+      if (old == assumed) {
+        *slot = newval;
+      }
+      atomicExch(&tp_atomic64_mutex, 1);
+    }
+  }
+  return old;
+}
+#else
+__device__ __forceinline__ unsigned long long tp_atomic_cas64(
+    unsigned long long* address,
+    unsigned long long assumed,
+    unsigned long long newval) {
+  return atomicCAS(address, assumed, newval);
+}
+#endif
+
+// A 64-bit add with the low and high 32-bit halves each updated atomically and
+// the carry folded into the high half.  A sum of two such adds is order
+// independent, so the carried total is exact even though no single 64-bit
+// instruction exists.  Returns the pre-add value; the caller uses it as a
+// slot cursor, where the low half alone is unique for the present sizes.
+__device__ __forceinline__ unsigned long long tp_atomic_add64(
+    unsigned long long* address,
+    unsigned long long val) {
+#if defined(USE_COREX)
+  uint2* halves = reinterpret_cast<uint2*>(address);
+  const unsigned int lo = static_cast<unsigned int>(val);
+  const unsigned int hi = static_cast<unsigned int>(val >> 32);
+  const unsigned int old_lo = atomicAdd(&halves->x, lo);
+  if (old_lo + lo < old_lo) {
+    atomicAdd(&halves->y, 1u);
+  }
+  const unsigned int old_hi = atomicAdd(&halves->y, hi);
+  return (static_cast<unsigned long long>(old_hi) << 32) | old_lo;
+#else
+  return atomicAdd(address, val);
+#endif
+}
+
+// 64-bit maximum/minimum over the unsigned bit pattern, the same ordering the
+// two's-complement signed values carry.  The Iluvatar path rides the 64-bit
+// compare-and-swap emulation; elsewhere the native intrinsic serves.
+__device__ __forceinline__ unsigned long long tp_atomic_max64(
+    unsigned long long* address,
+    unsigned long long val) {
+#if defined(USE_COREX)
+  unsigned long long old = *address;
+  for (;;) {
+    const unsigned long long next = val > old ? val : old;
+    const unsigned long long prev = tp_atomic_cas64(address, old, next);
+    if (prev == old) {
+      return old;
+    }
+    old = prev;
+  }
+#else
+  return atomicMax(address, val);
+#endif
+}
+
+__device__ __forceinline__ unsigned long long tp_atomic_min64(
+    unsigned long long* address,
+    unsigned long long val) {
+#if defined(USE_COREX)
+  unsigned long long old = *address;
+  for (;;) {
+    const unsigned long long next = val < old ? val : old;
+    const unsigned long long prev = tp_atomic_cas64(address, old, next);
+    if (prev == old) {
+      return old;
+    }
+    old = prev;
+  }
+#else
+  return atomicMin(address, val);
+#endif
+}
+
 template <>
 struct AtomicFPOp<tensorplay::Half> {
   template <typename func_t>
@@ -89,7 +189,7 @@ struct AtomicFPOp<double> {
 
     do {
       assumed = old;
-      old = atomicCAS(address_as_ull, assumed, func(val, assumed));
+      old = tp_atomic_cas64(address_as_ull, assumed, func(val, assumed));
       // Note: uses integer comparison to avoid hang in case of NaN (since NaN
       // != NaN)
     } while (assumed != old);
@@ -176,7 +276,7 @@ struct AtomicFPOp<double> {
       do {                                                                     \
         assumed = old;                                                         \
         newval = static_cast<uint64_t>(func(val, static_cast<T>(old)));        \
-        old = atomicCAS(address_as_ui, assumed, newval);                       \
+        old = tp_atomic_cas64(address_as_ui, assumed, newval);                 \
       } while (assumed != old);                                                \
     }                                                                          \
   };
@@ -218,8 +318,13 @@ inline __device__ void gpuAtomicAdd(uint32_t* address, uint32_t val) {
 }
 
 inline __device__ void gpuAtomicAdd(uint64_t* address, uint64_t val) {
+#if defined(USE_COREX)
+  tp_atomic_add64(reinterpret_cast<unsigned long long*>(address),
+                  static_cast<unsigned long long>(val));
+#else
   AtomicAddIntegerImpl<uint64_t, sizeof(uint64_t)>()(
       address, val, [](uint64_t a, uint64_t b) { return a + b; });
+#endif
 }
 
 inline __device__ int32_t gpuAtomicAdd(int32_t* address, int32_t val) {
@@ -227,12 +332,17 @@ inline __device__ int32_t gpuAtomicAdd(int32_t* address, int32_t val) {
 }
 
 inline __device__ void gpuAtomicAdd(int64_t* address, int64_t val) {
+#if defined(USE_COREX)
+  tp_atomic_add64(reinterpret_cast<unsigned long long*>(address),
+                  static_cast<unsigned long long>(val));
+#else
   static_assert(
       sizeof(unsigned long long int) == sizeof(int64_t),
       "bitwidth change is not allowed");
   atomicAdd(
       reinterpret_cast<unsigned long long int*>(address),
       static_cast<unsigned long long int>(val));
+#endif
 }
 
 inline __device__ tensorplay::Half gpuAtomicAdd(tensorplay::Half* address, tensorplay::Half val) {
@@ -259,7 +369,7 @@ inline __device__ tensorplay::BFloat16 gpuAtomicAdd(
 
 
 inline __device__ double gpuAtomicAdd(double* address, double val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600)
+#if defined(USE_COREX) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600))
   // Device levels below sm_60 have no double atomicAdd; use a CAS loop over
   // the bit pattern. The global fallback at the bottom of this header cannot
   // serve here: it is declared after this definition, and a non-template

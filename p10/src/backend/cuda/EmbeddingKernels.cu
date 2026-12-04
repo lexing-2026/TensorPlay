@@ -431,7 +431,7 @@ __global__ void embedding_count_indices_kernel(
   const int64_t index = static_cast<int64_t>(indices[i]);
   assert(index >= 0 && index < num_weights);
   if (index != padding_idx) {
-    atomicAdd(reinterpret_cast<unsigned long long*>(counts + index), 1ULL);
+    tp_atomic_add64(reinterpret_cast<unsigned long long*>(counts + index), 1ULL);
   }
 }
 

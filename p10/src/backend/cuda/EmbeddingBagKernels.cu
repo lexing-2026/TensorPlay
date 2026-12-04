@@ -32,7 +32,7 @@ namespace {
 
 enum BagMode : int64_t { kBagSum = 0, kBagMean = 1, kBagMax = 2 };
 
-constexpr int kWarp = 32;
+constexpr int kWarp = TP_WARP_SIZE;
 // Mask value for the warp-sync builtins: the lanes of the hardware wave the
 // block covers.  A block of 256 threads fills whole waves on either width, so
 // the mask names every lane of them; the 32-thread reduction rows inside the
@@ -231,7 +231,7 @@ __global__ void bag_counts_kernel(const IndexT* __restrict__ indices,
   const int64_t r = static_cast<int64_t>(indices[i]);
   assert(r >= 0 && r < num_weights);
   if (r == padding_idx) return;
-  atomicAdd(reinterpret_cast<unsigned long long*>(counts + r), 1ULL);
+  tp_atomic_add64(reinterpret_cast<unsigned long long*>(counts + r), 1ULL);
   (void)num_weights;
 }
 

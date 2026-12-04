@@ -253,7 +253,7 @@ __global__ void median_dim_first_match_kernel(
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < d_size; i += stride) {
         if (same_ordered_value(input[base + i * inner], selected)) {
-            atomicMin(slot, static_cast<unsigned long long>(i));
+            tp_atomic_min64(slot, static_cast<unsigned long long>(i));
         }
     }
 }
@@ -1639,7 +1639,7 @@ __global__ void histc_shared_kernel(const InT* input, int64_t n, ComputeT lo,
 
     for (int i = threadIdx.x; i < bins; i += blockDim.x) {
         const CountT v = local[i];
-        if (v != CountT(0)) atomicAdd(counts + i, static_cast<unsigned long long>(v));
+        if (v != CountT(0)) tp_atomic_add64(counts + i, static_cast<unsigned long long>(v));
     }
 }
 
@@ -1653,7 +1653,7 @@ __global__ void histc_count_kernel(const InT* input, int64_t n, ComputeT lo,
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += stride) {
         const int b = histc_bin(static_cast<ComputeT>(input[i]), lo, hi, bins);
-        if (b >= 0) atomicAdd(counts + b, 1ull);
+        if (b >= 0) tp_atomic_add64(counts + b, 1ull);
     }
 }
 

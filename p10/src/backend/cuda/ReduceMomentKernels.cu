@@ -42,7 +42,7 @@ __global__ void welford_full_float_kernel(
     }
     FloatMoment value = ops.combine(even, odd);
     for (int offset = warp_size / 2; offset > 0; offset /= 2) {
-        value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, 0xffffffffu, offset));
+        value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
     }
     if (blockDim.x > warp_size) {
         if (lane == 0) warp_moments[warp] = value;
@@ -50,7 +50,7 @@ __global__ void welford_full_float_kernel(
         if (warp != 0) return;
         value = lane < blockDim.x / warp_size ? warp_moments[lane] : FloatMoment{};
         for (int offset = warp_size / 2; offset > 0; offset /= 2) {
-            value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, 0xffffffffu, offset));
+            value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
         }
     }
     if (threadIdx.x == 0) {
@@ -105,7 +105,7 @@ __global__ void welford_rows_float_kernel(
         value = ops.reduce(value, values[i], i);
     }
     for (int offset = warp_size / 2; offset > 0; offset /= 2) {
-        value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, 0xffffffffu, offset));
+        value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
     }
     if (blockDim.x > warp_size) {
         if (lane == 0) warp_moments[warp] = value;
@@ -113,7 +113,7 @@ __global__ void welford_rows_float_kernel(
         if (warp != 0) return;
         value = lane < static_cast<int>(blockDim.x / warp_size) ? warp_moments[lane] : FloatMoment{};
         for (int offset = warp_size / 2; offset > 0; offset /= 2) {
-            value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, 0xffffffffu, offset));
+            value = ops.combine(value, reduction::reduce_warp_shuffle_down(value, TP_WARP_MASK, offset));
         }
     }
     if (threadIdx.x == 0) {
