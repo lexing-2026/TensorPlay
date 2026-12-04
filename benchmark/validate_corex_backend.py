@@ -11,12 +11,11 @@ needed on the Iluvatar host:
 
 Three groups are covered:
 
-* forward numeric consistency across fp32, fp16, bf16 and the integer path,
-  including conv2d / conv3d and the fused attention kernel against a composed
-  math path;
-* backward gradients against a float64 finite-difference reference;
-* the quantized fallback, where the quantization kernels themselves have no
-  device implementation and run on the host.
+* forward numeric consistency across fp32, fp16, bf16 and integer tensors,
+  including conv2d, conv3d and scaled dot-product attention;
+* backward gradients against analytic and finite-difference references;
+* volumetric grid sampling with strided inputs, including both gradients;
+* quantized round-trip and matrix multiplication.
 
 The device reports ``__CUDA_ARCH__ < 600``, so the reduction and atomic paths
 take the low-architecture fallbacks: 64-bit atomics are carried by a 32-bit
@@ -114,38 +113,42 @@ class Report:
         verdict = "ok" if ok else "FAIL"
         print(f"{name:<26} {err:>10.3e}  tol {tol:<9.1e} {verdict:<5} {note}")
 
-    def note(self, name: str, text: str) -> None:
-        print(f"{name:<26} {'-':>10}  {'':<13} {'skip':<5} {text}")
+    def error(self, name: str, exc: Exception) -> None:
+        self.failures += 1
+        print(f"{name:<26} {'FAIL':>10}  {type(exc).__name__}: {exc}")
 
 
 def forward(report: Report, dev: str) -> None:
     print("\n== forward numeric consistency (device vs CPU float64) ==")
     rng = np.random.RandomState(0)
 
-    x_np = rng.randn(1 << 20).astype(np.float64)
-    y_np = rng.randn(1 << 20).astype(np.float64)
+    x_np = rng.randn(1 << 20).astype(np.float32).astype(np.float64)
+    y_np = rng.randn(1 << 20).astype(np.float32).astype(np.float64)
+    def f32(array):
+        return tp.tensor(array, device=dev, dtype=tp.float32)
+
     cases = [
-        ("add", lambda: tp.tensor(x_np, device=dev) + tp.tensor(y_np, device=dev),
+        ("add", lambda: f32(x_np) + f32(y_np),
          lambda: x_np + y_np, tp.float32),
-        ("mul", lambda: tp.tensor(x_np, device=dev) * tp.tensor(y_np, device=dev),
+        ("mul", lambda: f32(x_np) * f32(y_np),
          lambda: x_np * y_np, tp.float32),
-        ("exp", lambda: tp.tensor(x_np * 0.1, device=dev).exp(),
+        ("exp", lambda: f32(x_np * 0.1).exp(),
          lambda: np.exp(x_np * 0.1), tp.float32),
-        ("tanh", lambda: tp.tensor(x_np, device=dev).tanh(),
+        ("tanh", lambda: f32(x_np).tanh(),
          lambda: np.tanh(x_np), tp.float32),
-        ("sigmoid", lambda: tp.tensor(x_np, device=dev).sigmoid(),
+        ("sigmoid", lambda: f32(x_np).sigmoid(),
          lambda: 1.0 / (1.0 + np.exp(-x_np)), tp.float32),
-        ("relu", lambda: tp.tensor(x_np, device=dev).relu(),
+        ("relu", lambda: f32(x_np).relu(),
          lambda: np.maximum(x_np, 0.0), tp.float32),
-        ("sum", lambda: tp.tensor(x_np, device=dev).sum(),
+        ("sum", lambda: f32(x_np).sum(),
          lambda: np.array(x_np.sum()), tp.float32),
-        ("mean", lambda: tp.tensor(x_np, device=dev).mean(),
+        ("mean", lambda: f32(x_np).mean(),
          lambda: np.array(x_np.mean()), tp.float32),
     ]
 
     m_np = rng.randn(256, 256).astype(np.float64)
     n_np = rng.randn(256, 256).astype(np.float64)
-    cases.append(("mm", lambda: tp.tensor(m_np, device=dev) @ tp.tensor(n_np, device=dev),
+    cases.append(("mm", lambda: f32(m_np) @ f32(n_np),
                   lambda: m_np @ n_np, tp.float32))
 
     x16 = tp.tensor(x_np * 0.1, device=dev).to(tp.float16)
@@ -182,30 +185,30 @@ def forward(report: Report, dev: str) -> None:
     cw_np = rng.randn(5, 3, 3, 3).astype(np.float64)
     cases.append(("conv2d",
                   lambda: tp.nn.functional.conv2d(
-                      tp.tensor(cx_np, device=dev), tp.tensor(cw_np, device=dev), padding=1),
+                      f32(cx_np), f32(cw_np), padding=1),
                   lambda: conv2d_ref(cx_np, cw_np), tp.float32))
     c3_np = rng.randn(1, 2, 6, 6, 6).astype(np.float64)
     w3_np = rng.randn(3, 2, 3, 3, 3).astype(np.float64)
     cases.append(("conv3d",
                   lambda: tp.nn.functional.conv3d(
-                      tp.tensor(c3_np, device=dev), tp.tensor(w3_np, device=dev), padding=1),
+                      f32(c3_np), f32(w3_np), padding=1),
                   lambda: conv3d_ref(c3_np, w3_np), tp.float32))
 
-    # The fused kernel against the same attention written as separate ops.
     q_np = rng.randn(2, 4, 64, 32).astype(np.float64)
     k_np = rng.randn(2, 4, 64, 32).astype(np.float64)
     v_np = rng.randn(2, 4, 64, 32).astype(np.float64)
-    fused = tp.nn.functional.scaled_dot_product_attention(
-        tp.tensor(q_np, device=dev), tp.tensor(k_np, device=dev),
-        tp.tensor(v_np, device=dev)).to("cpu").float().numpy()
-    cases.append(("sdpa math vs fused", lambda: fused,
+    cases.append(("sdpa", lambda: tp.nn.functional.scaled_dot_product_attention(
+        f32(q_np), f32(k_np), f32(v_np)),
                   lambda: sdpa_ref(q_np, k_np, v_np), tp.float32))
 
     for name, make, ref, dtype in cases:
-        got = make()
-        if isinstance(got, tp.Tensor):
-            got = got.to("cpu").float().numpy()
-        report.check(name, max_err(got, ref()), TOL[dtype])
+        try:
+            got = make().to("cpu")
+            if got.dtype == tp.bfloat16:
+                got = got.float()
+            report.check(name, max_err(got.numpy(), ref()), TOL[dtype])
+        except Exception as exc:
+            report.error(name, exc)
 
 
 def backward(report: Report, dev: str) -> None:
@@ -263,6 +266,36 @@ def backward(report: Report, dev: str) -> None:
     report.check("sdpa (central difference)", max(errs), TOL[tp.float32])
 
 
+def grid_sample(report: Report, dev: str) -> None:
+    rng = np.random.default_rng(42)
+    volume = rng.standard_normal((2, 3, 5, 6, 7), dtype=np.float32)
+    grid = rng.uniform(-1.4, 1.4, (2, 3, 4, 5, 3)).astype(np.float32)
+    weight = rng.standard_normal((2, 3, 4, 3, 5), dtype=np.float32)
+
+    def evaluate(device, dtype, mode, padding, align_corners):
+        x = tp.tensor(volume, device=device, dtype=dtype).transpose(2, 3).requires_grad_(True)
+        g = tp.tensor(grid, device=device, dtype=dtype).transpose(1, 2).requires_grad_(True)
+        out = tp.nn.functional.grid_sample(
+            x, g, mode=mode, padding_mode=padding, align_corners=align_corners)
+        dx, dg = tp.autograd.grad(
+            (out * tp.tensor(weight, device=device, dtype=dtype)).sum(), [x, g])
+        return [tensor.detach().to("cpu").numpy() for tensor in (out, dx, dg)]
+
+    print("\n== strided volumetric grid sampling ==")
+    for mode in ("bilinear", "nearest"):
+        for padding in ("zeros", "border", "reflection"):
+            for align_corners in (False, True):
+                desc = f"grid_sample {mode}/{padding}/{align_corners}"
+                try:
+                    actual = evaluate(dev, tp.float32, mode, padding, align_corners)
+                    reference = evaluate("cpu", tp.float64, mode, padding, align_corners)
+                    for label, got, want in zip(("output", "grad_input", "grad_grid"),
+                                               actual, reference):
+                        report.check(f"{desc} {label}", max_err(got, want), 3e-6)
+                except Exception as exc:
+                    report.error(desc, exc)
+
+
 def quantized(report: Report, dev: str) -> None:
     print("\n== quantized fallback (device input, int8 path) ==")
     rng = np.random.RandomState(3)
@@ -275,8 +308,8 @@ def quantized(report: Report, dev: str) -> None:
         d = tp.dequantize(q).to("cpu").float().numpy()
         report.check("int8 roundtrip", float(np.max(np.abs(d - a_np))) / scale,
                      TOL_STEP, f"step {scale:.4f}, q device {q.device}")
-    except Exception as exc:  # report, do not abort the remaining cases
-        report.note("int8 roundtrip", f"{type(exc).__name__}: {exc}")
+    except Exception as exc:
+        report.error("int8 roundtrip", exc)
 
     try:
         sa = float(np.abs(a_np).max()) / 127.0
@@ -285,11 +318,12 @@ def quantized(report: Report, dev: str) -> None:
         qb = tp.quantize_per_tensor(tp.tensor(b_np, device=dev), sb, 0, tp.qint8)
         ref = (tp.dequantize(qa) @ tp.dequantize(qb)).to("cpu").float().numpy()
         out_scale = float(np.abs(ref).max()) / 120.0
-        got = tp.dequantize(tp.quantized_matmul(qa, qb, out_scale, 0)).to("cpu").float().numpy()
+        got = tp.dequantize(tp.ao.nn.quantized.functional.matmul(qa, qb, out_scale, 0))
+        got = got.to("cpu").float().numpy()
         report.check("quantized_matmul", float(np.max(np.abs(got - ref))) / out_scale,
                      TOL_STEP, f"out step {out_scale:.4f}")
     except Exception as exc:
-        report.note("quantized_matmul", f"{type(exc).__name__}: {exc}")
+        report.error("quantized_matmul", exc)
 
 
 def main() -> int:
@@ -305,6 +339,7 @@ def main() -> int:
     report = Report()
     forward(report, dev)
     backward(report, dev)
+    grid_sample(report, dev)
     quantized(report, dev)
 
     print(f"\n{report.failures} failing case(s)")
