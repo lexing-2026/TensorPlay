@@ -44,7 +44,9 @@ __global__ void median_select_kernel(int64_t n, const T* input, T* output) {
          i += static_cast<uint64_t>(blockDim.x)) {
         local_nan_count += median_value_is_nan(input[i]) ? 1 : 0;
     }
-    if (local_nan_count != 0) atomicAdd(&nan_count, local_nan_count);
+    if (local_nan_count != 0) {
+        tp_atomic_add64(&nan_count, local_nan_count);
+    }
     __syncthreads();
 
     const uint64_t k = nan_count != 0

@@ -43,7 +43,10 @@ __global__ void nanmedian_select_flat_kernel(
          i += static_cast<index_t>(blockDim.x)) {
         local_nan_count += reduce_value_is_nan(input[i]) ? 1 : 0;
     }
-    if (local_nan_count != 0) atomicAdd(&nan_count, local_nan_count);
+    if (local_nan_count != 0) {
+        tp_atomic_add64(reinterpret_cast<unsigned long long*>(&nan_count),
+                        static_cast<unsigned long long>(local_nan_count));
+    }
     __syncthreads();
 
     const index_t valid = n - static_cast<index_t>(nan_count);
@@ -161,7 +164,10 @@ __global__ void median_select_dim_kernel(
          i += static_cast<index_t>(blockDim.x)) {
         local_nan_count += reduce_value_is_nan(slice_input[i * inner]) ? 1 : 0;
     }
-    if (local_nan_count != 0) atomicAdd(&nan_count, local_nan_count);
+    if (local_nan_count != 0) {
+        tp_atomic_add64(reinterpret_cast<unsigned long long*>(&nan_count),
+                        static_cast<unsigned long long>(local_nan_count));
+    }
     __syncthreads();
 
     const index_t valid = d_size - static_cast<index_t>(nan_count);
