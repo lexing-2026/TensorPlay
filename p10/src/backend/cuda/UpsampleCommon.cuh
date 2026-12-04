@@ -58,7 +58,7 @@ inline bool integer_scale_matches(const std::optional<double>& scale,
     if (!scale.has_value() || output_size == 0) return true;
     const double expected = static_cast<double>(input_size) / output_size;
     return std::abs(scale.value() - expected) <=
-        1e-6 * std::max(1.0, std::abs(expected));
+        1e-6 * std::max<double>(1.0, std::abs(expected));
 }
 
 
