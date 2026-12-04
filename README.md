@@ -11,7 +11,7 @@
     <samp>Every layer. Every backend. One framework.</samp>
 </h3>
 <p>
-    <samp>Full-stack deep learning — tensors, kernels, autograd, compiler, LLM / SNN / quantum — on CPU, CUDA, ROCm, Vulkan, MPS and accelerators.</samp>
+    <samp>Full-stack deep learning — tensors, kernels, autograd, compiler, LLM / SNN / quantum — on CPU, CUDA, ROCm, Vulkan, MPS, MUSA, CoreX, GCU and accelerators.</samp>
 </p>
 
 <p>
@@ -70,6 +70,9 @@
     <img src="https://img.shields.io/badge/ROCm-7.2-23347A?style=flat-square&labelColor=11B5D1&logo=amd&logoColor=white" alt="AMD ROCm">
     <img src="https://img.shields.io/badge/Vulkan-1.0-23347A?style=flat-square&labelColor=11B5D1&logo=vulkan&logoColor=white" alt="Vulkan">
     <img src="https://img.shields.io/badge/MPS-macOS%20Metal-23347A?style=flat-square&labelColor=11B5D1&logo=apple&logoColor=white" alt="Apple MPS">
+    <img src="https://img.shields.io/badge/MUSA-Moore%20Threads-23347A?style=flat-square&labelColor=11B5D1" alt="Moore Threads MUSA">
+    <img src="https://img.shields.io/badge/CoreX-Iluvatar-23347A?style=flat-square&labelColor=11B5D1" alt="Iluvatar CoreX">
+    <img src="https://img.shields.io/badge/GCU-Enflame-23347A?style=flat-square&labelColor=11B5D1" alt="Enflame GCU">
 </p>
 
 <!-- CI -->
@@ -111,7 +114,7 @@
 
 --------------------------------------------------------------------------------
 
-TensorPlay is a full-stack deep learning framework. NumPy-style tensors with GPU acceleration, an explicit computation-graph autograd engine, a JIT compiler, and domain stacks for language models, spiking networks and quantum simulation live in one coherent codebase. The same dispatcher reaches eight backend families, and every layer stays in the open — no opaque binary core between your model and the hardware.
+TensorPlay is a full-stack deep learning framework. NumPy-style tensors with GPU acceleration, an explicit computation-graph autograd engine, a JIT compiler, and domain stacks for language models, spiking networks and quantum simulation live in one coherent codebase. The same dispatcher reaches eleven backend families, and every layer stays in the open — no opaque binary core between your model and the hardware.
 
 <!-- toc -->
 
@@ -186,7 +189,7 @@ flowchart TB
 
 ### Supported Backends and Devices
 
-TensorPlay dispatches to eight backend families — five built in, each with a readable kernel table, plus three accelerator backends added through the two extension paths: MetaX in-tree (like ROCm, a build flag over shared sources), and Cambricon MLU and Huawei Ascend NPU as out-of-tree plugins over the `PrivateUse1` device slot (see [adding a device backend](docs/source/notes/backends.md)):
+TensorPlay dispatches to eleven backend families — five built in, each with a readable kernel table, plus six accelerator backends added through the two extension paths: MetaX and Iluvatar CoreX in-tree (like ROCm, build flags over shared sources), and Cambricon MLU, Huawei Ascend NPU, Moore Threads MUSA and Enflame GCU as out-of-tree plugins over the `PrivateUse1` device slot (see [adding a device backend](docs/source/notes/backends.md)):
 
 | Backend | Target hardware | How to enable | Check availability |
 | ---- | ---- | ---- | ---- |
@@ -194,19 +197,22 @@ TensorPlay dispatches to eight backend families — five built in, each with a r
 | <img src="docs/images/backends/nvidia.svg" height="18" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPUs — CUDA 12.x / 13.x, cuBLAS / cuDNN | `USE_CUDA=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/amd.svg" height="18" alt="AMD">&nbsp;**ROCm&nbsp;/&nbsp;HIP** | AMD GPUs — ROCm 7.2, MIOpen | `USE_ROCM=ON` | build-time flag |
 | <img src="docs/images/backends/metax.png" height="18" alt="MetaX">&nbsp;[**MetaX&nbsp;(MACA)**](docs/metax.md) | MetaX C500 (曦云) — MACA SDK, CUDA via `mxcc` | `USE_METAX=ON` | build-time flag |
+| <img src="docs/images/backends/iluvatar.png" height="18" alt="Iluvatar">&nbsp;[**Iluvatar&nbsp;(CoreX)**](docs/corex.md) | Iluvatar GPUs (天垓 / 智铠) — CoreX SDK, CUDA via `clang++` | `USE_COREX=ON` | build-time flag |
 | <img src="docs/images/backends/vulkan.svg" height="18" alt="Vulkan">&nbsp;**Vulkan** | any Vulkan 1.0+ GPU — discrete or integrated | `USE_VULKAN=ON` | `tp.is_vulkan_available()` |
 | <img src="docs/images/backends/apple-mps.svg" height="18" alt="Apple">&nbsp;**MPS** | Apple GPUs — Metal Performance Shaders | `USE_MPS=ON` | `tp.mps.is_available()` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backends/cambricon-mlu-dark.png"><img src="docs/images/backends/cambricon-mlu.png" height="18" alt="Cambricon"></picture>&nbsp;**Cambricon&nbsp;MLU** | Cambricon MLU — CNRT / CNNL, host fallback | [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu) | `device="mlu"` |
 | <img src="docs/images/backends/ascend.svg" height="18" alt="Ascend">&nbsp;**Ascend&nbsp;NPU** | Huawei Ascend NPU — CANN, host fallback | [`tensorplay-npu`](https://github.com/ohtensorplay/tensorplay-npu) | `device="npu"` |
+| <img src="docs/images/backends/musa.png" height="18" alt="MUSA">&nbsp;**Moore&nbsp;Threads&nbsp;MUSA** | Moore Threads MUSA GPUs — MUSA SDK, muBLAS / muDNN, MCCL | [`tensorplay-musa`](https://github.com/ohtensorplay/tensorplay-musa) | `tp.musa.is_available()` |
+| <img src="docs/images/backends/enflame.png" height="18" alt="Enflame">&nbsp;**Enflame&nbsp;GCU** | Enflame GCU — TopsRider SDK, ECCL, host fallback | [`tensorplay-gcu`](https://github.com/ohtensorplay/tensorplay-gcu) | `tp.gcu.is_available()` |
 
-One GPU backend per build: `USE_CUDA`, `USE_ROCM` and `USE_METAX` are mutually exclusive. CUDA, Vulkan and MPS are auto-detected where a capable device and toolchain are present; ROCm and MetaX are opt-in flags. The two plugins install with `pip install tensorplay-mlu` / `tensorplay-npu` and fall back to the host for operators they do not implement.
+One GPU backend per build: `USE_CUDA`, `USE_ROCM`, `USE_METAX` and `USE_COREX` are mutually exclusive. CUDA, Vulkan and MPS are auto-detected where a capable device and toolchain are present; ROCm, MetaX and CoreX are opt-in flags. The four plugins install with `pip install tensorplay-mlu` / `tensorplay-npu` / `tensorplay-musa` / `tensorplay-gcu` and fall back to the host for operators they do not implement. The MUSA backend builds on the MUSA SDK's muBLAS for matrix products, muDNN for neural-network layers and MCCL for distributed collectives; the Enflame backend builds the same interfaces on the TopsRider SDK and ECCL.
 
 ### Why TensorPlay
 
 TensorPlay is built to cover the whole workflow — from tensors and kernels to compilers and domain stacks — without locking you to one accelerator or hiding the parts you may want to change.
 
 - **One coherent stack.** Tensors, autograd, `nn`, optimizers, data loading, the compiler and the domain libraries share the same core instead of being stitched together after the fact.
-- **Eight backends, one API.** CPU, CUDA, ROCm/HIP, MetaX, Vulkan, MPS, Cambricon MLU and Ascend NPU run the same programs; accelerators plug in without forking the framework.
+- **Eleven backends, one API.** CPU, CUDA, ROCm/HIP, MetaX, Vulkan, MPS, Iluvatar CoreX, Cambricon MLU, Ascend NPU, Moore Threads MUSA and Enflame GCU run the same programs; accelerators plug in without forking the framework.
 - **Explicit, decoupled autograd.** TPX builds computation graphs explicitly, so gradients are traceable and replaceable rather than implicit magic.
 - **Domain stacks built in.** Language models, spiking neural networks and quantum simulation sit alongside the tensor core — no separate libraries to install and wire up.
 - **Open at every layer.** Implementations stay readable and the public surface is pure Python, so internals are a place to work, not a black box.
@@ -218,7 +224,7 @@ TensorPlay is not a thin binding over an opaque engine. The public surface — `
 
 #### Multi-Backend by Design
 
-One dispatcher, eight backend families: CPU, CUDA, ROCm/HIP, MetaX, Vulkan and MPS are built in, while Cambricon MLU and Huawei Ascend NPU arrive as out-of-tree plugins. Backends are selected by device, not by rewriting the model, and accelerators can be added without touching the framework itself. On macOS the MPS backend is enabled automatically with one Objective-C++/Metal kernel file per operator family. The out-of-tree [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu) and [`tensorplay-npu`](https://github.com/ohtensorplay/tensorplay-npu) plugins are that design shipped: complete device backends — allocator, hooks, kernels, profiler — living outside this repository.
+One dispatcher, eleven backend families: CPU, CUDA, ROCm/HIP, MetaX, Vulkan, MPS and Iluvatar CoreX are built in, while Cambricon MLU, Huawei Ascend NPU, Moore Threads MUSA and Enflame GCU arrive as out-of-tree plugins. Backends are selected by device, not by rewriting the model, and accelerators can be added without touching the framework itself. On macOS the MPS backend is enabled automatically with one Objective-C++/Metal kernel file per operator family. The out-of-tree [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu), [`tensorplay-npu`](https://github.com/ohtensorplay/tensorplay-npu), [`tensorplay-musa`](https://github.com/ohtensorplay/tensorplay-musa) and [`tensorplay-gcu`](https://github.com/ohtensorplay/tensorplay-gcu) plugins are that design shipped: complete device backends — allocator, hooks, kernels, profiler — living outside this repository.
 
 #### An Explicit Autograd Engine
 

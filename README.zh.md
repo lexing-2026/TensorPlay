@@ -11,7 +11,7 @@
     <samp>每一层、每个后端，一个框架。</samp>
 </h3>
 <p>
-    <samp>全栈深度学习——张量、内核、自动微分、编译器到 LLM / SNN / 量子，覆盖 CPU、CUDA、ROCm、Vulkan、MPS 与各类加速器。</samp>
+    <samp>全栈深度学习——张量、内核、自动微分、编译器到 LLM / SNN / 量子，覆盖 CPU、CUDA、ROCm、Vulkan、MPS、MUSA、CoreX、GCU 与各类加速器。</samp>
 </p>
 
 <p>
@@ -70,6 +70,9 @@
     <img src="https://img.shields.io/badge/ROCm-7.2-23347A?style=flat-square&labelColor=11B5D1&logo=amd&logoColor=white" alt="AMD ROCm">
     <img src="https://img.shields.io/badge/Vulkan-1.0-23347A?style=flat-square&labelColor=11B5D1&logo=vulkan&logoColor=white" alt="Vulkan">
     <img src="https://img.shields.io/badge/MPS-macOS%20Metal-23347A?style=flat-square&labelColor=11B5D1&logo=apple&logoColor=white" alt="Apple MPS">
+    <img src="https://img.shields.io/badge/MUSA-Moore%20Threads-23347A?style=flat-square&labelColor=11B5D1" alt="Moore Threads MUSA">
+    <img src="https://img.shields.io/badge/CoreX-Iluvatar-23347A?style=flat-square&labelColor=11B5D1" alt="Iluvatar CoreX">
+    <img src="https://img.shields.io/badge/GCU-Enflame-23347A?style=flat-square&labelColor=11B5D1" alt="Enflame GCU">
 </p>
 
 <!-- CI -->
@@ -110,7 +113,7 @@
     <p><sub><a href="https://www.bilibili.com/video/BV1JcaD64E8H">在 B 站观看完整影片</a></sub></p>
 </div>
 
-TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 加速、显式计算图（DAG）自动微分引擎、JIT 编译器，以及面向语言模型、脉冲网络与量子模拟的领域栈，统一在一套代码库中。同一个 dispatcher 分派到八大后端家族，每一层都保持可读可改——模型与硬件之间不存在不透明的二进制核心。
+TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 加速、显式计算图（DAG）自动微分引擎、JIT 编译器，以及面向语言模型、脉冲网络与量子模拟的领域栈，统一在一套代码库中。同一个 dispatcher 分派到十一大后端家族，每一层都保持可读可改——模型与硬件之间不存在不透明的二进制核心。
 
 <!-- toc -->
 
@@ -185,7 +188,7 @@ flowchart TB
 
 ### 支持的后端与设备
 
-TensorPlay 将请求分派到八大后端家族——五个内置后端，各自有一张可读的内核表，另有三个加速器后端通过两条扩展路径接入：MetaX 走树内集成（与 ROCm 类似，是基于共享源码的构建开关），Cambricon MLU 与华为昇腾 NPU 则是 `PrivateUse1` 设备槽上的树外插件（参见[添加设备后端](docs/source/notes/backends.md)）：
+TensorPlay 将请求分派到十一大后端家族——五个内置后端，各自有一张可读的内核表，另有六个加速器后端通过两条扩展路径接入：MetaX 与天数智芯 CoreX 走树内集成（与 ROCm 类似，是基于共享源码的构建开关），Cambricon MLU、华为昇腾 NPU、摩尔线程 MUSA 与燧原 GCU 则是 `PrivateUse1` 设备槽上的树外插件（参见[添加设备后端](docs/source/notes/backends.md)）：
 
 | 后端 | 目标硬件 | 启用方式 | 可用性检测 |
 | ---- | ---- | ---- | ---- |
@@ -193,19 +196,22 @@ TensorPlay 将请求分派到八大后端家族——五个内置后端，各自
 | <img src="docs/images/backends/nvidia.svg" height="18" alt="NVIDIA">&nbsp;**CUDA** | NVIDIA GPU —— CUDA 12.x / 13.x，cuBLAS / cuDNN | `USE_CUDA=ON` | `tp.cuda.is_available()` |
 | <img src="docs/images/backends/amd.svg" height="18" alt="AMD">&nbsp;**ROCm&nbsp;/&nbsp;HIP** | AMD GPU —— ROCm 7.2，MIOpen | `USE_ROCM=ON` | 构建期开关 |
 | <img src="docs/images/backends/metax.png" height="18" alt="MetaX">&nbsp;[**MetaX&nbsp;(MACA)**](docs/metax.md) | MetaX C500（曦云）—— MACA SDK，`mxcc` 编译 | `USE_METAX=ON` | 构建期开关 |
+| <img src="docs/images/backends/iluvatar.png" height="18" alt="Iluvatar">&nbsp;[**天数智芯&nbsp;(CoreX)**](docs/corex.md) | 天数智芯 GPU（天垓 / 智铠）—— CoreX SDK，`clang++` 编译 CUDA | `USE_COREX=ON` | 构建期开关 |
 | <img src="docs/images/backends/vulkan.svg" height="18" alt="Vulkan">&nbsp;**Vulkan** | 任意 Vulkan 1.0+ GPU —— 独立显卡或集成显卡 | `USE_VULKAN=ON` | `tp.is_vulkan_available()` |
 | <img src="docs/images/backends/apple-mps.svg" height="18" alt="Apple">&nbsp;**MPS** | Apple GPU —— Metal Performance Shaders | `USE_MPS=ON` | `tp.mps.is_available()` |
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/backends/cambricon-mlu-dark.png"><img src="docs/images/backends/cambricon-mlu.png" height="18" alt="Cambricon"></picture>&nbsp;**Cambricon&nbsp;MLU** | 寒武纪 MLU —— CNRT / CNNL，主机回退 | [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu) | `device="mlu"` |
 | <img src="docs/images/backends/ascend.svg" height="18" alt="Ascend">&nbsp;**Ascend&nbsp;NPU** | 华为昇腾 NPU —— CANN，主机回退 | [`tensorplay-npu`](https://github.com/ohtensorplay/tensorplay-npu) | `device="npu"` |
+| <img src="docs/images/backends/musa.png" height="18" alt="MUSA">&nbsp;**摩尔线程&nbsp;MUSA** | 摩尔线程 MUSA GPU —— MUSA SDK，muBLAS / muDNN，MCCL | [`tensorplay-musa`](https://github.com/ohtensorplay/tensorplay-musa) | `tp.musa.is_available()` |
+| <img src="docs/images/backends/enflame.png" height="18" alt="Enflame">&nbsp;**燧原&nbsp;GCU** | 燧原 GCU —— TopsRider SDK，ECCL，主机回退 | [`tensorplay-gcu`](https://github.com/ohtensorplay/tensorplay-gcu) | `tp.gcu.is_available()` |
 
-每次构建只启用一个 GPU 后端：`USE_CUDA`、`USE_ROCM` 与 `USE_METAX` 互斥。CUDA、Vulkan 与 MPS 在检测到可用设备与工具链时自动启用，ROCm 与 MetaX 则需显式开关。两个插件分别用 `pip install tensorplay-mlu` / `tensorplay-npu` 安装，对尚未实现的算子回退到主机实现。
+每次构建只启用一个 GPU 后端：`USE_CUDA`、`USE_ROCM`、`USE_METAX` 与 `USE_COREX` 互斥。CUDA、Vulkan 与 MPS 在检测到可用设备与工具链时自动启用，ROCm、MetaX 与 CoreX 则需显式开关。四个插件分别用 `pip install tensorplay-mlu` / `tensorplay-npu` / `tensorplay-musa` / `tensorplay-gcu` 安装，对尚未实现的算子回退到主机实现。MUSA 后端基于 MUSA SDK 的 muBLAS 做矩阵乘、muDNN 做神经网络层、MCCL 做分布式集合通信；燧原后端基于 TopsRider SDK 与 ECCL 构建同一套接口。
 
 ### 为什么选择 TensorPlay
 
 TensorPlay 的目标是覆盖从张量、内核到编译器与领域栈的完整链路，同时不把你锁死在单一加速器上，也不隐藏你可能想改动的部分。
 
 - **一套连贯的全栈。** 张量、自动微分、`nn`、优化器、数据加载、编译器与领域库共享同一个核心，而不是事后拼接起来的几套系统。
-- **八后端，一套 API。** CPU、CUDA、ROCm/HIP、MetaX、Vulkan、MPS、寒武纪 MLU 与昇腾 NPU 运行同一份程序；接入加速器无需 fork 整个框架。
+- **十一后端，一套 API。** CPU、CUDA、ROCm/HIP、MetaX、Vulkan、MPS、天数智芯 CoreX、寒武纪 MLU、昇腾 NPU、摩尔线程 MUSA 与燧原 GCU 运行同一份程序；接入加速器无需 fork 整个框架。
 - **显式、解耦的自动微分。** TPX 显式构建计算图，梯度可追踪、可替换，而不是隐含的魔法。
 - **领域栈原生内建。** 语言模型、脉冲神经网络与量子模拟与张量核心并列存在——不需要另装库再接线。
 - **每一层都开放。** 实现保持可读，对外层是纯 Python，内部机制是你能动手的地方，而不是黑盒。
@@ -217,7 +223,7 @@ TensorPlay 不是套在不透明引擎上的薄封装。公开接口——`tenso
 
 #### 多后端原生设计
 
-一个 dispatcher，八大后端家族：CPU、CUDA、ROCm/HIP、MetaX、Vulkan 与 MPS 内置，寒武纪 MLU 与华为昇腾 NPU 以树外插件形式接入。后端按设备选择，不需要重写模型；接入新加速器也无需改动框架本身。在 macOS 上，MPS 后端自动启用，每个算子家族对应一个 Objective-C++/Metal 内核文件。树外的 [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu) 与 [`tensorplay-npu`](https://github.com/ohtensorplay/tensorplay-npu) 插件就是这一设计的实例：完整的设备后端——分配器、钩子、内核、性能分析器——活在本仓库之外。
+一个 dispatcher，十一大后端家族：CPU、CUDA、ROCm/HIP、MetaX、Vulkan、MPS 与天数智芯 CoreX 内置，寒武纪 MLU、华为昇腾 NPU、摩尔线程 MUSA 与燧原 GCU 以树外插件形式接入。后端按设备选择，不需要重写模型；接入新加速器也无需改动框架本身。在 macOS 上，MPS 后端自动启用，每个算子家族对应一个 Objective-C++/Metal 内核文件。树外的 [`tensorplay-mlu`](https://github.com/ohtensorplay/tensorplay-mlu)、[`tensorplay-npu`](https://github.com/ohtensorplay/tensorplay-npu)、[`tensorplay-musa`](https://github.com/ohtensorplay/tensorplay-musa) 与 [`tensorplay-gcu`](https://github.com/ohtensorplay/tensorplay-gcu) 插件就是这一设计的实例：完整的设备后端——分配器、钩子、内核、性能分析器——活在本仓库之外。
 
 #### 显式的自动微分引擎
 
