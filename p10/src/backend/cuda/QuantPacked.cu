@@ -3,6 +3,7 @@
 #include "Dispatcher.h"
 #include "CUDARuntime.h"
 #include "CUDAContext.h"
+#include "CudaBlasCompat.h"
 #include "QuantElementwise.h"
 #include "DispatchStub.h"
 #include "QuantizedActivationMath.cuh"
@@ -491,7 +492,7 @@ bool integer_product(const Tensor& x,const Tensor& packed,const Tensor& offsets,
     const int32_t alpha=1,beta=0;
     const auto status=cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,g.outputs,g.rows,g.K,&alpha,
         packed.data_ptr<int8_t>(),CUDA_R_8I,g.padded_K,unsigned_input ? signed_x.data_ptr<int8_t>() : x.data_ptr<int8_t>(),
-        CUDA_R_8I,g.K,&beta,raw.data_ptr<int32_t>(),CUDA_R_32I,g.outputs,CUBLAS_COMPUTE_32I,CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        CUDA_R_8I,g.K,&beta,raw.data_ptr<int32_t>(),CUDA_R_32I,g.outputs,kBlasCompute32I,CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (status==CUBLAS_STATUS_NOT_SUPPORTED) return false;
     checked(status);
     const int blocks=static_cast<int>(std::min<int64_t>((out.numel()+255)/256,65535));

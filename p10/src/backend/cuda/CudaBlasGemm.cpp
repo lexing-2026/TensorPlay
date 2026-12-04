@@ -6,6 +6,7 @@
 // Kernels in LinearAlgebraKernels.cu call into these entry points.
 
 #include "CudaGemm.h"
+#include "CudaBlasCompat.h"
 #include "CUDAContext.h"
 #include "CUDAGraph.h"
 #include "CUDARuntime.h"
@@ -14,8 +15,6 @@
 #include "Exception.h"
 #include "DTypeNames.h"
 
-#include <cublas_v2.h>
-#include <cublasLt.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -210,11 +209,7 @@ bool fp16_accumulation_enabled() {
            current_device_major() >= 7;
 }
 
-cublasComputeType_t compute_fp16_case() {
-    return fp16_accumulation_enabled() ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F;
-}
-
-cublasComputeType_t to_compute_type(DType t) {
+BlasComputeType to_compute_type(DType t) {
     switch (t) {
         // Float32 keeps the plain fp32 or fast-TF32 compute type selected by
         // Context::allowTF32CuBLAS.  Float16 accumulates in fp16 on tensor
@@ -223,13 +218,16 @@ cublasComputeType_t to_compute_type(DType t) {
         // maximum precision.  BFloat16 has no reduced-precision compute type
         // in cuBLAS and always accumulates in fp32.
         case DType::Float32:
+#if !defined(USE_COREX)
             if (globalContext().allowTF32CuBLAS()) return CUBLAS_COMPUTE_32F_FAST_TF32;
-            return CUBLAS_COMPUTE_32F;
-        case DType::Float64: return CUBLAS_COMPUTE_64F;
-        case DType::Float16: return compute_fp16_case();
-        case DType::BFloat16: return CUBLAS_COMPUTE_32F;
-        case DType::ComplexFloat: return CUBLAS_COMPUTE_32F;
-        case DType::ComplexDouble: return CUBLAS_COMPUTE_64F;
+#endif
+            return kBlasCompute32F;
+        case DType::Float64:
+        case DType::ComplexDouble: return kBlasCompute64F;
+        case DType::Float16:
+            return fp16_accumulation_enabled() ? kBlasCompute16F : kBlasCompute32F;
+        case DType::BFloat16:
+        case DType::ComplexFloat: return kBlasCompute32F;
         default: TP_THROW(NotImplementedError, "mm: unsupported dtype on CUDA");
     }
 }
@@ -286,10 +284,10 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     auto plan = std::make_shared<GemmPlan>();
     plan->device = device;
     cudaDataType_t cuda_type = to_cublas_type(dtype);
-    cublasComputeType_t compute_type = to_compute_type(dtype);
+    BlasComputeType compute_type = to_compute_type(dtype);
     cudaDataType_t scale_type = to_scale_type(dtype);
 
-    CUBLASLT_CHECK(cublasLtMatmulDescCreate(&plan->matmul_desc, compute_type, scale_type));
+    CUBLASLT_CHECK(create_blas_matmul_desc(&plan->matmul_desc, compute_type, scale_type));
     cublasOperation_t op_n = CUBLAS_OP_N;
     cublasLtEpilogue_t epilogue = has_bias ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
 
@@ -374,7 +372,9 @@ bool getLtAlgoConfig(const cublasLtMatmulAlgo_t& algo, LtAlgoConfig* out) {
     };
     bool ok = read(CUBLASLT_ALGO_CONFIG_ID, &out->id, sizeof(out->id)) &&
               read(CUBLASLT_ALGO_CONFIG_TILE_ID, &out->tile, sizeof(out->tile)) &&
+#if !defined(USE_COREX)
               read(CUBLASLT_ALGO_CONFIG_STAGES_ID, &out->stages, sizeof(out->stages)) &&
+#endif
               read(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &out->splitk, sizeof(out->splitk)) &&
               read(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &out->reduction,
                    sizeof(out->reduction)) &&
@@ -420,7 +420,7 @@ bool parseLtAlgoConfig(const std::string& name, LtAlgoConfig* out) {
 // Rebuilds an algorithm from its serialized configuration: the
 // initialization pins the identifier, then the schedule fields read off the
 // measured winner are written back onto it.
-bool initLtAlgoFromConfig(const LtAlgoConfig& c, cublasComputeType_t compute,
+bool initLtAlgoFromConfig(const LtAlgoConfig& c, BlasComputeType compute,
                           cudaDataType_t scale, cudaDataType_t type,
                           cublasLtMatmulAlgo_t* algo) {
     if (cublasLtMatmulAlgoInit(CUDAContext::getCublasLtHandle(), compute, scale,
@@ -434,7 +434,9 @@ bool initLtAlgoFromConfig(const LtAlgoConfig& c, cublasComputeType_t compute,
                                                     size) == CUBLAS_STATUS_SUCCESS;
     };
     bool ok = write(CUBLASLT_ALGO_CONFIG_TILE_ID, &c.tile, sizeof(c.tile)) &&
+#if !defined(USE_COREX)
               write(CUBLASLT_ALGO_CONFIG_STAGES_ID, &c.stages, sizeof(c.stages)) &&
+#endif
               write(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &c.splitk, sizeof(c.splitk)) &&
               write(CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &c.reduction,
                     sizeof(c.reduction)) &&
@@ -772,7 +774,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         // CUDA versions.  The classic GEMM API has the same row-major
         // transpose trick and is the stable path for complex matmul.
         const cudaDataType_t cuda_type = to_cublas_type(dtype);
-        const cublasComputeType_t compute_type = to_compute_type(dtype);
+        const BlasComputeType compute_type = to_compute_type(dtype);
         void* alpha_ptr = to_scalar_ptr(alpha, dtype, 0);
         void* beta_ptr = to_scalar_ptr(beta, dtype, 1);
         const cublasOperation_t trans_a =
@@ -837,7 +839,7 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             accum = nullptr;
         }
         const cudaDataType_t cuda_type = to_cublas_type(dtype);
-        const cublasComputeType_t compute_type = to_compute_type(dtype);
+        const BlasComputeType compute_type = to_compute_type(dtype);
         void* alpha_ptr = to_scalar_ptr(alpha, dtype, 0);
         void* beta_ptr = to_scalar_ptr(beta, dtype, 1);
         cublasHandle_t handle = CUDAContext::getCublasHandle();
@@ -1082,7 +1084,7 @@ void gemm_strided_batched_3d_window(const Tensor& self_3d, const Tensor& other_3
     }
     const DType dtype = self_3d.dtype();
     const cudaDataType_t cuda_type = to_cublas_type(dtype);
-    const cublasComputeType_t compute_type = to_compute_type(dtype);
+    const BlasComputeType compute_type = to_compute_type(dtype);
     void* alpha_ptr = to_scalar_ptr(alpha, dtype, 0);
     void* beta_ptr = to_scalar_ptr(beta, dtype, 1);
     // hint only affects kernel selection, never the FP32-accumulate contract.
