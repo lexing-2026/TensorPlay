@@ -216,7 +216,13 @@ __device__ inline void topk_count_radix_using_mask(
       if constexpr (sizeof(IndexType) == sizeof(uint32_t)) {
         atomicAdd(&smem[bucket], static_cast<IndexType>(1));
       } else {
+#if defined(USE_COREX)
+        // The histogram count fits the low 32-bit half; the high half stays
+        // zero because the shared storage was zero-initialized.
+        atomicAdd(reinterpret_cast<unsigned int*>(&smem[bucket]), 1u);
+#else
         atomicAdd(reinterpret_cast<unsigned long long*>(&smem[bucket]), 1ull);
+#endif
       }
     }
   }
@@ -255,8 +261,13 @@ __device__ inline void topk_count_radix_using_mask(
       if constexpr (sizeof(IndexType) == sizeof(uint32_t)) {
         atomicAdd(&smem[j], counts[j]);
       } else {
+#if defined(USE_COREX)
+        atomicAdd(reinterpret_cast<unsigned int*>(&smem[j]),
+                  static_cast<unsigned int>(counts[j]));
+#else
         atomicAdd(reinterpret_cast<unsigned long long*>(&smem[j]),
                   static_cast<unsigned long long>(counts[j]));
+#endif
       }
     }
   }

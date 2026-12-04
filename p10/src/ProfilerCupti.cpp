@@ -160,8 +160,8 @@ bool collect_dll_candidates(std::vector<DllCandidate>& out) {
     out.push_back({"libmcpti.so", "libmcpti.so"});
     out.push_back({"/opt/maca/lib64/libmcpti.so", "libmcpti.so"});
 #endif
-    for (const char* soname : {"libcupti.so.13", "libcupti.so.12",
-                               "libcupti.so.11", "libcupti.so.1",
+    for (const char* soname : {"libcupti.so.10.2", "libcupti.so.13", "libcupti.so.12",
+                               "libcupti.so.11", "libcupti.so.10", "libcupti.so.1",
                                "libcupti.so"}) {
         out.push_back({soname, soname});
     }

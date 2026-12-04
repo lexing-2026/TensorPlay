@@ -508,10 +508,10 @@ template <typename T>
 __global__ void det_slogdet_kernel(int64_t n, const T* lu,
                                    const int32_t* pivots, T* det_out,
                                    T* sign_out, T* logabsdet_out) {
-    // The block is one row of 32 lanes, which is the whole active set of the
-    // wave; the mask carries that value in a 64-bit integer and the shuffles
-    // keep the reduction inside the row.
-    constexpr unsigned long long kFullWarp = 0x00000000ffffffffull;
+    // The block is one row of TP_WARP_SIZE lanes, which is the whole active
+    // set of the wave; the mask carries that value in a 64-bit integer and
+    // the shuffles keep the reduction inside the row.
+    constexpr unsigned long long kFullWarp = TP_WARP_MASK;
     const int64_t b = blockIdx.x;
     const T* diag = lu + b * n * n;
     const int32_t* piv = pivots + b * n;
@@ -534,12 +534,12 @@ __global__ void det_slogdet_kernel(int64_t n, const T* lu,
         zero |= (v > T(0) || v < T(0)) ? 0 : 1;
         sign_changes += (piv[i] - 1 != static_cast<int32_t>(i)) ? 1ULL : 0ULL;
     }
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        product *= __shfl_down_sync(kFullWarp, product, offset, 32);
-        log_sum += __shfl_down_sync(kFullWarp, log_sum, offset, 32);
-        negative ^= __shfl_down_sync(kFullWarp, negative, offset, 32);
-        zero |= __shfl_down_sync(kFullWarp, zero, offset, 32);
-        sign_changes += __shfl_down_sync(kFullWarp, sign_changes, offset, 32);
+    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        product *= __shfl_down_sync(kFullWarp, product, offset, TP_WARP_SIZE);
+        log_sum += __shfl_down_sync(kFullWarp, log_sum, offset, TP_WARP_SIZE);
+        negative ^= __shfl_down_sync(kFullWarp, negative, offset, TP_WARP_SIZE);
+        zero |= __shfl_down_sync(kFullWarp, zero, offset, TP_WARP_SIZE);
+        sign_changes += __shfl_down_sync(kFullWarp, sign_changes, offset, TP_WARP_SIZE);
     }
     if (threadIdx.x != 0) return;
     const T permutation = (sign_changes % 2 == 0) ? T(1) : T(-1);
@@ -563,7 +563,7 @@ void device_det_slogdet(const Tensor& LU, const Tensor& pivots, Tensor* det_out,
     for (int64_t dim = 0; dim + 2 < LU.dim(); ++dim) bs *= LU.size(dim);
     if (bs == 0) return;
     const int64_t n = LU.size(-1);
-    det_slogdet_kernel<T><<<static_cast<unsigned>(bs), 32, 0,
+    det_slogdet_kernel<T><<<static_cast<unsigned>(bs), TP_WARP_SIZE, 0,
                             getCurrentCUDAStream().stream()>>>(
         n, LU.data_ptr<T>(), pivots.data_ptr<int32_t>(),
         det_out == nullptr ? nullptr : det_out->data_ptr<T>(),

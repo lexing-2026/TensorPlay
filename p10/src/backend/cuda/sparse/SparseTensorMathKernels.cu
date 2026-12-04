@@ -723,14 +723,14 @@ __global__ void compressed_count_rows_kernel(
         if (blocked) {
             const int64_t base_row = row_compressed ? cu * b0 : pu * b0;
             for (int64_t i = 0; i < b0; ++i) {
-                atomicAdd(
+                tp_atomic_add64(
                     reinterpret_cast<unsigned long long*>(counts + base_row +
                                                          i),
                     static_cast<unsigned long long>(b1));
             }
         } else {
             const int64_t r = row_compressed ? cu : pu;
-            atomicAdd(reinterpret_cast<unsigned long long*>(counts + r), 1ull);
+            tp_atomic_add64(reinterpret_cast<unsigned long long*>(counts + r), 1ull);
         }
     }
 }
@@ -753,7 +753,7 @@ __global__ void compressed_fill_kernel(
                 const int64_t r = base_row + i;
                 for (int64_t j = 0; j < b1; ++j) {
                     const int64_t slot =
-                        static_cast<int64_t>(atomicAdd(
+                        static_cast<int64_t>(tp_atomic_add64(
                             reinterpret_cast<unsigned long long*>(pos + r),
                             1ull));
                     col_out[slot] = base_col + j;
@@ -764,7 +764,7 @@ __global__ void compressed_fill_kernel(
             const int64_t r = row_compressed ? cu : pu;
             const int64_t c = row_compressed ? pu : cu;
             const int64_t slot =
-                static_cast<int64_t>(atomicAdd(
+                static_cast<int64_t>(tp_atomic_add64(
                     reinterpret_cast<unsigned long long*>(pos + r), 1ull));
             col_out[slot] = c;
             val_out[slot] = values[e];

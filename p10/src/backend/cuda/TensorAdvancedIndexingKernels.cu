@@ -707,7 +707,8 @@ __global__ void count_nonzero_vec_kernel(const scalar_t* __restrict__ input,
         for (int offset = 16; offset > 0; offset >>= 1) {
             count += __shfl_down_sync(0xffffffffffffffffull, count, offset);
         }
-        if (lane == 0) atomicAdd(reinterpret_cast<unsigned long long*>(out),
+        if (lane == 0) tp_atomic_add64(
+                                 reinterpret_cast<unsigned long long*>(out),
                                  static_cast<unsigned long long>(count));
     }
 }

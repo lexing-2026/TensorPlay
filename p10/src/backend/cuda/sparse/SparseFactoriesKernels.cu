@@ -26,7 +26,7 @@ __global__ void coord_max_kernel(int64_t nnz, int64_t sparse_dim,
     for (int64_t d = 0; d < sparse_dim; ++d) {
         // CUDA provides no atomicMax(long*) overload on this arch set; the
         // ULL intrinsic is bit-identical for two's-complement int64 max.
-        atomicMax(reinterpret_cast<unsigned long long*>(maxima + d),
+        tp_atomic_max64(reinterpret_cast<unsigned long long*>(maxima + d),
                   static_cast<unsigned long long>(coords[d * nnz + n]));
     }
 }

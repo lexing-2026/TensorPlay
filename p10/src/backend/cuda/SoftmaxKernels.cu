@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <limits>
 #include "OutWrite.h"
+#include "StreamingAccess.cuh"
 
 #define CUDA_CHECK(condition) \
   do { \
@@ -222,7 +223,7 @@ inline int softmax_log2_ceil(int value) {
 // slots per lane would cost more in lost occupancy than the shared-memory
 // round trip they save, and the register-resident row kernel is faster there
 // (2048-wide rows measure 0.9x reference on it vs 1.1x on the wave tier).
-constexpr int kWaveLanes = 32;
+constexpr int kWaveLanes = TP_WARP_SIZE;
 constexpr int kWaveElemsPerLane = 32;
 
 inline int softmax_wave_size() {
@@ -552,7 +553,8 @@ __device__ __forceinline__ SoftmaxPack<T, V> softmax_load_stream(
 #if defined(USE_ROCM)
   r = *p;
 #else
-  *reinterpret_cast<uint4*>(&r) = __ldcs(reinterpret_cast<const uint4*>(p));
+  *reinterpret_cast<uint4*>(&r) =
+      tp_ldcs(reinterpret_cast<const uint4*>(p));
 #endif
   return r;
 }
@@ -563,14 +565,14 @@ __device__ __forceinline__ void softmax_store_stream(SoftmaxPack<T, V>* p,
 #if defined(USE_ROCM)
   *p = r;
 #else
-  __stcs(reinterpret_cast<uint4*>(p), *reinterpret_cast<const uint4*>(&r));
+  tp_stcs(reinterpret_cast<uint4*>(p), *reinterpret_cast<const uint4*>(&r));
 #endif
 }
 
 template <typename compute_t, bool kIsMax>
 __device__ __forceinline__ compute_t softmax_block_reduce(
     compute_t value, compute_t* scratch) {
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   const unsigned long long mask = 0xffffffffffffffffull;
   const int lane = static_cast<int>(threadIdx.x) % kWave;
   const int warp = static_cast<int>(threadIdx.x) / kWave;
@@ -624,7 +626,7 @@ __device__ __forceinline__ SoftmaxMS<compute_t> softmax_ms_combine(
 template <typename compute_t>
 __device__ __forceinline__ SoftmaxMS<compute_t> softmax_block_reduce_ms(
     SoftmaxMS<compute_t> value, SoftmaxMS<compute_t>* scratch) {
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   const unsigned long long mask = 0xffffffffffffffffull;
   const int lane = static_cast<int>(threadIdx.x) % kWave;
   const int warp = static_cast<int>(threadIdx.x) / kWave;
@@ -662,7 +664,7 @@ __global__ void softmax_reg_packed_kernel(out_t* __restrict__ out,
                                           const scalar_t* __restrict__ in,
                                           int classes, int packets) {
   constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   __shared__ compute_t reduce_scratch[kWave];
   const int tid = static_cast<int>(threadIdx.x);
   const scalar_t* row = in + static_cast<int64_t>(blockIdx.x) * classes;
@@ -773,7 +775,7 @@ template <typename scalar_t, typename compute_t, int REG, bool LOG_MODE,
 __global__ void softmax_reg_scalar_kernel(out_t* __restrict__ out,
                                           const scalar_t* __restrict__ in,
                                           int classes) {
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   __shared__ compute_t reduce_max[kWave];
   __shared__ compute_t reduce_sum[kWave];
   const int tid = static_cast<int>(threadIdx.x);
@@ -855,7 +857,7 @@ bool try_reg_softmax(const Tensor& self, Tensor& result,
       (reinterpret_cast<uintptr_t>(out) % 16 == 0);
   const auto stream = getCurrentCUDAStream().stream();
   const auto wave_round = [](int64_t n) {
-    return (n + 31) / 32 * 32;
+    return (n + TP_WARP_SIZE - 1) / TP_WARP_SIZE * TP_WARP_SIZE;
   };
   const auto grid = static_cast<unsigned>(rows);
 
@@ -942,7 +944,7 @@ __global__ void softmax_wide_kernel(out_t* __restrict__ out,
   // rescaling exponentials, which dominates once exp runs on the double
   // units rather than the special-function units.
   constexpr int kChunkPackets = 16 / kPack < 1 ? 1 : 16 / kPack;
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   __shared__ SoftmaxMS<compute_t> reduce_ms[kWave];
   const int tid = static_cast<int>(threadIdx.x);
   const int64_t row_base = static_cast<int64_t>(blockIdx.x) * classes;
@@ -1603,7 +1605,7 @@ template <typename scalar_t, typename compute_t, int REG, bool LOG_MODE>
 __global__ void softmax_bwd_reg_kernel(scalar_t* grad_in,
                                        const scalar_t* grad,
                                        const scalar_t* out, int classes) {
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   __shared__ compute_t reduce[kWave];
   const int tid = static_cast<int>(threadIdx.x);
   const int64_t base = static_cast<int64_t>(blockIdx.x) * classes;
@@ -1648,7 +1650,8 @@ bool try_softmax_bwd_reg(scalar_t* grad_in, const scalar_t* grad,
   constexpr int kReg = 16;
   if (classes < 1 || classes > kReg * 512 || rows > INT32_MAX) return false;
   const int threads = static_cast<int>(
-      ((classes + kReg - 1) / kReg + 31) / 32 * 32);
+      ((classes + kReg - 1) / kReg + TP_WARP_SIZE - 1) / TP_WARP_SIZE *
+      TP_WARP_SIZE);
   if (log_mode) {
     softmax_bwd_reg_kernel<scalar_t, compute_t, kReg, true>
         <<<static_cast<unsigned>(rows), threads, 0, stream>>>(
@@ -1674,7 +1677,7 @@ __global__ void softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
                                         int classes) {
   constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
   constexpr int kChunkPackets = 16 / kPack < 1 ? 1 : 16 / kPack;
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   __shared__ compute_t reduce[kWave];
   const int tid = static_cast<int>(threadIdx.x);
   const int64_t row_base = static_cast<int64_t>(blockIdx.x) * classes;
@@ -1833,7 +1836,7 @@ Tensor softmax_backward_native_impl(const Tensor& grad_output,
   for (int64_t i = d + 1; i < gc.dim(); ++i) inner *= gc.size(i);
   const int64_t dim_size = gc.size(d);
   const int64_t rows = outer * inner;
-  const int threads = dim_size < 256 ? 32 : 256;
+  const int threads = dim_size < 256 ? TP_WARP_SIZE : 256;
 
   // Whole contiguous rows along the fast dimension fit the register tier:
   // one read of each operand and one write of the result.
@@ -2024,7 +2027,7 @@ __global__ void masked_softmax_wave_kernel(scalar_t* __restrict__ out,
                                            const scalar_t* __restrict__ in,
                                            const bool* __restrict__ mask,
                                            int elements, int64_t rows) {
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   const unsigned long long full = 0xffffffffffffffffull;
   const int lane = static_cast<int>(threadIdx.x) % kWave;
   const int warp = static_cast<int>(threadIdx.x) / kWave;
@@ -2083,7 +2086,7 @@ __global__ void masked_softmax_bwd_wave_kernel(
     scalar_t* __restrict__ grad_in, const scalar_t* __restrict__ grad,
     const scalar_t* __restrict__ out, const bool* __restrict__ mask,
     int elements, int64_t rows) {
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   const unsigned long long full = 0xffffffffffffffffull;
   const int lane = static_cast<int>(threadIdx.x) % kWave;
   const int warp = static_cast<int>(threadIdx.x) / kWave;
@@ -2139,7 +2142,7 @@ template <typename scalar_t, typename compute_t>
 bool launch_masked_softmax_wave(const Tensor& self, Tensor& result,
                                 const Tensor& mask, int64_t elements) {
   const int64_t rows = self.numel() / elements;
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   const int threads = 128;
   const int warps_per_block = threads / kWave;
   const unsigned grid = static_cast<unsigned>(
@@ -2157,7 +2160,7 @@ bool launch_masked_softmax_bwd_wave(const Tensor& grad, const Tensor& output,
                                     const Tensor& mask, Tensor& result,
                                     int64_t elements) {
   const int64_t rows = grad.numel() / elements;
-  constexpr int kWave = 32;
+  constexpr int kWave = TP_WARP_SIZE;
   const int threads = 128;
   const int warps_per_block = threads / kWave;
   const unsigned grid = static_cast<unsigned>(

@@ -1,5 +1,17 @@
 #pragma once
 
+// Hardware wave width.  The build sets it to 64 for the Iluvatar backend and
+// leaves it at the CUDA default otherwise; the kernels that hard-code a
+// shuffle width use it so the same source tree covers both.
+#ifndef TP_WARP_SIZE
+    #define TP_WARP_SIZE 32
+#endif
+#if TP_WARP_SIZE == 64
+    #define TP_WARP_MASK 0xffffffffffffffffull
+#else
+    #define TP_WARP_MASK 0xffffffffull
+#endif
+
 #ifdef TP_STATIC_BUILD
     #define P10_API
     #define TENSORPLAY_API
