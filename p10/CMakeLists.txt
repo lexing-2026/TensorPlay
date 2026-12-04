@@ -221,7 +221,7 @@ set(P10_SOURCES
     ${GEN_CPP}
     ${GEN_HOST_FALLBACK_CPPS}
 )
-if(USE_CUDA OR USE_ROCM OR USE_METAX)
+if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
     set(TP_CUDA_BACKEND_SOURCES
         src/backend/cuda/CUDAAllocator.cpp
         src/backend/cuda/CUDAContext.cpp
@@ -611,6 +611,70 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX)
         # The attention kernels above are excluded, which leaves the
         # scaled-dot-product slots without a CUDA entry; the composed schedule
         # fills them so attention and its backward stay reachable.
+        list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaComposed.cpp)
+    elseif(USE_COREX)
+        list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
+        # NVIDIA-only instructions have no counterpart on the ivcore ISA:
+        # the quantized GEMM kernels carry inline PTX (mma.sync, lop3,
+        # cp.async), and the flash/wide-tiled attention schedules draw on the
+        # same tensor-core surface.  Their operators fall back to the generic
+        # paths, which is the same envelope the MACA lane uses.
+        #
+        # The cuDNN sources stay: CoreX ships a v7-compatible cudnn.h and
+        # libcudnn.so.7, and TP_HAS_CUDNN_FRONTEND is not set, so the graph
+        # plans compile out and the descriptor path registers instead.
+        list(REMOVE_ITEM TP_CUDA_BACKEND_SOURCES
+            src/backend/cuda/QuantGemmKernels.cu
+            src/backend/cuda/GroupedGemmKernels.cu
+            src/backend/cuda/transformers/AttentionKernels.cu
+            src/backend/cuda/transformers/AttentionGemmKernels.cu
+            src/backend/cuda/transformers/WideTiledAttention.cu
+            src/backend/cuda/transformers/FlashFwdDispatch.cpp)
+        foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES)
+            if(_tp_src MATCHES "^src/backend/cuda/transformers/flash_")
+                list(REMOVE_ITEM TP_CUDA_BACKEND_SOURCES ${_tp_src})
+            endif()
+        endforeach()
+        # Device translation units go through the CoreX clang++; the
+        # host-compiled ones stay in the source list.  The include set
+        # matches what a manual invocation needs (see cmake/LoadCOREX.cmake).
+        set(TP_COREX_CU_INCLUDES
+            ${TP_COREX_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cuda
+            ${CMAKE_SOURCE_DIR}/tpx/include
+            ${GEN_BASE_DIR})
+        # The runtime-compilation pair is host-side code, but its header
+        # reaches the device vector-type definitions exposed by the SDK.
+        # Compile both through the CoreX driver in host mode so the include
+        # set matches the device translation units.
+        set(TP_COREX_CU_CPP
+            src/backend/cuda/JitUtils.cpp
+            src/backend/cuda/Jiterator.cpp)
+        set(TP_COREX_CU_HOST_INCLUDES
+            ${TP_COREX_HOST_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cuda
+            ${CMAKE_SOURCE_DIR}/tpx/include
+            ${GEN_BASE_DIR})
+        set(TP_COREX_CU_OBJECTS "")
+        foreach(_tp_src IN LISTS TP_CUDA_BACKEND_SOURCES)
+            if(_tp_src MATCHES "\\.cu$")
+                tp_corex_compile_object(_tp_obj "${_tp_src}" DEVICE
+                                        ${TP_COREX_CU_INCLUDES})
+                list(APPEND TP_COREX_CU_OBJECTS "${_tp_obj}")
+            elseif(_tp_src IN_LIST TP_COREX_CU_CPP)
+                tp_corex_compile_object(_tp_obj "${_tp_src}" HOST
+                                        ${TP_COREX_CU_HOST_INCLUDES})
+                list(APPEND TP_COREX_CU_OBJECTS "${_tp_obj}")
+            else()
+                list(APPEND P10_SOURCES "${_tp_src}")
+            endif()
+        endforeach()
+        list(APPEND P10_SOURCES ${TP_COREX_CU_OBJECTS})
+        list(APPEND P10_SOURCES src/backend/cuda/GroupedGemmFallback.cpp)
         list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaComposed.cpp)
     else()
         list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
@@ -1188,6 +1252,25 @@ if(USE_METAX)
         "-Wl,--default-script,${CMAKE_SOURCE_DIR}/cmake/mc_fatbin_layout.ld")
     set_property(TARGET p10 APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_SOURCE_DIR}/cmake/mc_fatbin_layout.ld")
+endif()
+if(USE_COREX)
+    # Host translation units include the same CUDA-spelling headers as the
+    # device ones, so the SDK include set applies to the whole target.  The
+    # device objects were produced by clang++ (see cmake/LoadCOREX.cmake);
+    # the normal C++ compiler handles the host files against the same
+    # headers.
+    target_include_directories(p10 PRIVATE ${TP_COREX_HOST_INCLUDE_DIRS})
+    target_link_directories(p10 PRIVATE ${TP_COREX_LIBRARY_DIR})
+    target_link_libraries(p10 PRIVATE ${TP_COREX_LIBRARIES})
+    target_link_options(p10 PRIVATE "-Wl,-rpath,${TP_COREX_LIBRARY_DIR}")
+    target_compile_definitions(p10 PRIVATE
+        USE_CUDA USE_COREX TP_WARP_SIZE=64)
+    if(TP_COREX_HAS_CUDNN)
+        target_compile_definitions(p10 PRIVATE USE_CUDNN)
+    endif()
+    if(TP_COREX_LIB_nccl)
+        target_compile_definitions(p10 PRIVATE USE_NCCL)
+    endif()
 endif()
 if(APPLE AND USE_MPS)
     add_dependencies(p10 mps_shaders)
