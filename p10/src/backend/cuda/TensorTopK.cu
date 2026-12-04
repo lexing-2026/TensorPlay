@@ -5,7 +5,6 @@
 #include "CUDAContext.h"
 #include "CUDARuntime.h"
 #include <cuda_runtime.h>
-#include <cuda/std/functional>
 #include <cub/device/device_scan.cuh>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
@@ -44,6 +43,14 @@ __global__ void topk_fill_segment_offsets(
   if (index <= rows) offsets[index] = index * length;
 }
 
+
+// Key equality for the segmented scan: a small functor instead of a
+// standard-library predicate so it stays callable from device code.
+struct topk_key_equal {
+  __host__ __device__ bool operator()(uint32_t lhs, uint32_t rhs) const {
+    return lhs == rhs;
+  }
+};
 
 const cudaDeviceProp& topk_device_properties() {
   static thread_local cudaDeviceProp properties{};
@@ -313,9 +320,9 @@ __global__ void topk_multiblock_within_k_counts(
   const Key selected = desired;
   const Key selected_digit = (selected >> digit_pos) &
       static_cast<Key>(topk_multiblock_radix_mask);
-  const int warp = threadIdx.x / 32;
-  const int warp_start = warp * 32;
-  const int warp_end = warp_start + 31;
+  const int warp = threadIdx.x / TP_WARP_SIZE;
+  const int warp_start = warp * TP_WARP_SIZE;
+  const int warp_end = warp_start + TP_WARP_SIZE - 1;
   const bool warp_active = largest ? warp_end > selected_digit
                                    : warp_start < selected_digit;
   const bool active = largest ? threadIdx.x > selected_digit
@@ -326,16 +333,17 @@ __global__ void topk_multiblock_within_k_counts(
       count = __ldg(counts + block_index * topk_multiblock_radix_size +
                     threadIdx.x);
     }
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      count += __shfl_down_sync(0xffffffffffffffffull, count, offset);
+    for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+      count += __shfl_down_sync(TP_WARP_MASK, count, offset);
     }
   }
-  __shared__ uint32_t warp_counts[topk_multiblock_threads / 32];
-  if ((threadIdx.x & 31) == 0) warp_counts[warp] = count;
+  constexpr int warps = topk_multiblock_threads / TP_WARP_SIZE;
+  __shared__ uint32_t warp_counts[warps];
+  if (threadIdx.x % TP_WARP_SIZE == 0) warp_counts[warp] = count;
   __syncthreads();
   if (threadIdx.x == 0) {
     uint32_t total = 0;
-    for (int w = 0; w < topk_multiblock_threads / 32; ++w) total += warp_counts[w];
+    for (int w = 0; w < warps; ++w) total += warp_counts[w];
     within_k_counts[block_index] += total;
   }
 }
@@ -465,9 +473,17 @@ int topk_multiblock_items_per_thread(uint32_t rows, uint32_t cols) {
   constexpr int registers_per_thread = 40;
   constexpr int registers_per_block =
       registers_per_thread * topk_multiblock_threads;
+#if defined(USE_COREX)
+  // The device properties carry no resident-blocks query; the architecture
+  // admits 32 blocks per multiprocessor, and the register bound below is what
+  // actually limits occupancy for this kernel.
+  constexpr int resident_block_limit = 32;
+#else
+  const int resident_block_limit = properties.maxBlocksPerMultiProcessor;
+#endif
   const int blocks_per_mp = std::min(
       properties.regsPerMultiprocessor / registers_per_block,
-      properties.maxBlocksPerMultiProcessor);
+      resident_block_limit);
   const uint64_t denominator = static_cast<uint64_t>(
       properties.multiProcessorCount) * std::max(blocks_per_mp, 1) *
       topk_multiblock_threads;
@@ -598,19 +614,19 @@ void launch_multiblock_topk_impl(const Tensor& input, Tensor& values,
   TP_CUDA_CHECK(cub::DeviceScan::InclusiveSumByKey(
       nullptr, scan_bytes, key_iterator, within_k_counts.data_ptr<uint32_t>(),
       within_k_counts.data_ptr<uint32_t>(), static_cast<int>(block_count),
-      ::cuda::std::equal_to<>(), getCurrentCUDAStream().stream()));
+      topk_key_equal{}, getCurrentCUDAStream().stream()));
   Tensor scan_storage = Tensor::empty(
       {static_cast<int64_t>(std::max<size_t>(scan_bytes, 1))}, DType::UInt8,
       input.device());
   TP_CUDA_CHECK(cub::DeviceScan::InclusiveSumByKey(
       scan_storage.data_ptr(), scan_bytes, key_iterator,
       within_k_counts.data_ptr<uint32_t>(), within_k_counts.data_ptr<uint32_t>(),
-      static_cast<int>(block_count), ::cuda::std::equal_to<>(),
+      static_cast<int>(block_count), topk_key_equal{},
       getCurrentCUDAStream().stream()));
   TP_CUDA_CHECK(cub::DeviceScan::InclusiveSumByKey(
       scan_storage.data_ptr(), scan_bytes, key_iterator,
       kth_counts.data_ptr<uint32_t>(), kth_counts.data_ptr<uint32_t>(),
-      static_cast<int>(block_count), ::cuda::std::equal_to<>(),
+      static_cast<int>(block_count), topk_key_equal{},
       getCurrentCUDAStream().stream()));
   topk_multiblock_gather<T, Key, IndexType>
       <<<block_grid, topk_multiblock_threads, 0,
@@ -740,6 +756,7 @@ void launch_selected_radix_sort(Tensor& values, Tensor& indices, int64_t rows,
   TP_CUDA_CHECK(cudaGetLastError());
 }
 
+#if HAS_WARP_MERGE_SORT()
 template <typename T, int SortSize>
 void launch_warp_merge_sort(Tensor& values, Tensor& indices, int64_t rows,
                             int64_t k, int64_t inner, bool largest) {
@@ -763,6 +780,7 @@ void launch_warp_merge_sort(Tensor& values, Tensor& indices, int64_t rows,
           largest);
   TP_CUDA_CHECK(cudaGetLastError());
 }
+#endif
 
 template <typename T>
 void launch_sorted_topk(Tensor& values, Tensor& indices, int64_t rows,
@@ -795,7 +813,14 @@ void launch_sorted_topk(Tensor& values, Tensor& indices, int64_t rows,
             largest);
     TP_CUDA_CHECK(cudaGetLastError());
   } else if (padded <= 128) {
+#if !HAS_WARP_MERGE_SORT()
+    // No warp merge sort on this toolchain: the bounded sizes take the block
+    // radix case for 128 slots, four items per thread.
+    launch_selected_radix_sort<T, Key, 32, 4>(values, indices, rows, k, inner,
+                                              largest);
+#else
     launch_warp_merge_sort<T, 128>(values, indices, rows, k, inner, largest);
+#endif
   } else if (padded <= 1024) {
     launch_selected_radix_sort<T, Key, 32, 32>(values, indices, rows, k, inner,
                                                 largest);
@@ -831,10 +856,10 @@ __device__ inline typename TopKRadixTraits<T>::key_type topk_shfl_down(
     const unsigned long long bits =
         static_cast<unsigned long long>(value);
     return static_cast<typename TopKRadixTraits<T>::key_type>(
-        __shfl_down_sync(0xffffffffffffffffull, bits, offset));
+        __shfl_down_sync(TP_WARP_MASK, bits, offset));
   } else {
     return static_cast<typename TopKRadixTraits<T>::key_type>(
-        __shfl_down_sync(0xffffffffffffffffull, static_cast<unsigned>(value), offset));
+        __shfl_down_sync(TP_WARP_MASK, static_cast<unsigned>(value), offset));
   }
 }
 
@@ -842,10 +867,10 @@ template <typename T>
 __device__ inline void topk_single_warp_reduce(
     typename TopKRadixTraits<T>::key_type* best, int64_t* best_index,
     bool largest) {
-  for (int offset = 16; offset > 0; offset >>= 1) {
+  for (int offset = TP_WARP_SIZE / 2; offset > 0; offset >>= 1) {
     const auto other = topk_shfl_down<T>(*best, offset);
     const int64_t other_index =
-        __shfl_down_sync(0xffffffffffffffffull, *best_index, offset);
+        __shfl_down_sync(TP_WARP_MASK, *best_index, offset);
     topk_single_take<T>(best, best_index, other, other_index, largest);
   }
 }
@@ -860,14 +885,14 @@ __device__ inline void topk_single_block_reduce(
     int64_t* shared_indices, bool largest) {
   using Key = typename TopKRadixTraits<T>::key_type;
   topk_single_warp_reduce<T>(best, best_index, largest);
-  if (blockDim.x <= 32) return;
-  const int warps = (blockDim.x + 31) / 32;
-  if ((threadIdx.x & 31) == 0) {
-    shared_keys[threadIdx.x >> 5] = *best;
-    shared_indices[threadIdx.x >> 5] = *best_index;
+  if (blockDim.x <= TP_WARP_SIZE) return;
+  const int warps = blockDim.x / TP_WARP_SIZE;
+  if (threadIdx.x % TP_WARP_SIZE == 0) {
+    shared_keys[threadIdx.x / TP_WARP_SIZE] = *best;
+    shared_indices[threadIdx.x / TP_WARP_SIZE] = *best_index;
   }
   __syncthreads();
-  if (threadIdx.x < 32) {
+  if (threadIdx.x < TP_WARP_SIZE) {
     Key key = largest ? static_cast<Key>(0) : ~static_cast<Key>(0);
     int64_t index = INT64_MAX;
     if (threadIdx.x < warps) {
@@ -964,10 +989,10 @@ __global__ void topk_single_row_warps_kernel(
     int64_t* __restrict__ indices, int64_t rows, int64_t cols, int64_t inner,
     int items_per_thread, bool largest) {
   using Key = typename TopKRadixTraits<T>::key_type;
-  const int warps = blockDim.x >> 5;
-  const int lane = threadIdx.x & 31;
+  const int warps = blockDim.x / TP_WARP_SIZE;
+  const int lane = threadIdx.x % TP_WARP_SIZE;
   const int64_t row =
-      static_cast<int64_t>(topk_linear_block_id()) * warps + (threadIdx.x >> 5);
+      static_cast<int64_t>(topk_linear_block_id()) * warps + threadIdx.x / TP_WARP_SIZE;
   if (row >= rows) return;
   const int64_t outer = row / inner;
   const T* row_input = input + outer * cols * inner + (row - outer * inner);
@@ -975,7 +1000,7 @@ __global__ void topk_single_row_warps_kernel(
   Key best = largest ? static_cast<Key>(0) : ~static_cast<Key>(0);
   int64_t best_index = INT64_MAX;
   for (int item = 0; item < items_per_thread; ++item) {
-    const int64_t column = static_cast<int64_t>(item) * 32 + lane;
+    const int64_t column = static_cast<int64_t>(item) * TP_WARP_SIZE + lane;
     if (column < cols) {
       const Key key = TopKRadixTraits<T>::encode(
           topk_load(row_input + column * inner));
@@ -1000,22 +1025,20 @@ void launch_single_topk(const Tensor& input, Tensor& values, Tensor& indices,
   const auto stream = getCurrentCUDAStream().stream();
   constexpr int64_t warp_row_limit = 512;
   if (cols <= warp_row_limit) {
-    constexpr int warps = 8;
-    const int items_per_thread = static_cast<int>((cols + 31) / 32);
+    constexpr int threads = 256;
+    constexpr int warps = threads / TP_WARP_SIZE;
+    const int items_per_thread = static_cast<int>((cols + TP_WARP_SIZE - 1) / TP_WARP_SIZE);
     const uint64_t block_count =
         static_cast<uint64_t>((rows + warps - 1) / warps);
     topk_single_row_warps_kernel<T>
-        <<<topk_grid_for(block_count), warps * 32, 0, stream>>>(
+        <<<topk_grid_for(block_count), threads, 0, stream>>>(
             input.data_ptr<T>(), values.data_ptr<T>(),
             indices.data_ptr<int64_t>(), rows, cols, inner, items_per_thread,
             largest);
     TP_CUDA_CHECK(cudaGetLastError());
     return;
   }
-  int threads = 256;
-  if (cols < threads) {
-    threads = static_cast<int>(std::max<int64_t>(32, (cols + 31) / 32 * 32));
-  }
+  constexpr int threads = 256;
   const uint64_t total =
       static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
   const uint64_t target_blocks =
@@ -1053,7 +1076,7 @@ void launch_single_topk(const Tensor& input, Tensor& values, Tensor& indices,
   TP_CUDA_CHECK(cudaGetLastError());
   if (blocks_per_row > 1) {
     const dim3 finalize_grid = topk_grid_for(static_cast<uint64_t>(rows));
-    topk_single_finalize_kernel<T><<<finalize_grid, 32, 0, stream>>>(
+    topk_single_finalize_kernel<T><<<finalize_grid, TP_WARP_SIZE, 0, stream>>>(
         input.data_ptr<T>(), candidate_keys.data_ptr<Key>(),
         candidate_positions.data_ptr<int32_t>(), values.data_ptr<T>(),
         indices.data_ptr<int64_t>(), rows, cols, inner, blocks_per_row,
@@ -1119,9 +1142,8 @@ void launch_topk_cuda(const Tensor& input, Tensor& values, Tensor& indices,
     return;
   }
 
-  int threads = static_cast<int>(std::min<int64_t>(
-      ((cols + 31) / 32) * 32, static_cast<int64_t>(1024)));
-  if (threads < 32) threads = 32;
+  const int threads = static_cast<int>(std::min<int64_t>(
+      ((cols + TP_WARP_SIZE - 1) / TP_WARP_SIZE) * TP_WARP_SIZE, 1024));
   const int64_t max_index = static_cast<int64_t>(
       std::numeric_limits<uint32_t>::max() - 1024u);
   const bool use_32bit_index = input.numel() <= max_index &&
