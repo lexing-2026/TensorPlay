@@ -7,6 +7,8 @@
 #include "Utils.h"
 #include "CUDARuntime.h"
 #include "CUDALoops.cuh"
+#include "Atomic.cuh"
+#include "Macros.h"
 #include "AdvancedIndex.h"
 #include "Context.h"
 #include "OpMathType.h"
@@ -693,19 +695,20 @@ __global__ void count_nonzero_vec_kernel(const scalar_t* __restrict__ input,
         }
     }
 
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        count += __shfl_down_sync(0xffffffffffffffffull, count, offset);
+    constexpr int kLaneCount = TP_WARP_SIZE;
+    const int lane = threadIdx.x % kLaneCount;
+    const int warp = threadIdx.x / kLaneCount;
+    for (int offset = kLaneCount / 2; offset > 0; offset >>= 1) {
+        count += __shfl_down_sync(TP_WARP_MASK, count, offset);
     }
-    __shared__ int64_t warp_counts[32];
+    __shared__ int64_t warp_counts[kLaneCount];
     if (lane == 0) warp_counts[warp] = count;
     __syncthreads();
     if (warp == 0) {
-        const int warp_count = (blockDim.x + 31) / 32;
+        const int warp_count = (blockDim.x + kLaneCount - 1) / kLaneCount;
         count = lane < warp_count ? warp_counts[lane] : 0;
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            count += __shfl_down_sync(0xffffffffffffffffull, count, offset);
+        for (int offset = kLaneCount / 2; offset > 0; offset >>= 1) {
+            count += __shfl_down_sync(TP_WARP_MASK, count, offset);
         }
         if (lane == 0) tp_atomic_add64(
                                  reinterpret_cast<unsigned long long*>(out),

@@ -121,6 +121,10 @@ struct SortKeyGreaterOp {
     __device__ __forceinline__ bool operator()(K a, K b) const { return a > b; }
 };
 
+// The warp-scoped load/sort/store collectives are newer than the CUB
+// generation in the CoreX SDK, which selects the block radix path
+// for the same bounded sizes.
+#if HAS_WARP_MERGE_SORT()
 template <typename T, int SortSize>
 __global__ void sort_warp_merge_kernel(
     const T* __restrict__ in, T* __restrict__ vals, int64_t* __restrict__ idxs,
@@ -202,6 +206,7 @@ __global__ void sort_warp_merge_kernel(
         out_indices, static_cast<int>(d_size));
 }
 
+#endif
 template <typename T, int BlockThreads, int ItemsPerThread>
 __global__ void sort_block_radix_kernel(
     const T* __restrict__ in, T* __restrict__ vals, int64_t* __restrict__ idxs,
@@ -281,6 +286,7 @@ void launch_sort_block_radix(
     const Tensor& self_c, Tensor& values, Tensor& indices,
     int64_t slices, int64_t d_size, int64_t inner, bool descending) {
     auto stream = getCurrentCUDAStream().stream();
+#if HAS_WARP_MERGE_SORT()
     if (d_size <= 128) {
         dim3 block(32, 16);
         dim3 grid(static_cast<unsigned>((slices + 15) / 16));
@@ -289,6 +295,7 @@ void launch_sort_block_radix(
             indices.data_ptr<int64_t>(), slices, d_size, inner, descending);
         return;
     }
+#endif
     dim3 grid(static_cast<unsigned>(slices));
 #define TP_SORT_BLOCK_CASE(CAP, IPT) \
     if (d_size <= CAP) { \
@@ -299,11 +306,19 @@ void launch_sort_block_radix(
                 descending); \
         return; \
     }
+#if HAS_WARP_MERGE_SORT()
     TP_SORT_BLOCK_CASE(256, 4)
     TP_SORT_BLOCK_CASE(512, 8)
     TP_SORT_BLOCK_CASE(1024, 8)
     TP_SORT_BLOCK_CASE(2048, 8)
     TP_SORT_BLOCK_CASE(4096, 8)
+#else
+    TP_SORT_BLOCK_CASE(32, 2)
+    TP_SORT_BLOCK_CASE(128, 4)
+    TP_SORT_BLOCK_CASE(1024, 32)
+    TP_SORT_BLOCK_CASE(2048, 32)
+    TP_SORT_BLOCK_CASE(4096, 32)
+#endif
 #undef TP_SORT_BLOCK_CASE
 }
 

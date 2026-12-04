@@ -9,6 +9,15 @@
 #include <limits>
 #include <type_traits>
 
+// The warp-scoped load/sort/store collectives arrive with CUDA 11.6 (and
+// ROCm 7.0).  A toolchain that reports an earlier device API has the block
+// primitives only, and the sort dispatchers below pick the block path there.
+#if defined(USE_ROCM)
+#define HAS_WARP_MERGE_SORT() 1
+#else
+#define HAS_WARP_MERGE_SORT() (CUDA_VERSION >= 11060)
+#endif
+
 namespace tensorplay {
 namespace cuda {
 namespace topk_detail {
@@ -282,6 +291,10 @@ __global__ void bitonic_sort_selected_kernel(
   }
 }
 
+// The warp-scoped load/sort/store collectives arrive with a later CUB
+// generation than the CoreX SDK ships; the top-k launcher selects the
+// block radix path there instead.
+#if HAS_WARP_MERGE_SORT()
 template <typename T, int SortSize, int MaxBlockY>
 __launch_bounds__(32 * MaxBlockY)
 __global__ void warp_merge_sort_selected_kernel(
@@ -347,6 +360,7 @@ __global__ void warp_merge_sort_selected_kernel(
   StoreIndices(warp_storage.store_indices).Store(
       index_output, local_indices, valid_items);
 }
+#endif
 
 template <typename T, typename Key, int BlockThreads, int ItemsPerThread>
 __global__ void radix_sort_selected_kernel(
