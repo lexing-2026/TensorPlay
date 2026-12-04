@@ -18,8 +18,8 @@ enum Pad : int { Zeros = 0, Border = 1, Reflection = 2 };
 
 // Unnormalizes a coordinate from the -1..+1 scale to its pixel index value,
 // where each pixel is viewed as the area between (idx - 0.5) and (idx + 0.5).
-template <typename scalar_t>
-TP_GS_INLINE scalar_t unnormalize(scalar_t coord, int64_t size, bool align_corners) {
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t unnormalize(scalar_t coord, index_t size, bool align_corners) {
     if (align_corners) {
         // [-1, 1] -> [0, size - 1]
         return ((coord + 1) / 2) * (size - 1);
@@ -29,8 +29,8 @@ TP_GS_INLINE scalar_t unnormalize(scalar_t coord, int64_t size, bool align_corne
 }
 
 // Same as unnormalize, additionally returning d output / d input in *grad_in.
-template <typename scalar_t>
-TP_GS_INLINE scalar_t unnormalize_set_grad(scalar_t coord, int64_t size,
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t unnormalize_set_grad(scalar_t coord, index_t size,
                                            bool align_corners, scalar_t* grad_in) {
     if (align_corners) {
         *grad_in = static_cast<scalar_t>(size - 1) / 2;
@@ -40,8 +40,8 @@ TP_GS_INLINE scalar_t unnormalize_set_grad(scalar_t coord, int64_t size,
     return ((coord + 1) * size - 1) / 2;
 }
 
-template <typename scalar_t>
-TP_GS_INLINE scalar_t clip_coordinates(scalar_t in, int64_t clip_limit) {
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t clip_coordinates(scalar_t in, index_t clip_limit) {
     scalar_t lo = static_cast<scalar_t>(0);
     scalar_t hi = static_cast<scalar_t>(clip_limit - 1);
     return in < lo ? lo : (in > hi ? hi : in);
@@ -49,8 +49,8 @@ TP_GS_INLINE scalar_t clip_coordinates(scalar_t in, int64_t clip_limit) {
 
 // Border clip with gradient: the borders themselves count as out of bounds,
 // so the gradient is zero unless strictly inside (0, clip_limit - 1).
-template <typename scalar_t>
-TP_GS_INLINE scalar_t clip_coordinates_set_grad(scalar_t in, int64_t clip_limit,
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t clip_coordinates_set_grad(scalar_t in, index_t clip_limit,
                                                 scalar_t* grad_in) {
     if (in <= static_cast<scalar_t>(0)) {
         *grad_in = static_cast<scalar_t>(0);
@@ -67,9 +67,9 @@ TP_GS_INLINE scalar_t clip_coordinates_set_grad(scalar_t in, int64_t clip_limit,
 
 // Reflects coordinates until they fall between low and high (inclusive).
 // Bounds are passed as twice their value so half-integers stay integral.
-template <typename scalar_t>
-TP_GS_INLINE scalar_t reflect_coordinates(scalar_t in, int64_t twice_low,
-                                          int64_t twice_high) {
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t reflect_coordinates(scalar_t in, index_t twice_low,
+                                          index_t twice_high) {
     if (twice_low == twice_high) {
         return static_cast<scalar_t>(0);
     }
@@ -84,9 +84,9 @@ TP_GS_INLINE scalar_t reflect_coordinates(scalar_t in, int64_t twice_low,
     return span - extra + min;
 }
 
-template <typename scalar_t>
-TP_GS_INLINE scalar_t reflect_coordinates_set_grad(scalar_t in, int64_t twice_low,
-                                                   int64_t twice_high, scalar_t* grad_in) {
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t reflect_coordinates_set_grad(scalar_t in, index_t twice_low,
+                                                   index_t twice_high, scalar_t* grad_in) {
     if (twice_low == twice_high) {
         *grad_in = static_cast<scalar_t>(0);
         return static_cast<scalar_t>(0);
@@ -113,16 +113,16 @@ TP_GS_INLINE scalar_t reflect_coordinates_set_grad(scalar_t in, int64_t twice_lo
 
 // Maps out-of-boundary coordinates back into bounds; only affects
 // padding_mode == Border or Reflection.
-template <typename scalar_t>
-TP_GS_INLINE scalar_t compute_coordinates(scalar_t coord, int64_t size,
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t compute_coordinates(scalar_t coord, index_t size,
                                           int padding_mode, bool align_corners) {
     if (padding_mode == Pad::Border) {
         coord = clip_coordinates(coord, size);
     } else if (padding_mode == Pad::Reflection) {
         if (align_corners) {
-            coord = reflect_coordinates(coord, 0, 2 * (size - 1));
+            coord = reflect_coordinates(coord, index_t{0}, 2 * (size - 1));
         } else {
-            coord = reflect_coordinates(coord, -1, 2 * size - 1);
+            coord = reflect_coordinates(coord, index_t{-1}, 2 * size - 1);
         }
         coord = clip_coordinates(coord, size);
     }
@@ -130,16 +130,16 @@ TP_GS_INLINE scalar_t compute_coordinates(scalar_t coord, int64_t size,
 }
 
 // Normalized grid coordinate -> source pixel index.
-template <typename scalar_t>
-TP_GS_INLINE scalar_t compute_source_index(scalar_t coord, int64_t size,
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t compute_source_index(scalar_t coord, index_t size,
                                            int padding_mode, bool align_corners) {
     coord = unnormalize(coord, size, align_corners);
     return compute_coordinates(coord, size, padding_mode, align_corners);
 }
 
 // Same, additionally returning d source / d grid-coordinate in *grad_in.
-template <typename scalar_t>
-TP_GS_INLINE scalar_t compute_source_index_set_grad(scalar_t coord, int64_t size,
+template <typename scalar_t, typename index_t>
+TP_GS_INLINE scalar_t compute_source_index_set_grad(scalar_t coord, index_t size,
                                                     int padding_mode, bool align_corners,
                                                     scalar_t* grad_in) {
     scalar_t grad_clip, grad_refl;
@@ -149,9 +149,9 @@ TP_GS_INLINE scalar_t compute_source_index_set_grad(scalar_t coord, int64_t size
         *grad_in = (*grad_in) * grad_clip;
     } else if (padding_mode == Pad::Reflection) {
         if (align_corners) {
-            coord = reflect_coordinates_set_grad(coord, 0, 2 * (size - 1), &grad_refl);
+            coord = reflect_coordinates_set_grad(coord, index_t{0}, 2 * (size - 1), &grad_refl);
         } else {
-            coord = reflect_coordinates_set_grad(coord, -1, 2 * size - 1, &grad_refl);
+            coord = reflect_coordinates_set_grad(coord, index_t{-1}, 2 * size - 1, &grad_refl);
         }
         coord = clip_coordinates_set_grad(coord, size, &grad_clip);
         *grad_in = (*grad_in) * grad_refl * grad_clip;
@@ -163,8 +163,9 @@ TP_GS_INLINE bool within_bounds_2d(int64_t h, int64_t w, int64_t H, int64_t W) {
     return h >= 0 && h < H && w >= 0 && w < W;
 }
 
-TP_GS_INLINE bool within_bounds_3d(int64_t d, int64_t h, int64_t w,
-                                   int64_t D, int64_t H, int64_t W) {
+template <typename index_t>
+TP_GS_INLINE bool within_bounds_3d(index_t d, index_t h, index_t w,
+                                   index_t D, index_t H, index_t W) {
     return d >= 0 && d < D && h >= 0 && h < H && w >= 0 && w < W;
 }
 
