@@ -12,10 +12,9 @@
 #include "Exception.h"
 #include "CUDARuntime.h"
 #include "CUDAContext.h"
+#include "CudaBlasCompat.h"
 
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
-#include <cublasLt.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -174,13 +173,12 @@ std::shared_ptr<Int8GemmPlan> get_int8_gemm_plan(int64_t M, int64_t N,
     auto plan = std::make_shared<Int8GemmPlan>();
     plan->device = device;
 
-    constexpr cublasComputeType_t compute_type = CUBLAS_COMPUTE_32I;
     constexpr cudaDataType_t scale_type = CUDA_R_32I;
     constexpr cudaDataType_t ab_type = CUDA_R_8I;
     constexpr cudaDataType_t c_type = CUDA_R_32I;
 
-    CUBLASLT_CHECK(cublasLtMatmulDescCreate(&plan->matmul_desc, compute_type,
-                                            scale_type));
+    CUBLASLT_CHECK(create_blas_matmul_desc(&plan->matmul_desc, kBlasCompute32I,
+                                          scale_type));
     cublasOperation_t op_n = CUBLAS_OP_N;
     CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(
         plan->matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_n, sizeof(op_n)));
@@ -376,7 +374,7 @@ bool int8_gemm_transposed_ex(const Tensor& self, const Tensor& mat2,
         &alpha, mat2.data_ptr(), CUDA_R_8I, static_cast<int>(K),
         self.data_ptr(), CUDA_R_8I, static_cast<int>(K), &beta,
         result.data_ptr(), CUDA_R_32I, static_cast<int>(N),
-        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        kBlasCompute32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     return status == CUBLAS_STATUS_SUCCESS;
 }
 

@@ -1092,7 +1092,11 @@ Tensor fp16_linear(const Tensor& input, const Tensor& weight, const std::optiona
         checked(cublasGetMathMode(handle,&restore.math));
         checked(cublasGetPointerMode(handle,&restore.pointer));
         checked(cublasSetStream(handle,stream));
+#if defined(USE_COREX)
+        checked(cublasSetMathMode(handle,CUBLAS_DEFAULT_MATH));
+#else
         checked(cublasSetMathMode(handle,CUBLAS_PEDANTIC_MATH));
+#endif
         checked(cublasSetPointerMode(handle,CUBLAS_POINTER_MODE_HOST));
         const float alpha=1.f,beta=0.f;
         checked(cublasSgemm(handle,CUBLAS_OP_T,CUBLAS_OP_N,n,rows,k,&alpha,
