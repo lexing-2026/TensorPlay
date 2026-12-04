@@ -49,8 +49,8 @@ QParams choose_qparams_host(double min, double max, int64_t qmin,
         min = max_scale * static_cast<double>(symmetric_qmin);
         max = max_scale * static_cast<double>(symmetric_qmax);
     }
-    min = std::min(min, 0.0);
-    max = std::max(max, 0.0);
+    min = std::min<double>(min, 0.0);
+    max = std::max<double>(max, 0.0);
     TP_CHECK(qmin < qmax, "choose qparams: qmin must be < qmax");
     double scale = (max - min) / static_cast<double>(qmax - qmin);
     if (static_cast<float>(scale) == 0.0f ||
