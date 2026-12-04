@@ -163,6 +163,50 @@ elementwise fan-out.  They share one Ninja pool sized from physical memory
 (`TP_COREX_MB_PER_JOB`, default 6000); override the pool with
 `TP_COREX_JOBS=<n>`.  Keep the job count low on a shared machine.
 
+## Distributed
+
+The collectives need no separate backend: the SDK ships its collective library
+under the CUDA spelling, so a `ProcessGroupNCCL` created by this build talks to
+the device fabric through the same `nccl.h` surface.  The header the SDK
+provides forward-declares the CUDA entry points and maps them onto the vendor
+implementation, which is why `NCCLContext.cpp` compiles unchanged; only the
+library search path changes.
+
+```bash
+export LD_LIBRARY_PATH=$COREX_PATH/lib64:$LD_LIBRARY_PATH
+```
+
+Available backends in a CoreX build:
+
+| backend | transport | notes |
+| --- | --- | --- |
+| `nccl` | device fabric (vendor collective library) | the only device backend; all-reduce, broadcast, all-gather, reduce-scatter, all-to-all |
+| `gloo` | TCP / shared memory | CPU tensors and host-side rendezvous |
+| `mpi` | MPI | when the build finds MPI |
+
+The RPC layer (tensorpipe) stays off, the same envelope the MACA lane uses, so
+`tp.distributed.rpc` is not part of a CoreX build.
+
+A single-rank device group still exercises the whole path — unique-id
+exchange, communicator creation, stream association and every collective
+entry point — so it is the check a one-card host can run:
+
+```python
+import tensorplay as tp
+
+tp.distributed.init_process_group(
+    backend="nccl", init_method="file:///tmp/corex-store", world_size=1, rank=0
+)
+x = tp.ones(8, 8, device="cuda")
+tp.distributed.all_reduce(x, op=tp.distributed.ReduceOp.SUM)
+tp.distributed.destroy_process_group()
+```
+
+`benchmark/validate_corex_distributed.py` runs both groups: a multi-process
+`gloo` group over a TCP store, and the single-rank `nccl` group above.  The
+multi-process `gloo` case covers rendezvous, the store and the dispatch on
+more than one participant, which a single card cannot do for `nccl`.
+
 ## Validating
 
 The numerical acceptance script compares device results against a CPU
@@ -177,3 +221,11 @@ It covers forward consistency across fp32/fp16/bf16 and the integer path,
 conv2d/conv3d, the fused attention kernel against composed math, backward
 gradients against a finite-difference reference, and the quantized fallback.
 The exit status is non-zero when any case exceeds its tolerance.
+
+Collective acceptance is separate, because a forward/backward run says nothing
+about whether a process group actually enqueues its reductions:
+
+```bash
+python3 benchmark/validate_corex_distributed.py
+python3 benchmark/validate_corex_distributed.py --gloo-world-size 3 --skip-nccl
+```
