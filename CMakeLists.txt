@@ -36,16 +36,22 @@ if(NOT DEFINED USE_CUDA)
 endif()
 option(USE_CUDA "Enable CUDA support" ${USE_CUDA})
 option(USE_METAX "Enable MetaX GPU (MACA) support" OFF)
+option(USE_COREX "Enable 天数智芯 Iluvatar (CoreX) support" OFF)
 if(USE_METAX AND USE_CUDA)
     message(FATAL_ERROR
         "USE_CUDA and USE_METAX are mutually exclusive; pick one GPU backend per build.")
 endif()
-if(USE_METAX)
-    # The MACA build reuses the CUDA backend sources, so the CUDA-language
-    # path stays off while the CUDA-flavoured code paths stay on.
+if(USE_COREX AND (USE_CUDA OR USE_ROCM OR USE_METAX))
+    message(FATAL_ERROR
+        "USE_COREX is mutually exclusive with USE_CUDA, USE_ROCM and USE_METAX; "
+        "pick one GPU backend per build.")
+endif()
+if(USE_METAX OR USE_COREX)
+    # The MACA and CoreX builds reuse the CUDA backend sources, so the
+    # CUDA-language path stays off while the CUDA-flavoured code paths stay on.
     set(USE_CUDA OFF)
 endif()
-if(USE_CUDA OR USE_METAX)
+if(USE_CUDA OR USE_METAX OR USE_COREX)
     set(TP_CUDA_ENABLED ON)
 else()
     set(TP_CUDA_ENABLED OFF)
@@ -83,6 +89,19 @@ if(USE_METAX)
     if(NOT TP_MACA_FOUND)
         message(FATAL_ERROR
             "USE_METAX requested but no usable MACA SDK was found. Set MACA_PATH to the SDK root.")
+    endif()
+endif()
+
+# 天数智芯 Iluvatar support through the CoreX SDK.  The SDK supplies both a
+# CUDA-shaped runtime/library set and its own clang++ device driver, so the
+# backend sources stay the CUDA ones and the module only resolves paths and
+# compile flags.
+if(USE_COREX)
+    include(cmake/LoadCOREX.cmake)
+    if(NOT TP_COREX_FOUND)
+        message(FATAL_ERROR
+            "USE_COREX requested but no usable CoreX SDK was found. "
+            "Set COREX_PATH to the SDK root (default /usr/local/corex).")
     endif()
 endif()
 
@@ -225,6 +244,13 @@ elseif(USE_METAX)
     # consume those headers, next to their compile definitions.
     string(APPEND CMAKE_CXX_FLAGS " -DUSE_CUDA")
     message(STATUS "GPU backend: MACA (${TP_MACA_PATH})")
+elseif(USE_COREX)
+    # No CUDA toolkit: clang++ from the CoreX SDK compiles the CUDA sources
+    # for the ivcore ISA, and the SDK's CUDA-named headers and libraries
+    # provide the runtime surface.  The device sources are compiled by the
+    # rule in cmake/LoadCOREX.cmake; the host sources use the same headers.
+    string(APPEND CMAKE_CXX_FLAGS " -DUSE_CUDA")
+    message(STATUS "GPU backend: CoreX (${TP_COREX_PATH})")
 else()
     message(STATUS "CUDA support disabled by user or not found.")
 endif()
@@ -1379,6 +1405,13 @@ if(USE_METAX AND TP_USE_TENSORPIPE)
     message(STATUS "tensorpipe disabled for the MACA backend")
 endif()
 
+if(USE_COREX AND TP_USE_TENSORPIPE)
+    # tensorpipe probes for a CUDA toolkit of its own and has no CoreX
+    # transport; the RPC layer stays out of a CoreX build until one exists.
+    set(TP_USE_TENSORPIPE OFF CACHE BOOL "" FORCE)
+    message(STATUS "tensorpipe disabled for the CoreX backend")
+endif()
+
 if(TP_USE_GLOO AND NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(WARNING "Gloo can only be used on 64-bit systems.")
     set(TP_USE_GLOO OFF)
@@ -1626,7 +1659,7 @@ if(TP_CUDA_ENABLED AND TARGET tensorpipe_cuda)
     target_link_libraries(_C PRIVATE tensorpipe_cuda)
 endif()
 
-if(TP_CUDA_ENABLED AND NOT USE_METAX)
+if(TP_CUDA_ENABLED AND NOT USE_METAX AND NOT USE_COREX)
     target_compile_definitions(_C PRIVATE TENSORPLAY_TENSORPIPE_CUDA)
 endif()
 
@@ -1642,6 +1675,15 @@ if(USE_METAX)
     target_compile_definitions(_C PRIVATE USE_METAX)
     target_link_directories(_C PRIVATE ${TP_MACA_LIBRARY_DIR})
     target_link_libraries(_C PRIVATE ${TP_MACA_LIBRARIES})
+elseif(USE_COREX)
+    # The bindings query devices, copy bytes and capture graphs through the
+    # CUDA naming; those entry points live in the CoreX libraries.  The
+    # include set is the SDK's own CUDA surface.
+    target_include_directories(_C PRIVATE ${TP_COREX_HOST_INCLUDE_DIRS})
+    target_compile_definitions(_C PRIVATE USE_COREX USE_CUDA)
+    target_link_directories(_C PRIVATE ${TP_COREX_LIBRARY_DIR})
+    target_link_libraries(_C PRIVATE ${TP_COREX_LIBRARIES})
+    target_link_options(_C PRIVATE "-Wl,-rpath,${TP_COREX_LIBRARY_DIR}")
 elseif(TP_CUDA_ENABLED)
     target_link_libraries(_C PRIVATE CUDA::cudart)
 endif()
