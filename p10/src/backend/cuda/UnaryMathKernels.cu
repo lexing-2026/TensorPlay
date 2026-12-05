@@ -195,11 +195,16 @@ Tensor& logit_out_cuda(const Tensor& self, std::optional<double> eps, Tensor& ou
 // Reflection to a positive argument, recurrence up to ten, then the
 // asymptotic series in 1/v^2.  The poles are compile-time constants: a signed
 // zero keeps its one-sided limit and a negative integer has no finite value.
-// The series is written out rather than looped over a coefficient table: the
-// table form costs the device backend minutes of code generation, and the
-// expanded form is both faster to compile and identical in value.
+// The series is written out rather than looped over a coefficient table so the
+// device backend keeps it in registers.
 struct DigammaWideFn : GenFnBase<DigammaWideFn> {
     __host__ __device__ double run(double v) const {
+#if defined(USE_COREX)
+        // This device has no double-precision transcendental instructions:
+        // log and tan on doubles return degenerate values, so the wide entry
+        // evaluates in single precision and widens the result once.
+        return static_cast<double>(runf(static_cast<float>(v)));
+#else
         double result = 0.0;
         if (v == 0.0) return ::copysign(HUGE_VAL, -v);
         if (v < 0.0) {
@@ -227,6 +232,7 @@ struct DigammaWideFn : GenFnBase<DigammaWideFn> {
             y = z * y;
         }
         return ::log(v) - (0.5 / v) - y + result;
+#endif
     }
 
 #if defined(USE_COREX)
