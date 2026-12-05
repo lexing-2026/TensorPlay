@@ -531,6 +531,7 @@ for step in range(200):
 | `fully_shard` | 参数、梯度与优化器状态。一维 mesh 是 FSDP；二维 `(replicate, shard)` mesh 是 HSDP。 |
 | `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | 张量并行。Column 切输出特征、反向归约输入梯度；Row 切输入特征、前向归约部分和；QKV 保证每个 Rank 的分片按整头对齐。 |
 | 序列并行投影 | `sequence_parallel=True` 时残差流同时按序列轴切分：Column 层计算前 all-gather 序列，Row 层把部分和合并与 reduce-scatter 合成一步，token embedding 只保留本 Rank 的位置；LayerNorm 与残差因此在分片上运行。`gather_sequence` 在输出头或 loss 之前恢复完整序列。 |
+| `context_parallel_attention` | 上下文并行。每个 Rank 持有一段连续序列；注意力 all-gather 组内 K/V 块，施加带块偏移的因果掩码，反向把每块的 K/V 梯度 reduce-scatter 回各自的 Rank。残差流与 MLP 始终在较短的块上运行。 |
 | `VocabParallelEmbedding` / `VocabParallelHead` | 词表行。查表时 all-reduce 其他 Rank 持有的行；输出头交换 hidden 状态，而不是 `vocab × hidden` 权重。 |
 | `ZeroRedundancyOptimizer` | 在数据并行组上切分优化器状态，随后 all-gather 更新后的参数。 |
 | `pipeline()` + `Schedule1F1B` | 层阶段。激活发送到下一阶段、梯度从前一阶段接收，与本地 micro-batch 重叠。 |
@@ -566,6 +567,16 @@ sharded = apply_tensor_parallel(
 在调用时传 `sequence_parallel=True`，并在计划里加 `"pos": "sequence"`，可把复制型位置表也接入序列分片区域。模型在复制型输出头之前调用 `gather_sequence(x, group, reduce_grad=False)`：loss 侧已经持有完整梯度，反向应保留本 Rank 的序列切片而不是再求和。
 
 `apply_tensor_parallel` 返回现在持有 Rank 本地分片的参数名（上面的 `sharded`）。这些权重不应再参与数据并行的逐元素归约：要么纯张量并行，要么在二维 `(dp, tp)` mesh 的正交维度上套 DDP。复制型张量——LayerNorm、位置表、Row 并行的 bias——仍参与归约。
+
+上下文并行可以与序列分片的残差流组合，但并不依赖它：模型把序列切成每 Rank 一段连续块，把带块偏移的全局位置 id 传给位置表，并调用
+
+```python
+from tensorplay.nn.parallel import context_parallel_attention
+
+out = context_parallel_attention(q, k, v, cp_group, is_causal=True)
+```
+
+query/key/value 以 `(batch, heads, sequence, head_dim)` 布局持有本地块，返回值是同一段 query 块的输出。参数在组内保持复制，每个 Rank 看到不同的 token，因此对该组做普通的数据并行梯度归约即可得到完整梯度。因果模型下，all-gather 只保留到本块末尾为止的前缀。
 
 配合词表分片输出头，每步跨 Rank 的载荷只剩 hidden 状态交换和每 token 的归一化向量，而不是输出投影或 embedding 表。在没有 GPUDirect P2P 的双卡主机上，这正是 1→2 扩展能高于稠密 DDP 基线的原因。
 

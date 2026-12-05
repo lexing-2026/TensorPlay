@@ -532,6 +532,7 @@ for step in range(200):
 | `fully_shard` | Parameters, gradients and optimizer state. A 1-D mesh is FSDP; a 2-D `(replicate, shard)` mesh is HSDP. |
 | `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | Tensor parallelism. Column shards the output features and reduces the input gradient; row shards the input features and reduces the partial outputs; QKV keeps each rank's shard aligned to whole attention heads. |
 | Sequence-parallel projections | With `sequence_parallel=True`, the residual stream is also sharded along the sequence axis: column layers all-gather the sequence before computing, row layers sum and reduce-scatter their partial outputs in one pass, and the token embedding keeps only this rank's positions. Norms and residuals then run on the shard. `gather_sequence` restores the full sequence before a head or loss. |
+| `context_parallel_attention` | Context parallelism. Each rank owns one contiguous sequence block; attention all-gathers the group's key/value blocks, applies a causal mask shifted by the block offset, and the gather backward reduce-scatters each block's key/value gradient home. The residual stream and MLP stay on the shorter block. |
 | `VocabParallelEmbedding` / `VocabParallelHead` | Vocabulary rows. A token lookup all-reduces the rows owned by other ranks; the head exchanges hidden states instead of the `vocab × hidden` weight. |
 | `ZeroRedundancyOptimizer` | Optimizer state across the data-parallel group, then all-gathers the updated parameters. |
 | `pipeline()` + `Schedule1F1B` | Layer stages. Activations are sent to the next stage and gradients received from it while local micro-batches overlap. |
@@ -567,6 +568,16 @@ sharded = apply_tensor_parallel(
 Set `sequence_parallel=True` on the call and add `"pos": "sequence"` to the plan to wrap a replicated positional table whose output should enter the sharded region. The model then calls `gather_sequence(x, group, reduce_grad=False)` before a replicated head, because the loss already holds the complete gradient and the backward must keep this rank's sequence slice.
 
 `apply_tensor_parallel` returns the qualified parameter names that now hold rank-local shards (`sharded`, above). Keep those weights out of a data-parallel element-wise reduction: either run pure tensor parallelism, or wrap the model in DDP over the orthogonal axis of a 2-D `(dp, tp)` mesh. Replicated tensors — norms, positional tables, row-parallel biases — stay in the reduction.
+
+Context parallelism composes with the sequence-sharded residual stream but does not need it: a model splits the sequence into one contiguous block per rank, passes the global position ids (block offset included) to its positional embedding, and calls
+
+```python
+from tensorplay.nn.parallel import context_parallel_attention
+
+out = context_parallel_attention(q, k, v, cp_group, is_causal=True)
+```
+
+The query, key and value tensors hold the local block in `(batch, heads, sequence, head_dim)` layout. The result is the same block of query outputs. Parameters stay replicated over the group and each rank sees different tokens, so an ordinary data-parallel gradient reduction over that group produces the full gradient. For a causal model the gather only retains the prefix up to the end of the local block.
 
 Combined with the vocabulary-sharded head, the per-step cross-rank payload is the hidden-state exchange and the per-token normalizers, not the output projection or the embedding table. On a two-GPU host without GPUDirect peer access this is what makes 1→2 scaling stay above the dense-DDP baseline.
 

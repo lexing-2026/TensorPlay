@@ -16,6 +16,10 @@ from tensorplay.nn.parallel.vocab_parallel import (
     VocabParallelHead,
     vocab_parallel_cross_entropy,
 )
+from tensorplay.nn.parallel.context_parallel import (
+    context_parallel_attention,
+    local_sequence_bounds,
+)
 from tensorplay.nn.parallel.tensor_parallel import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -37,7 +41,9 @@ __all__ = [
     "VocabParallelEmbedding",
     "VocabParallelHead",
     "apply_tensor_parallel",
+    "context_parallel_attention",
     "gather_sequence",
+    "local_sequence_bounds",
     "tp_sharded_parameter_names",
     "vocab_parallel_cross_entropy",
 ]
