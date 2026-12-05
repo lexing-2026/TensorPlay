@@ -648,7 +648,13 @@ class DistributedDataParallel(Module, Joinable):
         if len(params) != 1:
             self._log_and_throw(
                 RuntimeError, "row-sparse reduction needs one parameter per bucket")
-        rows, cols = bstate["shapes"][0]
+        shape = bstate["shapes"][0]
+        if len(shape) != 2:
+            self._log_and_throw(
+                RuntimeError,
+                "row-sparse reduction expects a 2-D parameter, got shape "
+                f"{tuple(shape)}")
+        rows, cols = shape
         grad = buffer.view(rows, cols)
         index = (grad != 0).any(dim=1).nonzero().reshape(-1)
         touched = int(index.numel())
