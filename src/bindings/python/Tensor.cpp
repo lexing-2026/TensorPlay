@@ -2548,14 +2548,19 @@ void init_tensor(py::module_& m) {
         }, py::arg("other"))
         .def_property_readonly("is_cuda", [](const Tensor& self) { return self.device().type() == DeviceType::CUDA; })
         .def_property_readonly("is_meta", [](const Tensor& self) { return self.device().type() == DeviceType::Meta; })
-        .def("pin_memory", [](const Tensor& self) {
+        .def("pin_memory", [](const Tensor& self, std::optional<Device> device) {
+             // Pinned memory comes from one host pool shared by every device,
+             // so the requested device only selects where the pages are
+             // registered; the tensor itself stays on the host.
+             (void)device;
              Tensor result(self.pin_memory());
              tensorplay::tpx::impl::set_requires_grad(result, self.requires_grad());
              return result;
-        })
-        .def("is_pinned", [](const Tensor& self) {
+        }, "device"_a = std::nullopt)
+        .def("is_pinned", [](const Tensor& self, std::optional<Device> device) {
+             (void)device;
              return self.is_pinned();
-        })
+        }, "device"_a = std::nullopt)
 #ifdef USE_CUDA
         .def("record_stream", [](const Tensor& self, py::object stream_object) {
              // Accept both tensorplay.cuda.Stream and the underlying
