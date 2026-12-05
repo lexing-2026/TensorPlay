@@ -18,6 +18,7 @@
 #include "cpu/vec/vec.h"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace tensorplay {
 namespace cpu {
@@ -150,11 +151,26 @@ bool unary_chunk(const T* s, T* d, int64_t begin, int64_t end, int op,
             }
             break;
         case vecunary::VOp::GeluNone:
+#ifdef CPU_CAPABILITY_AVX2
+            // The float copy answers from the fitted polynomial on |x| <= 2.12
+            // and from erf() outside it; the double copy keeps the erf form.
+            if constexpr (std::is_same_v<T, float>) {
+                for (; i + W <= end; i += W)
+                    V::loadu(s + i).gelu_none().store(d + i);
+            } else {
+                for (; i + W <= end; i += W) {
+                    const V x = V::loadu(s + i);
+                    const T kAlpha = static_cast<T>(0.70710678118654752440);
+                    (T(0.5) * x * (V(T(1)) + (x * V(kAlpha)).erf())).store(d + i);
+                }
+            }
+#else
             for (; i + W <= end; i += W) {
                 const V x = V::loadu(s + i);
                 const T kAlpha = static_cast<T>(0.70710678118654752440);
                 (T(0.5) * x * (V(T(1)) + (x * V(kAlpha)).erf())).store(d + i);
             }
+#endif
             break;
         case vecunary::VOp::GeluTanh:
             for (; i + W <= end; i += W) {

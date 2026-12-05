@@ -232,7 +232,39 @@ struct Vectorized<float> {
         _mm256_xor_ps(sign_bit, _mm256_mul_ps(values, values)));
     const __m256 r = _mm256_sub_ps(one, _mm256_mul_ps(p, decay));
     return _mm256_or_ps(_mm256_and_ps(sign_bit, values), r);
-  }  Vectorized<float> erfc() const {
+  }
+  // GELU's exact form through a polynomial: on |z| = |x|/sqrt(2) <= 1.5 the
+  // sixth-order odd fit of erf (the same one the AVX-512 body uses) answers to
+  // 7e-7, well inside the float rounding of the product, and it drops the
+  // division, the exp and the five-term tail from the hot path.  A chunk with
+  // any lane outside the fitted range -- or a NaN, which fails the compare --
+  // takes erf() for the whole vector, so no lane ever sees a half-applied form.
+  Vectorized<float> gelu_none() const {
+    const __m256 x = values;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 z = _mm256_mul_ps(_mm256_set1_ps(0.7071067811865476f), x);
+    const __m256 abs_z = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), z);
+    if (_mm256_movemask_ps(
+            _mm256_cmp_ps(abs_z, _mm256_set1_ps(1.5f), _CMP_LE_OQ)) == 0xff) {
+      const __m256 q = _mm256_mul_ps(z, z);
+      __m256 p = _mm256_set1_ps(0.0000473397310f);
+      p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(-0.000664962729f));
+      p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(0.00495391422f));
+      p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(-0.0266572969f));
+      p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(0.112756411f));
+      p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(-0.376113147f));
+      p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(1.12837863f));
+      const __m256 cdf = _mm256_add_ps(one, _mm256_mul_ps(z, p));
+      return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), cdf);
+    }
+    // erf() answers on the operand, so the x/sqrt(2) scaling has to be the
+    // vector handed over -- evaluating erf(x) here would put every lane that
+    // shares a vector with the tail on the wrong curve.
+    return _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_set1_ps(0.5f), x),
+        _mm256_add_ps(one, Vectorized<float>(z).erf().values));
+  }
+  Vectorized<float> erfc() const {
     return tensorplay::tpsleef::erfc(values);
   }
   Vectorized<float> exp() const {
