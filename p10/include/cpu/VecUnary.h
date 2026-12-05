@@ -891,8 +891,27 @@ inline __m256 v_sigmoid_f32_fast(__m256 x, __m256 one, __m256 signbit) {
 
 __attribute__((target("avx2,fma"), always_inline))
 inline __m256 v_gelu_none_f32(__m256 x, __m256 one) {
+    // Same split the AVX-512 body makes: the sixth-order odd fit of erf on
+    // |z| <= 1.5 costs six FMAs, and erf() answers the vector only when a lane
+    // leaves that range.  The fit is the one in gelu_poly_f32_512, whose cdf
+    // error on the fitted interval is 7e-7.
     const __m256 kAlpha = _mm256_set1_ps(static_cast<float>(0.70710678118654752440));
-    __m256 cdf = _mm256_add_ps(one, v_erf_f32_impl(_mm256_mul_ps(kAlpha, x)));
+    const __m256 z = _mm256_mul_ps(kAlpha, x);
+    const __m256 abs_z = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), z);
+    if (_mm256_movemask_ps(
+            _mm256_cmp_ps(abs_z, _mm256_set1_ps(1.5f), _CMP_LE_OQ)) == 0xff) {
+        const __m256 q = _mm256_mul_ps(z, z);
+        __m256 p = _mm256_set1_ps(0.0000473397310f);
+        p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(-0.000664962729f));
+        p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(0.00495391422f));
+        p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(-0.0266572969f));
+        p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(0.112756411f));
+        p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(-0.376113147f));
+        p = _mm256_fmadd_ps(p, q, _mm256_set1_ps(1.12837863f));
+        const __m256 cdf = _mm256_add_ps(one, _mm256_mul_ps(z, p));
+        return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), cdf);
+    }
+    const __m256 cdf = _mm256_add_ps(one, v_erf_f32_impl(z));
     return _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), cdf);
 }
 
