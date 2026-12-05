@@ -200,9 +200,31 @@ Tensor& logit_out_cuda(const Tensor& self, std::optional<double> eps, Tensor& ou
 struct DigammaWideFn : GenFnBase<DigammaWideFn> {
     __host__ __device__ double run(double v) const {
 #if defined(USE_COREX)
-        // This device has no double-precision transcendental instructions:
-        // log and tan on doubles return degenerate values, so the wide entry
-        // evaluates in single precision and widens the result once.
+        // This device has no wide transcendental functions: log and exp return
+        // constants for double arguments, so the finite value is evaluated in
+        // single precision.  Poles and non-finite inputs are assembled from
+        // their double bit patterns, because widening a single-precision
+        // special value does not preserve it on this device.
+        const unsigned long long bits =
+            __builtin_bit_cast(unsigned long long, v);
+        const unsigned long long exponent = (bits >> 52) & 0x7ffull;
+        const unsigned long long mantissa = bits & 0x000fffffffffffffull;
+        if (exponent == 0x7ffull) {  // infinity or NaN
+            const bool positive_infinity = mantissa == 0 && (bits >> 63) == 0;
+            return __builtin_bit_cast(
+                double, positive_infinity ? 0x7ff0000000000000ull
+                                          : 0x7ff8000000000000ull);
+        }
+        if (bits == 0ull) {  // +0
+            return __builtin_bit_cast(double, 0xfff0000000000000ull);
+        }
+        if (bits == 0x8000000000000000ull) {  // -0
+            return __builtin_bit_cast(double, 0x7ff0000000000000ull);
+        }
+        if ((bits >> 63) != 0 && exponent >= 1023 && mantissa == 0) {
+            // A negative integer is a pole.
+            return __builtin_bit_cast(double, 0x7ff8000000000000ull);
+        }
         return static_cast<double>(runf(static_cast<float>(v)));
 #else
         double result = 0.0;
