@@ -20,8 +20,10 @@ from tensorplay.nn.parallel.tensor_parallel import (
     ColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    SequenceParallelOutput,
     VocabParallelEmbedding,
     apply_tensor_parallel,
+    gather_sequence,
     tp_sharded_parameter_names,
 )
 
@@ -31,9 +33,11 @@ __all__ = [
     "DistributedDataParallel",
     "QKVParallelLinear",
     "RowParallelLinear",
+    "SequenceParallelOutput",
     "VocabParallelEmbedding",
     "VocabParallelHead",
     "apply_tensor_parallel",
+    "gather_sequence",
     "tp_sharded_parameter_names",
     "vocab_parallel_cross_entropy",
 ]

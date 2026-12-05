@@ -109,6 +109,160 @@ class _GatherForward(Function):
         return grad[..., start : start + width], None
 
 
+def _sequence_dim(dim: int, rank: int) -> int:
+    return dim if dim >= 0 else dim + rank
+
+
+def _all_gather_dim(tensor, group, dim: int):
+    """Concatenate every rank's local shard along ``dim``."""
+    world = _group_size(group)
+    if world == 1:
+        return tensor
+    moved = tensor.movedim(dim, 0).contiguous()
+    parts = [tp.empty_like(moved) for _ in range(world)]
+    _dist().all_gather(parts, moved, group=group)
+    return tp.cat(parts, dim=0).movedim(0, dim)
+
+
+def _reduce_scatter_dim(tensor, group, dim: int):
+    """Sum the tensors across ranks, then keep this rank's slice along ``dim``."""
+    world = _group_size(group)
+    if world == 1:
+        return tensor
+    moved = tensor.movedim(dim, 0).contiguous()
+    size = moved.shape[0]
+    if size % world:
+        raise ValueError(f"sequence length {size} must divide by {world} ranks")
+    out = tp.empty(
+        (size // world, *moved.shape[1:]),
+        dtype=moved.dtype,
+        device=moved.device,
+    )
+    _dist().reduce_scatter_tensor(out, moved, group=group)
+    return out.movedim(0, dim)
+
+
+class _GatherSequence(Function):
+    """Reconstruct the full sequence before a projection that needs all tokens.
+
+    The input is sharded along the sequence dimension. The backward is the
+    matching reduce-scatter: every rank holds the partial gradient contributed
+    by its own weight shard, and the sum is split back into sequence shards.
+    """
+
+    @staticmethod
+    def forward(ctx, tensor, group, dim):
+        ctx.group = group
+        ctx.dim = _sequence_dim(dim, tensor.dim())
+        return _all_gather_dim(tensor, group, ctx.dim)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _reduce_scatter_dim(grad, ctx.group, ctx.dim), None, None
+
+
+class _GatherSequenceReplicated(Function):
+    """Reconstruct the full sequence when the consumer is replicated.
+
+    A loss computed on gathered logits produces the same gradient on every
+    rank. The backward therefore keeps this rank's sequence slice instead of
+    summing the (already complete) gradients across ranks.
+    """
+
+    @staticmethod
+    def forward(ctx, tensor, group, dim):
+        world = _group_size(group)
+        ctx.dim = _sequence_dim(dim, tensor.dim())
+        ctx.world = world
+        ctx.rank = _group_rank(group)
+        return _all_gather_dim(tensor, group, ctx.dim)
+
+    @staticmethod
+    def backward(ctx, grad):
+        if ctx.world == 1:
+            return grad, None, None
+        moved = grad.movedim(ctx.dim, 0)
+        width = moved.shape[0] // ctx.world
+        return (
+            moved[ctx.rank * width : (ctx.rank + 1) * width].movedim(0, ctx.dim),
+            None,
+            None,
+        )
+
+
+class _ScatterSequence(Function):
+    """Keep this rank's sequence shard; the backward reconstructs the full one."""
+
+    @staticmethod
+    def forward(ctx, tensor, group, dim):
+        world = _group_size(group)
+        ctx.group = group
+        ctx.dim = _sequence_dim(dim, tensor.dim())
+        ctx.world = world
+        ctx.rank = _group_rank(group)
+        if world == 1:
+            return tensor
+        moved = tensor.movedim(ctx.dim, 0)
+        size = moved.shape[0]
+        if size % world:
+            raise ValueError(f"sequence length {size} must divide by {world} ranks")
+        width = size // world
+        return moved[ctx.rank * width : (ctx.rank + 1) * width].movedim(0, ctx.dim)
+
+    @staticmethod
+    def backward(ctx, grad):
+        if ctx.world == 1:
+            return grad, None, None
+        return _all_gather_dim(grad, ctx.group, ctx.dim), None, None
+
+
+class _ReduceScatterSequence(Function):
+    """Sum partial outputs across ranks and hand each rank its sequence shard."""
+
+    @staticmethod
+    def forward(ctx, tensor, group, dim):
+        ctx.group = group
+        ctx.dim = _sequence_dim(dim, tensor.dim())
+        return _reduce_scatter_dim(tensor, group, ctx.dim)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _all_gather_dim(grad, ctx.group, ctx.dim), None, None
+
+
+class SequenceParallelOutput(Module):
+    """Wrap a replicated module whose output should enter the sequence-sharded region."""
+
+    def __init__(self, module, group, *, sequence_dim: int = 1) -> None:
+        super().__init__()
+        self.module = module
+        self.group = group
+        self.sequence_dim = sequence_dim
+
+    def forward(self, *args, **kwargs):
+        out = self.module(*args, **kwargs)
+        return _ScatterSequence.apply(out, self.group, self.sequence_dim)
+
+
+def gather_sequence(
+    tensor,
+    group=None,
+    *,
+    sequence_dim: int = 1,
+    reduce_grad: bool = True,
+):
+    """All-gather a sequence-sharded activation before a head or loss.
+
+    ``reduce_grad=True`` is the projection case: the consumer sees a different
+    weight shard on every rank, so its input gradients are partial and the
+    backward reduce-scatters the sum. Pass ``False`` when the consumer is
+    replicated (a loss over gathered logits): every rank then holds the same
+    complete gradient and the backward keeps its own sequence slice.
+    """
+    function = _GatherSequence if reduce_grad else _GatherSequenceReplicated
+    return function.apply(tensor, group, sequence_dim)
+
+
 def _full_or_shard(full, shard, *, dim=0, start=0, length=None):
     """Take a contiguous slice of a full tensor, or fall back to the shard."""
     if full is not None:
@@ -144,6 +298,8 @@ class ColumnParallelLinear(Module):
         group=None,
         bias: bool = True,
         gather_output: bool = False,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
         weight=None,
         bias_weight=None,
         device=None,
@@ -158,6 +314,8 @@ class ColumnParallelLinear(Module):
         self.out_per_rank = out_features // world
         self.group = group
         self.gather_output = gather_output
+        self.sequence_parallel = sequence_parallel
+        self.sequence_dim = sequence_dim
         self.rank = _group_rank(group)
         self.start = self.rank * self.out_per_rank
         local = _full_or_shard(
@@ -181,9 +339,18 @@ class ColumnParallelLinear(Module):
             self.bias = None
 
     def forward(self, x):
-        # Backward sums the input gradient because each rank saw only its slice
-        # of the output, so the full input gradient is the sum of the slices.
-        x = _ReduceBackward.apply(x, self.group)
+        # The projection needs every sequence position, while the residual
+        # stream is sequence-sharded. Reconstruct the full sequence here; the
+        # backward reduce-scatters the summed input gradient back to the shard.
+        if self.sequence_parallel:
+            # The gather's backward already sums the per-rank input gradients
+            # and splits them back into sequence shards, so a second all-reduce
+            # would double the residual gradient.
+            x = _GatherSequence.apply(x, self.group, self.sequence_dim)
+        else:
+            # Backward sums the input gradient because each rank saw only its
+            # slice of the output, so the full input gradient is the sum.
+            x = _ReduceBackward.apply(x, self.group)
         out = x @ self.weight.t()
         if self.bias is not None:
             out = out + self.bias
@@ -205,6 +372,8 @@ class RowParallelLinear(Module):
         *,
         group=None,
         bias: bool = True,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
         weight=None,
         bias_weight=None,
         device=None,
@@ -218,6 +387,8 @@ class RowParallelLinear(Module):
         self.out_features = out_features
         self.in_per_rank = in_features // world
         self.group = group
+        self.sequence_parallel = sequence_parallel
+        self.sequence_dim = sequence_dim
         self.rank = _group_rank(group)
         self.start = self.rank * self.in_per_rank
         local = _full_or_shard(
@@ -240,8 +411,13 @@ class RowParallelLinear(Module):
 
     def forward(self, x):
         out = x @ self.weight.t()
-        # Each rank holds a partial sum over its input slice.
-        out = _ReduceForward.apply(out, self.group)
+        # Each rank holds a partial sum over its input slice. With a
+        # sequence-sharded residual stream, sum and split in one pass instead
+        # of materializing the full-sequence sum on every rank.
+        if self.sequence_parallel:
+            out = _ReduceScatterSequence.apply(out, self.group, self.sequence_dim)
+        else:
+            out = _ReduceForward.apply(out, self.group)
         if self.bias is not None:
             out = out + self.bias
         return out
@@ -265,6 +441,8 @@ class QKVParallelLinear(Module):
         *,
         group=None,
         bias: bool = True,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
         weight=None,
         bias_weight=None,
         device=None,
@@ -282,6 +460,8 @@ class QKVParallelLinear(Module):
         self.head_dim = hidden_size // num_heads
         self.local_hidden = self.local_heads * self.head_dim
         self.group = group
+        self.sequence_parallel = sequence_parallel
+        self.sequence_dim = sequence_dim
         self.rank = _group_rank(group)
         lo = self.rank * self.local_hidden
         hi = lo + self.local_hidden
@@ -310,7 +490,10 @@ class QKVParallelLinear(Module):
             self.bias = None
 
     def forward(self, x):
-        x = _ReduceBackward.apply(x, self.group)
+        if self.sequence_parallel:
+            x = _GatherSequence.apply(x, self.group, self.sequence_dim)
+        else:
+            x = _ReduceBackward.apply(x, self.group)
         out = x @ self.weight.t()
         if self.bias is not None:
             out = out + self.bias
@@ -329,7 +512,16 @@ class VocabParallelEmbedding(Module):
     weight_parallel = True
     bias_parallel = False
 
-    def __init__(self, num_embeddings: int, embedding_dim: int, *, group=None, weight=None) -> None:
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        *,
+        group=None,
+        weight=None,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
+    ) -> None:
         super().__init__()
         world = _group_size(group)
         if num_embeddings % world:
@@ -338,6 +530,8 @@ class VocabParallelEmbedding(Module):
         self.embedding_dim = embedding_dim
         self.num_per_rank = num_embeddings // world
         self.group = group
+        self.sequence_parallel = sequence_parallel
+        self.sequence_dim = sequence_dim
         self.rank = _group_rank(group)
         self.start = self.rank * self.num_per_rank
         if weight is not None:
@@ -353,7 +547,10 @@ class VocabParallelEmbedding(Module):
         safe = local.clamp(min=0, max=self.num_per_rank - 1)
         out = F.embedding(safe, self.weight)
         out = out * inside.unsqueeze(-1).to(out.dtype)
-        return _ReduceForward.apply(out, self.group)
+        out = _ReduceForward.apply(out, self.group)
+        if self.sequence_parallel:
+            out = _ScatterSequence.apply(out, self.group, self.sequence_dim)
+        return out
 
 
 class TensorParallelPlan:
@@ -364,24 +561,35 @@ class TensorParallelPlan:
         self.num_heads = num_heads
 
 
-def column_parallel(module, group, *, gather_output: bool = False):
+def column_parallel(
+    module,
+    group,
+    *,
+    gather_output: bool = False,
+    sequence_parallel: bool = False,
+    sequence_dim: int = 1,
+):
     return ColumnParallelLinear(
         module.in_features,
         module.out_features,
         group=group,
         bias=module.bias is not None,
         gather_output=gather_output,
+        sequence_parallel=sequence_parallel,
+        sequence_dim=sequence_dim,
         weight=module.weight,
         bias_weight=module.bias,
     )
 
 
-def row_parallel(module, group):
+def row_parallel(module, group, *, sequence_parallel: bool = False, sequence_dim: int = 1):
     return RowParallelLinear(
         module.in_features,
         module.out_features,
         group=group,
         bias=module.bias is not None,
+        sequence_parallel=sequence_parallel,
+        sequence_dim=sequence_dim,
         weight=module.weight,
         bias_weight=module.bias,
     )
@@ -449,7 +657,14 @@ def tp_sharded_parameter_names(module) -> set[str]:
     return sharded
 
 
-def apply_tensor_parallel(module, group, plan: dict | None = None):
+def apply_tensor_parallel(
+    module,
+    group,
+    plan: dict | None = None,
+    *,
+    sequence_parallel: bool = False,
+    sequence_dim: int = 1,
+):
     """Rewrite a replicated model into tensor-parallel layers in place.
 
     ``plan`` maps module names (``fnmatch`` patterns) to a style:
@@ -467,6 +682,17 @@ def apply_tensor_parallel(module, group, plan: dict | None = None):
         Shard a token embedding table by vocabulary rows.
     ``"replicate"``
         Leave the module untouched (layer norms, positional tables).
+    ``"sequence"``
+        Wrap a replicated module so its output enters the sequence-sharded
+        region (a positional embedding, for example).
+
+    ``sequence_parallel=True`` enables the sequence-sharded residual stream on
+    the converted projections and token embedding: column-parallel layers
+    all-gather the sequence before computing, row-parallel layers sum and
+    reduce-scatter in one pass, and the embedding keeps only this rank's
+    positions after its vocabulary all-reduce. Norms and residuals then run on
+    the shard, and :func:`gather_sequence` restores the full sequence before
+    an output head.
 
     Returns the set of qualified names whose parameters are shards, which the
     caller forwards to the data-parallel reducer as an ignore list.
@@ -488,7 +714,13 @@ def apply_tensor_parallel(module, group, plan: dict | None = None):
 
     for name, entry in specs:
         if entry == "column":
-            _replace_module(module, name, lambda m, g=group: column_parallel(m, g))
+            _replace_module(
+                module,
+                name,
+                lambda m, g=group, sp=sequence_parallel, d=sequence_dim: column_parallel(
+                    m, g, sequence_parallel=sp, sequence_dim=d
+                ),
+            )
         elif entry == "column-gather":
             _replace_module(
                 module,
@@ -496,22 +728,43 @@ def apply_tensor_parallel(module, group, plan: dict | None = None):
                 lambda m, g=group: column_parallel(m, g, gather_output=True),
             )
         elif entry == "row":
-            _replace_module(module, name, lambda m, g=group: row_parallel(m, g))
+            _replace_module(
+                module,
+                name,
+                lambda m, g=group, sp=sequence_parallel, d=sequence_dim: row_parallel(
+                    m, g, sequence_parallel=sp, sequence_dim=d
+                ),
+            )
         elif entry == "vocab":
 
-            def make_vocab(m, g=group):
-                return VocabParallelEmbedding(m.num_embeddings, m.embedding_dim, group=g, weight=m.weight)
+            def make_vocab(m, g=group, sp=sequence_parallel, d=sequence_dim):
+                return VocabParallelEmbedding(
+                    m.num_embeddings,
+                    m.embedding_dim,
+                    group=g,
+                    weight=m.weight,
+                    sequence_parallel=sp,
+                    sequence_dim=d,
+                )
 
             _replace_module(module, name, make_vocab)
+        elif entry == "sequence":
+            _replace_module(
+                module,
+                name,
+                lambda m, g=group, d=sequence_dim: SequenceParallelOutput(m, g, sequence_dim=d),
+            )
         elif isinstance(entry, (tuple, list)) and entry[0] == "qkv":
             num_heads = int(entry[1])
 
-            def make_qkv(m, g=group, heads=num_heads):
+            def make_qkv(m, g=group, heads=num_heads, sp=sequence_parallel, d=sequence_dim):
                 return QKVParallelLinear(
                     m.in_features,
                     heads,
                     group=g,
                     bias=m.bias is not None,
+                    sequence_parallel=sp,
+                    sequence_dim=d,
                     weight=m.weight,
                     bias_weight=m.bias,
                 )
@@ -528,10 +781,12 @@ __all__ = [
     "ColumnParallelLinear",
     "QKVParallelLinear",
     "RowParallelLinear",
+    "SequenceParallelOutput",
     "TensorParallelPlan",
     "VocabParallelEmbedding",
     "apply_tensor_parallel",
     "column_parallel",
+    "gather_sequence",
     "row_parallel",
     "tp_sharded_parameter_names",
 ]
