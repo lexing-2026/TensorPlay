@@ -272,6 +272,20 @@ def backward(report: Report, dev: str) -> None:
     report.check("sdpa (central difference)", max(errs), TOL[tp.float32])
 
 
+def digamma(report: Report, dev: str) -> None:
+    for dtype in (tp.float32, tp.float64):
+        name = f"digamma {dtype}"
+        try:
+            values = tp.tensor([-0.0, 0.0, -1.0, 1.0, 2.0], dtype=dtype, device=dev)
+            actual = values.digamma().cpu().numpy()
+            poles_match = np.isposinf(actual[0]) and np.isneginf(actual[1]) and np.isnan(actual[2])
+            report.check(f"{name} poles", float(not poles_match), 0.0)
+            report.check(name, max_err(actual[3:], [-np.euler_gamma, 1 - np.euler_gamma]),
+                         TOL[tp.float32])
+        except Exception as exc:
+            report.error(name, exc)
+
+
 def grid_sample(report: Report, dev: str) -> None:
     rng = np.random.default_rng(42)
     volume = rng.standard_normal((2, 3, 5, 6, 7), dtype=np.float32)
@@ -344,6 +358,7 @@ def main() -> int:
 
     report = Report()
     forward(report, dev)
+    digamma(report, dev)
     backward(report, dev)
     grid_sample(report, dev)
     quantized(report, dev)
