@@ -156,6 +156,32 @@ __global__ void rotary_embedding_kernel(
   }
 }
 
+// The rotation is orthogonal, so its transpose is the same rotation with the
+// sine reversed; that is the whole backward pass for this operator.
+template <typename T, typename C, typename Acc>
+__global__ void rotary_embedding_backward_kernel(
+    const T* input, T* output, const C* cos, const C* sin, int64_t pairs,
+    int64_t tokens, int64_t half_dim, int64_t table_rows,
+    int64_t position_offset) {
+  const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x +
+                        threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (int64_t pair = first; pair < pairs; pair += stride) {
+    const int64_t row = pair / half_dim;
+    const int64_t pair_in_row = pair - row * half_dim;
+    const int64_t token = row % tokens;
+    const int64_t table_row = table_rows == 1 ? 0 : position_offset + token;
+    const int64_t input_offset = row * (2 * half_dim) + 2 * pair_in_row;
+    const int64_t table_offset = table_row * half_dim + pair_in_row;
+    const Acc x0 = static_cast<Acc>(input[input_offset]);
+    const Acc x1 = static_cast<Acc>(input[input_offset + 1]);
+    const Acc c = static_cast<Acc>(cos[table_offset]);
+    const Acc s = -static_cast<Acc>(sin[table_offset]);
+    output[input_offset] = static_cast<T>(x0 * c - x1 * s);
+    output[input_offset + 1] = static_cast<T>(x0 * s + x1 * c);
+  }
+}
+
 template <typename T, typename C, typename Acc>
 __global__ void fused_rope_kernel(
     const T* query, T* query_out, const T* key, T* key_out,
@@ -345,6 +371,28 @@ Tensor rope_single_typed(const Tensor& input, const Tensor& cos,
 }
 
 template <typename T, typename C>
+Tensor rope_single_backward_typed(const Tensor& grad_out, const Tensor& cos,
+                                  const Tensor& sin, const RopeTable& table,
+                                  int64_t tokens, int64_t position_offset) {
+  Tensor grad_c = grad_out.is_contiguous() ? grad_out : grad_out.contiguous();
+  Tensor cos_c = cos.is_contiguous() ? cos : cos.contiguous();
+  Tensor sin_c = sin.is_contiguous() ? sin : sin.contiguous();
+  Tensor grad_input = Tensor::empty(
+      static_cast<std::vector<int64_t>>(grad_c.shape()), grad_c.dtype(),
+      grad_c.device());
+  if (grad_input.numel() == 0) return grad_input;
+  using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
+  rotary_embedding_backward_kernel<T, C, Acc><<<
+      rope_blocks(grad_c.numel() / 2), 256, 0,
+      getCurrentCUDAStream().stream()>>>(
+      grad_c.data_ptr<T>(), grad_input.data_ptr<T>(), cos_c.data_ptr<C>(),
+      sin_c.data_ptr<C>(), grad_c.numel() / 2, tokens, table.half_dim,
+      table.rows, position_offset);
+  TP_CUDA_CHECK(cudaGetLastError());
+  return grad_input;
+}
+
+template <typename T, typename C>
 std::tuple<Tensor, Tensor> rope_pair_typed(
     const Tensor& query, const Tensor& key, const Tensor& cos,
     const Tensor& sin, const RopeTable& table, int64_t query_tokens,
@@ -418,6 +466,30 @@ Tensor rope_single_dispatch(const Tensor& input, const Tensor& cos,
 }
 
 template <typename T>
+Tensor rope_single_backward_dispatch(const Tensor& grad_out, const Tensor& cos,
+                                     const Tensor& sin,
+                                     const RopeTable& table, int64_t tokens,
+                                     int64_t position_offset) {
+  switch (cos.dtype()) {
+    case DType::Float32:
+      return rope_single_backward_typed<T, float>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    case DType::Float64:
+      return rope_single_backward_typed<T, double>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    case DType::Float16:
+      return rope_single_backward_typed<T, tensorplay::Half>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    case DType::BFloat16:
+      return rope_single_backward_typed<T, tensorplay::BFloat16>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    default:
+      TP_THROW(NotImplementedError,
+               "rotary_embedding_backward: unsupported table dtype");
+  }
+}
+
+template <typename T>
 std::tuple<Tensor, Tensor> rope_pair_dispatch(
     const Tensor& query, const Tensor& key, const Tensor& cos,
     const Tensor& sin, const RopeTable& table, int64_t query_tokens,
@@ -467,6 +539,32 @@ Tensor rotary_embedding_cuda(const Tensor& input, const Tensor& cos,
           input, cos, sin, table, tokens, position_offset);
     default:
       TP_THROW(NotImplementedError, "rotary_embedding: unsupported input dtype");
+  }
+}
+
+Tensor rotary_embedding_backward_cuda(const Tensor& grad_out,
+                                      const Tensor& cos, const Tensor& sin,
+                                      int64_t position_offset) {
+  const int64_t tokens = rope_tokens(grad_out, "rotary_embedding_backward");
+  const RopeTable table = check_rope_table(
+      cos, sin, grad_out.size(-1) / 2, tokens, position_offset,
+      grad_out.device(), "rotary_embedding_backward");
+  switch (grad_out.dtype()) {
+    case DType::Float32:
+      return rope_single_backward_dispatch<float>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    case DType::Float64:
+      return rope_single_backward_dispatch<double>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    case DType::Float16:
+      return rope_single_backward_dispatch<tensorplay::Half>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    case DType::BFloat16:
+      return rope_single_backward_dispatch<tensorplay::BFloat16>(
+          grad_out, cos, sin, table, tokens, position_offset);
+    default:
+      TP_THROW(NotImplementedError,
+               "rotary_embedding_backward: unsupported input dtype");
   }
 }
 
@@ -806,6 +904,7 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, AttentionRopeKernels) {
   m.impl("_fused_sdp_choice", fused_sdp_choice_cuda);
   m.impl("grouped_mm", grouped_mm_cuda);
   m.impl("rotary_embedding", rotary_embedding_cuda);
+  m.impl("rotary_embedding_backward", rotary_embedding_backward_cuda);
   m.impl("fused_rope", fused_rope_cuda);
   m.impl("_fused_rope_neox", fused_rope_neox_cuda);
   m.impl("_fused_rope_neox_backward", fused_rope_neox_backward_cuda);

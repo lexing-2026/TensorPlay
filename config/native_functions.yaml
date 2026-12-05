@@ -6083,11 +6083,39 @@
     CPU: silu_and_mul_cpu
     CUDA: silu_and_mul_cuda
 
+- func: silu_mul_backward(Tensor grad, Tensor gate, Tensor up) -> (Tensor gate_grad, Tensor up_grad)
+  variants: function
+  dispatch:
+    CPU: silu_mul_backward_cpu
+    CUDA: silu_mul_backward_cuda
+
+- func: fused_swiglu_backward(Tensor grad, Tensor gate, Tensor up) -> (Tensor gate_grad, Tensor up_grad)
+  variants: function
+  dispatch:
+    CPU: fused_swiglu_backward_cpu
+    CUDA: fused_swiglu_backward_cuda
+
+# The packed form carries both branch gradients in the input's own layout:
+# the packed width is two halves, so the result is the full input shape.
+- func: silu_and_mul_backward(Tensor grad, Tensor input) -> Tensor
+  variants: function
+  dispatch:
+    CPU: silu_and_mul_backward_cpu
+    CUDA: silu_and_mul_backward_cuda
+
 - func: rotary_embedding(Tensor input, Tensor cos, Tensor sin, int position_offset=0) -> Tensor
   variants: function
   dispatch:
     CPU: rotary_embedding_cpu
     CUDA: rotary_embedding_cuda
+
+# The rotation is orthogonal, so its transpose is the same rotation with the
+# sine reversed.
+- func: rotary_embedding_backward(Tensor grad_out, Tensor cos, Tensor sin, int position_offset=0) -> Tensor
+  variants: function
+  dispatch:
+    CPU: rotary_embedding_backward_cpu
+    CUDA: rotary_embedding_backward_cuda
 
 - func: fused_rope(Tensor query, Tensor key, Tensor cos, Tensor sin, int position_offset=0) -> (Tensor query_out, Tensor key_out)
   variants: function

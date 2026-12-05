@@ -8440,12 +8440,40 @@ def silu_and_mul(input):
             return _captured
     return _C.silu_and_mul(input)
 
+def silu_mul_backward(grad, gate, up):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(silu_mul_backward, (grad, gate, up), {})
+        if _captured is not None:
+            return _captured
+    return _C.silu_mul_backward(grad, gate, up)
+
+def fused_swiglu_backward(grad, gate, up):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(fused_swiglu_backward, (grad, gate, up), {})
+        if _captured is not None:
+            return _captured
+    return _C.fused_swiglu_backward(grad, gate, up)
+
+def silu_and_mul_backward(grad, input):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(silu_and_mul_backward, (grad, input), {})
+        if _captured is not None:
+            return _captured
+    return _C.silu_and_mul_backward(grad, input)
+
 def rotary_embedding(input, cos, sin, position_offset=0):
     if _graph_state._TRACE_DEPTH:
         _captured = _capture_call(rotary_embedding, (input, cos, sin, position_offset), {})
         if _captured is not None:
             return _captured
     return _C.rotary_embedding(input, cos, sin, position_offset)
+
+def rotary_embedding_backward(grad_out, cos, sin, position_offset=0):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(rotary_embedding_backward, (grad_out, cos, sin, position_offset), {})
+        if _captured is not None:
+            return _captured
+    return _C.rotary_embedding_backward(grad_out, cos, sin, position_offset)
 
 def fused_rope(query, key, cos, sin, position_offset=0):
     if _graph_state._TRACE_DEPTH:

@@ -364,7 +364,8 @@ RopeTable check_rope_table(const Tensor& cos, const Tensor& sin,
 template <typename T, typename C>
 void rope_loop(const T* input, T* output, const C* cos, const C* sin,
                int64_t pairs, int64_t tokens, int64_t half_dim,
-               int64_t table_rows, int64_t position_offset) {
+               int64_t table_rows, int64_t position_offset,
+               bool negate_sin) {
   using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
   parallel::parallel_for(0, pairs, parallel::GRAIN_SIZE,
                          [&](int64_t begin, int64_t end) {
@@ -380,7 +381,10 @@ void rope_loop(const T* input, T* output, const C* cos, const C* sin,
       const Acc x0 = static_cast<Acc>(input[input_offset]);
       const Acc x1 = static_cast<Acc>(input[input_offset + 1]);
       const Acc c = static_cast<Acc>(cos[table_offset]);
-      const Acc s = static_cast<Acc>(sin[table_offset]);
+      const Acc raw_sin = static_cast<Acc>(sin[table_offset]);
+      // The rotation is orthogonal, so its transpose is the same rotation
+      // with the sine reversed.
+      const Acc s = negate_sin ? -raw_sin : raw_sin;
       output[input_offset] = static_cast<T>(x0 * c - x1 * s);
       output[input_offset + 1] = static_cast<T>(x0 * s + x1 * c);
     }
@@ -390,7 +394,8 @@ void rope_loop(const T* input, T* output, const C* cos, const C* sin,
 template <typename T, typename C>
 Tensor rope_single_typed(const Tensor& input, const Tensor& cos,
                          const Tensor& sin, const RopeTable& table,
-                         int64_t tokens, int64_t position_offset) {
+                         int64_t tokens, int64_t position_offset,
+                         bool negate_sin) {
   Tensor input_c = input.is_contiguous() ? input : input.contiguous();
   Tensor cos_c = cos.is_contiguous() ? cos : cos.contiguous();
   Tensor sin_c = sin.is_contiguous() ? sin : sin.contiguous();
@@ -400,7 +405,7 @@ Tensor rope_single_typed(const Tensor& input, const Tensor& cos,
   rope_loop<T, C>(input_c.data_ptr<T>(), output.data_ptr<T>(),
                   cos_c.data_ptr<C>(), sin_c.data_ptr<C>(),
                   input_c.numel() / 2, tokens, table.half_dim, table.rows,
-                  position_offset);
+                  position_offset, negate_sin);
   return output;
 }
 
@@ -460,20 +465,21 @@ std::tuple<Tensor, Tensor> rope_pair_typed(
 template <typename T>
 Tensor rope_single_dispatch(const Tensor& input, const Tensor& cos,
                             const Tensor& sin, const RopeTable& table,
-                            int64_t tokens, int64_t position_offset) {
+                            int64_t tokens, int64_t position_offset,
+                            bool negate_sin) {
   switch (cos.dtype()) {
     case DType::Float32:
       return rope_single_typed<T, float>(input, cos, sin, table, tokens,
-                                         position_offset);
+                                         position_offset, negate_sin);
     case DType::Float64:
       return rope_single_typed<T, double>(input, cos, sin, table, tokens,
-                                          position_offset);
+                                          position_offset, negate_sin);
     case DType::Float16:
       return rope_single_typed<T, Half>(input, cos, sin, table, tokens,
-                                        position_offset);
+                                        position_offset, negate_sin);
     case DType::BFloat16:
       return rope_single_typed<T, BFloat16>(input, cos, sin, table, tokens,
-                                            position_offset);
+                                            position_offset, negate_sin);
     default:
       TP_THROW(NotImplementedError, "rotary_embedding: unsupported table dtype");
   }
@@ -508,28 +514,46 @@ std::tuple<Tensor, Tensor> rope_pair_dispatch(
 
 } // namespace
 
-Tensor rotary_embedding_cpu(const Tensor& input, const Tensor& cos,
-                            const Tensor& sin, int64_t position_offset) {
-  const int64_t tokens = rope_tokens(input, "rotary_embedding");
+namespace {
+
+Tensor rope_single_impl(const Tensor& input, const Tensor& cos,
+                        const Tensor& sin, int64_t position_offset,
+                        const char* op, bool negate_sin) {
+  const int64_t tokens = rope_tokens(input, op);
   const RopeTable table = check_rope_table(
       cos, sin, input.size(-1) / 2, tokens, position_offset, input.device(),
-      "rotary_embedding");
+      op);
   switch (input.dtype()) {
     case DType::Float32:
       return rope_single_dispatch<float>(input, cos, sin, table, tokens,
-                                         position_offset);
+                                         position_offset, negate_sin);
     case DType::Float64:
       return rope_single_dispatch<double>(input, cos, sin, table, tokens,
-                                          position_offset);
+                                          position_offset, negate_sin);
     case DType::Float16:
       return rope_single_dispatch<Half>(input, cos, sin, table, tokens,
-                                        position_offset);
+                                        position_offset, negate_sin);
     case DType::BFloat16:
       return rope_single_dispatch<BFloat16>(input, cos, sin, table, tokens,
-                                            position_offset);
+                                            position_offset, negate_sin);
     default:
-      TP_THROW(NotImplementedError, "rotary_embedding: unsupported input dtype");
+      TP_THROW(NotImplementedError, op, ": unsupported input dtype");
   }
+}
+
+} // namespace
+
+Tensor rotary_embedding_cpu(const Tensor& input, const Tensor& cos,
+                            const Tensor& sin, int64_t position_offset) {
+  return rope_single_impl(input, cos, sin, position_offset,
+                          "rotary_embedding", false);
+}
+
+Tensor rotary_embedding_backward_cpu(const Tensor& grad_out, const Tensor& cos,
+                                     const Tensor& sin,
+                                     int64_t position_offset) {
+  return rope_single_impl(grad_out, cos, sin, position_offset,
+                          "rotary_embedding_backward", true);
 }
 
 std::tuple<Tensor, Tensor> fused_rope_cpu(
@@ -1113,6 +1137,7 @@ TENSORPLAY_LIBRARY_IMPL(CPU, TransformersKernels) {
   m.impl("_fused_sdp_choice", fused_sdp_choice_cpu);
   m.impl("grouped_mm", grouped_mm_cpu);
   m.impl("rotary_embedding", rotary_embedding_cpu);
+  m.impl("rotary_embedding_backward", rotary_embedding_backward_cpu);
   m.impl("fused_rope", fused_rope_cpu);
 }
 

@@ -714,6 +714,20 @@
 - name: _fused_rope_neox_backward(Tensor grad_out, Tensor input, Tensor cos, Tensor sin) -> Tensor
   grad_out: _fused_rope_neox(grad, cos, sin)
 
+- name: silu_mul(Tensor gate, Tensor up) -> Tensor
+  gate: std::get<0>(silu_mul_backward(grad, gate, up))
+  up: std::get<1>(silu_mul_backward(grad, gate, up))
+
+- name: fused_swiglu(Tensor gate, Tensor up) -> Tensor
+  gate: std::get<0>(fused_swiglu_backward(grad, gate, up))
+  up: std::get<1>(fused_swiglu_backward(grad, gate, up))
+
+- name: silu_and_mul(Tensor input) -> Tensor
+  input: silu_and_mul_backward(grad, input)
+
+- name: rotary_embedding(Tensor input, Tensor cos, Tensor sin, int position_offset=0) -> Tensor
+  input: rotary_embedding_backward(grad, cos, sin, position_offset)
+
 # The composite spelling is the same computation with the extents folded into
 # the argument list; the native form is what a captured training region lowers
 # to, because its reverse pass reads the row statistics it reports.
