@@ -63,7 +63,7 @@ class _VocabParallelCrossEntropy(Function):
     """
 
     @staticmethod
-    def forward(ctx, hidden, weight, target, group, shard_start, gather):
+    def forward(ctx, hidden, weight, target, group, shard_start, gather, weight_scale):
         world = _world_size(group)
         local_tokens = hidden.shape[0]
         exchange = world > 1 and gather
@@ -78,7 +78,6 @@ class _VocabParallelCrossEntropy(Function):
         else:
             hidden_all = hidden
             first = 0
-        tokens = hidden_all.shape[0]
         rows = weight.shape[0]
 
         logits = hidden_all @ weight.t()
@@ -112,6 +111,14 @@ class _VocabParallelCrossEntropy(Function):
         ctx.local_tokens = local_tokens
         ctx.world = world
         ctx.exchange = exchange
+        # A sharded weight gradient is complete on the owning rank and is not
+        # reduced across ranks, so it carries the averaging the data-parallel
+        # reduction would otherwise have applied.
+        ctx.weight_scale = (
+            ((1.0 / world) if weight_scale is None else float(weight_scale))
+            if exchange
+            else (1.0 if weight_scale is None else float(weight_scale))
+        )
         return loss
 
     @staticmethod
@@ -148,10 +155,18 @@ class _VocabParallelCrossEntropy(Function):
         if world > 1:
             _dist().all_reduce(d_hidden, op=_dist().ReduceOp.SUM, group=group)
         d_weight = dlogits.t() @ hidden_all
-        return (d_hidden[first : first + local_tokens], d_weight, None, None, None, None)
+        return (
+            d_hidden[first : first + local_tokens],
+            d_weight * ctx.weight_scale,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
-def vocab_parallel_cross_entropy(hidden, weight, target, *, group=None, shard_start=0, gather=True):
+def vocab_parallel_cross_entropy(hidden, weight, target, *, group=None, shard_start=0, gather=True, weight_scale=None):
     """Per-token cross entropy over a vocabulary-sharded projection.
 
     Args:
@@ -161,7 +176,12 @@ def vocab_parallel_cross_entropy(hidden, weight, target, *, group=None, shard_st
         group: process group the shards are split over.
         shard_start: first vocabulary row held by this rank.
         gather: exchange hidden states across ``group`` so every shard sees the
-            whole batch. Required when the ranks carry different tokens.
+            whole batch. Required when the ranks carry different tokens; the
+            weight gradient is then complete on the owning rank.
+        weight_scale: multiplier on the weight gradient. Defaults to
+            ``1 / world_size`` when the shards are split, because the sharded
+            weight is not part of the data-parallel reduction and therefore
+            needs the averaging that reduction applies to the other tensors.
 
     Returns:
         ``[...]`` per-token losses for this rank's tokens, differentiable with
@@ -170,7 +190,7 @@ def vocab_parallel_cross_entropy(hidden, weight, target, *, group=None, shard_st
     shape = tuple(hidden.shape[:-1])
     flat_hidden = hidden.reshape(-1, hidden.shape[-1])
     flat_target = target.reshape(-1)
-    loss = _VocabParallelCrossEntropy.apply(flat_hidden, weight, flat_target, group, shard_start, gather)
+    loss = _VocabParallelCrossEntropy.apply(flat_hidden, weight, flat_target, group, shard_start, gather, weight_scale)
     return loss.reshape(shape)
 
 
@@ -210,10 +230,16 @@ class VocabParallelHead(Module):
     def forward(self, hidden):
         return hidden @ self.weight.t()
 
-    def loss(self, hidden, target, *, gather: bool = True):
+    def loss(self, hidden, target, *, gather: bool = True, weight_scale=None):
         """Per-token cross entropy for this rank's tokens."""
         return vocab_parallel_cross_entropy(
-            hidden, self.weight, target, group=self.group, shard_start=self.shard_start, gather=gather
+            hidden,
+            self.weight,
+            target,
+            group=self.group,
+            shard_start=self.shard_start,
+            gather=gather,
+            weight_scale=weight_scale,
         )
 
 
