@@ -208,7 +208,7 @@ struct DigammaWideFn : GenFnBase<DigammaWideFn> {
             v = 1.0 - v;
         }
         double r = 0.0;
-        for (int i = 0; i < 64 && v < 10.0; ++i) {
+        while (v < 10.0) {
             r -= 1.0 / v;
             v += 1.0;
         }
@@ -227,7 +227,32 @@ struct DigammaWideFn : GenFnBase<DigammaWideFn> {
 
 #if defined(USE_COREX)
     __host__ __device__ float runf(float v) const {
-        return static_cast<float>(run(static_cast<double>(v)));
+        constexpr float kPi = 3.14159265358979323846f;
+        float reflection = 0.0f;
+        if (v == 0.0f) return ::copysignf(HUGE_VALF, -v);
+        if (v < 0.0f) {
+            if (v == ::truncf(v)) return NAN;
+            float whole = 0.0f;
+            const float frac = ::modff(v, &whole);
+            reflection = kPi / ::tanf(kPi * frac);
+            v = 1.0f - v;
+        }
+        float r = 0.0f;
+        while (v < 10.0f) {
+            r -= 1.0f / v;
+            v += 1.0f;
+        }
+        if (v == 10.0f) return r + 2.25175258906672110764f - reflection;
+        const float z = 1.0f / (v * v);
+        const float kA[7] = {
+            8.33333333333333333333e-2f, -2.10927960927960927961e-2f,
+            7.57575757575757575758e-3f, -4.16666666666666666667e-3f,
+            3.96825396825396825397e-3f, -8.33333333333333333333e-3f,
+            8.33333333333333333333e-2f};
+        float y = kA[0];
+        for (int i = 1; i < 7; ++i) y = y * z + kA[i];
+        y *= z;
+        return r + ::logf(v) - 0.5f / v - y - reflection;
     }
 #endif
 };
