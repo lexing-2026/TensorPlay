@@ -193,50 +193,72 @@ Tensor& logit_out_cuda(const Tensor& self, std::optional<double> eps, Tensor& ou
 }
 
 // Reflection to a positive argument, recurrence up to ten, then the
-// asymptotic series.  Poles use compile-time constants: a signed zero keeps
-// its one-sided limit, and a negative integer has no finite value.
+// asymptotic series in 1/v^2.  The poles are compile-time constants: a signed
+// zero keeps its one-sided limit and a negative integer has no finite value.
+// The series is written out rather than looped over a coefficient table: the
+// table form costs the device backend minutes of code generation, and the
+// expanded form is both faster to compile and identical in value.
 struct DigammaWideFn : GenFnBase<DigammaWideFn> {
-    template <typename T>
-    __host__ __device__ T evaluate(T v) const {
-        if (v == T{0}) {
-            return ::copysign(static_cast<T>(INFINITY), -v);
-        }
-        T result = T{0};
-        if (v < T{0}) {
-            if (v == ::trunc(v)) return static_cast<T>(NAN);
+    __host__ __device__ double run(double v) const {
+        double result = 0.0;
+        if (v == 0.0) return ::copysign(HUGE_VAL, -v);
+        if (v < 0.0) {
+            if (v == ::trunc(v)) return NAN;
             double whole = 0.0;
-            const double frac = ::modf(static_cast<double>(v), &whole);
+            const double frac = ::modf(v, &whole);
             constexpr double kPi = 3.14159265358979323846;
-            result = static_cast<T>(-kPi / ::tan(kPi * frac));
-            v = T{1} - v;
+            result = -kPi / ::tan(kPi * frac);
+            v = 1.0 - v;
         }
-        while (v < T{10}) {
-            result -= T{1} / v;
-            v += T{1};
+        while (v < 10.0) {
+            result -= 1.0 / v;
+            v += 1.0;
         }
-        if (v == T{10}) return result + T{2.25175258906672110764};
-        T y = T{0};
-        if (v < T{1.0e17}) {
-            const T A[7] = {
-                T{8.33333333333333333333e-2},
-                T{-2.10927960927960927961e-2},
-                T{7.57575757575757575758e-3},
-                T{-4.16666666666666666667e-3},
-                T{3.96825396825396825397e-3},
-                T{-8.33333333333333333333e-3},
-                T{8.33333333333333333333e-2}};
-            const T z = T{1} / (v * v);
-            T p = T{0};
-            for (int i = 0; i <= 6; ++i) p = p * z + A[i];
-            y = z * p;
+        double y = 0.0;
+        if (v < 1.0e17) {
+            const double z = 1.0 / (v * v);
+            y = 8.33333333333333333333e-2;
+            y = y * z + -2.10927960927960927961e-2;
+            y = y * z + 7.57575757575757575758e-3;
+            y = y * z + -4.16666666666666666667e-3;
+            y = y * z + 3.96825396825396825397e-3;
+            y = y * z + -8.33333333333333333333e-3;
+            y = y * z + 8.33333333333333333333e-2;
+            y = z * y;
         }
-        return ::log(v) - (T{0.5} / v) - y + result;
+        return ::log(v) - (0.5 / v) - y + result;
     }
 
-    __host__ __device__ double run(double v) const { return evaluate(v); }
-
 #if defined(USE_COREX)
-    __host__ __device__ float runf(float v) const { return evaluate(v); }
+    __host__ __device__ float runf(float v) const {
+        float result = 0.0f;
+        if (v == 0.0f) return ::copysignf(HUGE_VALF, -v);
+        if (v < 0.0f) {
+            if (v == ::truncf(v)) return NAN;
+            float whole = 0.0f;
+            const float frac = ::modff(v, &whole);
+            constexpr float kPiF = 3.14159265358979323846f;
+            result = -kPiF / ::tanf(kPiF * frac);
+            v = 1.0f - v;
+        }
+        while (v < 10.0f) {
+            result -= 1.0f / v;
+            v += 1.0f;
+        }
+        float y = 0.0f;
+        if (v < 1.0e17f) {
+            const float z = 1.0f / (v * v);
+            y = 8.33333333333333333333e-2f;
+            y = y * z + -2.10927960927960927961e-2f;
+            y = y * z + 7.57575757575757575758e-3f;
+            y = y * z + -4.16666666666666666667e-3f;
+            y = y * z + 3.96825396825396825397e-3f;
+            y = y * z + -8.33333333333333333333e-3f;
+            y = y * z + 8.33333333333333333333e-2f;
+            y = z * y;
+        }
+        return ::logf(v) - (0.5f / v) - y + result;
+    }
 #endif
 };
 
