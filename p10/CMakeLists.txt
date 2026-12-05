@@ -271,6 +271,8 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/EmbeddingKernels.cu
         src/backend/cuda/EmbeddingBagKernels.cu
         src/backend/cuda/PointwiseKernels.cu
+        src/backend/cuda/UnaryExponentialKernels.cu
+        src/backend/cuda/UnaryTrigonometricKernels.cu
         src/backend/cuda/ActivationPointwiseKernels.cu
         src/backend/cuda/ComparisonPointwiseKernels.cu
         src/backend/cuda/MinMaxPointwiseKernels.cu
