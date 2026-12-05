@@ -685,6 +685,15 @@ class DistributedDataParallel(Module, Joinable):
         if bstate.get("row_sparse"):
             self._flush_deferred_copies(bstate)
             self._row_sparse_reduce(bstate)
+            # This bucket is also the last one reduced in the common layout
+            # (first parameter in the model, last gradient in backward), so it
+            # owns the join with the side stream the dense buckets ran on.
+            if (
+                bstate["index"] == len(self._buckets) - 1
+                and self._comm_stream is not None
+            ):
+                tp.cuda.current_stream(bstate["buffer"].device).wait_stream(
+                    self._comm_stream)
             return
         if self._comm_hooks:
             self._flush_deferred_copies(bstate)
