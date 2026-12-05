@@ -1265,10 +1265,13 @@ if(USE_COREX)
     target_link_directories(p10 PRIVATE ${TP_COREX_LIBRARY_DIR})
     target_link_libraries(p10 PRIVATE ${TP_COREX_LIBRARIES})
     target_link_options(p10 PRIVATE "-Wl,-rpath,${TP_COREX_LIBRARY_DIR}")
-    # The collected device images make the shared object large enough that
-    # GOT and TLS relocations can fall outside the 32-bit PC-relative range.
-    # Keep the GOT entries instead of relaxing them into direct references.
-    target_link_options(p10 PRIVATE "-Wl,--no-relax")
+    # The collected device image is large enough to push the writable
+    # relocations out of the host code's 32-bit reach.  Move the image past
+    # the writable segment; cmake/nv_fatbin_layout.ld explains the layout.
+    target_link_options(p10 PRIVATE
+        "-Wl,--default-script,${CMAKE_SOURCE_DIR}/cmake/nv_fatbin_layout.ld")
+    set_property(TARGET p10 APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_SOURCE_DIR}/cmake/nv_fatbin_layout.ld")
     target_compile_definitions(p10 PRIVATE
         USE_CUDA USE_COREX TP_WARP_SIZE=64)
     if(TP_COREX_HAS_CUDNN)
