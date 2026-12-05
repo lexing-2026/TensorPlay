@@ -75,7 +75,7 @@ DeviceHandles& handlesForCurrentDevice() {
 
     auto* created = new DeviceHandles();
     checkCusolver(cusolverDnCreate(&created->cusolver_dn), "cusolverDnCreate");
-#ifdef USE_METAX
+#if defined(USE_METAX) || defined(USE_COREX)
     // The compatibility sparse-solver entry point reports this device as
     // unsupported, so the handle cannot be created up front.  It is created
     // on demand by the accessor, which then surfaces the failure at the
@@ -123,7 +123,7 @@ cusolverDnHandle_t CUDAContext::getCusolverDnHandle() {
 
 cusolverSpHandle_t CUDAContext::getCusolverSpHandle() {
     auto& handles = handlesForCurrentDevice();
-#ifdef USE_METAX
+#if defined(USE_METAX) || defined(USE_COREX)
     if (handles.cusolver_sp == nullptr) {
         checkCusolver(cusolverSpCreate(&handles.cusolver_sp), "cusolverSpCreate");
     }
