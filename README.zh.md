@@ -530,6 +530,7 @@ for step in range(200):
 | `DistributedDataParallel` | 副本。侧流上的分桶梯度 all-reduce、embedding 的行稀疏归约，以及 Rank 本地分片的忽略表。 |
 | `fully_shard` | 参数、梯度与优化器状态。一维 mesh 是 FSDP；二维 `(replicate, shard)` mesh 是 HSDP。 |
 | `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | 张量并行。Column 切输出特征、反向归约输入梯度；Row 切输入特征、前向归约部分和；QKV 保证每个 Rank 的分片按整头对齐。 |
+| 序列并行投影 | `sequence_parallel=True` 时残差流同时按序列轴切分：Column 层计算前 all-gather 序列，Row 层把部分和合并与 reduce-scatter 合成一步，token embedding 只保留本 Rank 的位置；LayerNorm 与残差因此在分片上运行。`gather_sequence` 在输出头或 loss 之前恢复完整序列。 |
 | `VocabParallelEmbedding` / `VocabParallelHead` | 词表行。查表时 all-reduce 其他 Rank 持有的行；输出头交换 hidden 状态，而不是 `vocab × hidden` 权重。 |
 | `ZeroRedundancyOptimizer` | 在数据并行组上切分优化器状态，随后 all-gather 更新后的参数。 |
 | `pipeline()` + `Schedule1F1B` | 层阶段。激活发送到下一阶段、梯度从前一阶段接收，与本地 micro-batch 重叠。 |
@@ -561,6 +562,8 @@ sharded = apply_tensor_parallel(
     },
 )
 ```
+
+在调用时传 `sequence_parallel=True`，并在计划里加 `"pos": "sequence"`，可把复制型位置表也接入序列分片区域。模型在复制型输出头之前调用 `gather_sequence(x, group, reduce_grad=False)`：loss 侧已经持有完整梯度，反向应保留本 Rank 的序列切片而不是再求和。
 
 `apply_tensor_parallel` 返回现在持有 Rank 本地分片的参数名（上面的 `sharded`）。这些权重不应再参与数据并行的逐元素归约：要么纯张量并行，要么在二维 `(dp, tp)` mesh 的正交维度上套 DDP。复制型张量——LayerNorm、位置表、Row 并行的 bias——仍参与归约。
 

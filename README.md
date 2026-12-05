@@ -531,6 +531,7 @@ for step in range(200):
 | `DistributedDataParallel` | Replicas. Bucketed gradient all-reduce on a side stream, sparse row-wise reduction for embedding tables, and an ignore list for rank-local shards. |
 | `fully_shard` | Parameters, gradients and optimizer state. A 1-D mesh is FSDP; a 2-D `(replicate, shard)` mesh is HSDP. |
 | `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | Tensor parallelism. Column shards the output features and reduces the input gradient; row shards the input features and reduces the partial outputs; QKV keeps each rank's shard aligned to whole attention heads. |
+| Sequence-parallel projections | With `sequence_parallel=True`, the residual stream is also sharded along the sequence axis: column layers all-gather the sequence before computing, row layers sum and reduce-scatter their partial outputs in one pass, and the token embedding keeps only this rank's positions. Norms and residuals then run on the shard. `gather_sequence` restores the full sequence before a head or loss. |
 | `VocabParallelEmbedding` / `VocabParallelHead` | Vocabulary rows. A token lookup all-reduces the rows owned by other ranks; the head exchanges hidden states instead of the `vocab × hidden` weight. |
 | `ZeroRedundancyOptimizer` | Optimizer state across the data-parallel group, then all-gathers the updated parameters. |
 | `pipeline()` + `Schedule1F1B` | Layer stages. Activations are sent to the next stage and gradients received from it while local micro-batches overlap. |
@@ -562,6 +563,8 @@ sharded = apply_tensor_parallel(
     },
 )
 ```
+
+Set `sequence_parallel=True` on the call and add `"pos": "sequence"` to the plan to wrap a replicated positional table whose output should enter the sharded region. The model then calls `gather_sequence(x, group, reduce_grad=False)` before a replicated head, because the loss already holds the complete gradient and the backward must keep this rank's sequence slice.
 
 `apply_tensor_parallel` returns the qualified parameter names that now hold rank-local shards (`sharded`, above). Keep those weights out of a data-parallel element-wise reduction: either run pure tensor parallelism, or wrap the model in DDP over the orthogonal axis of a 2-D `(dp, tp)` mesh. Replicated tensors — norms, positional tables, row-parallel biases — stay in the reduction.
 
