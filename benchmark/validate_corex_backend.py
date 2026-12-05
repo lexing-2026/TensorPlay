@@ -159,6 +159,10 @@ def forward(report: Report, dev: str) -> None:
     xb = tp.tensor(x_np * 0.1, device=dev).to(tp.bfloat16)
     cases.append(("exp bf16", lambda: xb.exp(),
                   lambda: np.exp(x_np * 0.1), tp.bfloat16))
+    acos_input = tp.tensor(np.linspace(-1, 1, 4096), device=dev, dtype=tp.bfloat16)
+    cases.append(("acos bf16", lambda: acos_input.acos(),
+                  lambda: np.arccos(acos_input.cpu().float().numpy().astype(np.float64)),
+                  tp.bfloat16))
 
     i_np = rng.randint(-1000, 1000, size=1 << 16).astype(np.int32)
     j_np = rng.randint(-1000, 1000, size=1 << 16).astype(np.int32)
