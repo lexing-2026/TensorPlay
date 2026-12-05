@@ -1,0 +1,71 @@
+#!/bin/bash
+# Content cache for the device code generator.
+#
+# A device translation unit is compiled in two stages: the front end writes an
+# optimized module to a temporary file, and the code generator lowers that
+# module into a relocatable object.  The module depends only on the code the
+# unit actually emits, so an edit that touches declarations, comments or
+# helpers the unit never emits leaves it byte for byte unchanged while the
+# front end still reruns.  Caching the module/object pair skips the long stage
+# for exactly those edits, which is most of them.
+#
+# The key covers the module content, the code generator's identity and the
+# arguments that shape its output.  Paths that change on every compile (the
+# temporary module and the output file) are left out.
+set -u
+
+real="@TP_COREX_LLC_BINARY@"
+cache="${TP_COREX_LLC_CACHE:-@TP_COREX_LLC_CACHE_DIR@}"
+
+out=""
+module=""
+expect_out=0
+for arg in "$@"; do
+  if [ "$expect_out" = 1 ]; then
+    out="$arg"
+    expect_out=0
+    continue
+  fi
+  case "$arg" in
+    -o) expect_out=1 ;;
+    -*) ;;
+    *) module="$arg" ;;
+  esac
+done
+
+if [ -z "$out" ] || [ -z "$module" ] || [ ! -r "$module" ]; then
+  exec "$real" "$@"
+fi
+
+filtered=()
+expect_out=0
+for arg in "$@"; do
+  if [ "$expect_out" = 1 ]; then
+    expect_out=0
+    continue
+  fi
+  case "$arg" in
+    -o) expect_out=1 ;;
+    "$module") ;;
+    *) filtered+=("$arg") ;;
+  esac
+done
+
+identity=$(stat -c '%s:%Y' "$real" 2>/dev/null || echo unknown)
+key=$({ printf '%s\n' "$identity" "${filtered[@]}"; sha256sum < "$module"; } \
+      | sha256sum | cut -d' ' -f1)
+entry="$cache/$key"
+
+if [ -f "$entry" ]; then
+  cp "$entry" "$out" || exec "$real" "$@"
+  printf 'hit  %s\n' "$(basename "$module")" >> "$cache/log"
+  exit 0
+fi
+
+"$real" "$@" || exit $?
+if [ -f "$out" ]; then
+  staging="$cache/.$key.$$"
+  cp "$out" "$staging" && mv -f "$staging" "$entry" || rm -f "$staging"
+  printf 'miss %s\n' "$(basename "$module")" >> "$cache/log"
+fi
+exit 0

@@ -125,12 +125,52 @@ else()
   set(TP_COREX_HAS_CUSPARSE FALSE)
 endif()
 
+# Device code generation dominates a CoreX build: lowering one unit's
+# optimized module takes tens of minutes, and the module is unchanged by edits
+# that only touch declarations, comments or helpers the unit never emits.
+# A wrapper around the SDK's code generator caches module -> object results so
+# those edits skip that stage.  The SDK stays untouched: the wrapper lives in a
+# shim directory that stands in for the SDK through symlinks and replaces only
+# the code generator, and the compiler is pointed at the shim with --cuda-path.
+set(TP_COREX_DEVICE_TOOLCHAIN "${TP_COREX_PATH}")
+option(TP_COREX_LLC_CACHE "Cache device code generation results by module content" ON)
+if(TP_COREX_LLC_CACHE)
+  set(TP_COREX_LLC_CACHE_DIR "${CMAKE_BINARY_DIR}/corex_llc_cache"
+      CACHE PATH "Directory holding cached device objects")
+  set(TP_COREX_LLC_BINARY "${TP_COREX_PATH}/bin/llc")
+  set(_tp_corex_shim "${CMAKE_BINARY_DIR}/corex_llc_shim")
+  file(REMOVE_RECURSE "${_tp_corex_shim}")
+  file(MAKE_DIRECTORY "${_tp_corex_shim}/bin" "${TP_COREX_LLC_CACHE_DIR}")
+  file(GLOB _tp_corex_sdk_top RELATIVE "${TP_COREX_PATH}" "${TP_COREX_PATH}/*")
+  foreach(_tp_corex_entry IN LISTS _tp_corex_sdk_top)
+    if(NOT _tp_corex_entry STREQUAL "bin")
+      file(CREATE_LINK "${TP_COREX_PATH}/${_tp_corex_entry}"
+                       "${_tp_corex_shim}/${_tp_corex_entry}" SYMBOLIC)
+    endif()
+  endforeach()
+  file(GLOB _tp_corex_sdk_bin RELATIVE "${TP_COREX_PATH}/bin"
+       "${TP_COREX_PATH}/bin/*")
+  foreach(_tp_corex_entry IN LISTS _tp_corex_sdk_bin)
+    if(NOT _tp_corex_entry STREQUAL "llc")
+      file(CREATE_LINK "${TP_COREX_PATH}/bin/${_tp_corex_entry}"
+                       "${_tp_corex_shim}/bin/${_tp_corex_entry}" SYMBOLIC)
+    endif()
+  endforeach()
+  configure_file("${CMAKE_CURRENT_LIST_DIR}/corex_llc_cache.sh.in"
+                 "${_tp_corex_shim}/bin/llc" @ONLY)
+  execute_process(COMMAND chmod 755 "${_tp_corex_shim}/bin/llc")
+  set(TP_COREX_DEVICE_TOOLCHAIN "${_tp_corex_shim}")
+  message(STATUS "CoreX device code cache: ${TP_COREX_LLC_CACHE_DIR}")
+endif()
+
 # Flags shared by every device translation unit.
 #
 #   -x ivcore            the CoreX device language; `-x cu` is accepted only
 #                        as a deprecated spelling and warns on every TU.
 #   --cuda-path          selects the SDK headers, device libraries and the
-#                        linker's fat-binary machinery.
+#                        linker's fat-binary machinery; it also locates the
+#                        code generator, so the shim directory stands in for
+#                        the SDK when the cache is enabled.
 #   --cuda-gpu-arch      the target ISA; the runtime loads the matching image.
 #   -ffp-contract=off    keep reductions reproducible across host and device.
 #   -DUSE_CUDA/-DUSE_CUDNN
@@ -139,7 +179,7 @@ endif()
 set(TP_COREX_COMPILE_FLAGS
   -x
   ivcore
-  --cuda-path=${TP_COREX_PATH}
+  --cuda-path=${TP_COREX_DEVICE_TOOLCHAIN}
   --cuda-gpu-arch=${TP_COREX_DEVICE_ARCH}
   -std=c++20
   -O3
