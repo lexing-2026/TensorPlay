@@ -34,6 +34,7 @@ import sys
 import numpy as np
 
 import tensorplay as tp
+from tensorplay.ao.nn.quantized import functional as quantized_functional
 
 # fp32 carries about 1.2e-07 of relative precision per operation; a chain of
 # them stays well under 1e-06.  The low-precision formats get half their
@@ -124,6 +125,7 @@ def forward(report: Report, dev: str) -> None:
 
     x_np = rng.randn(1 << 20).astype(np.float32).astype(np.float64)
     y_np = rng.randn(1 << 20).astype(np.float32).astype(np.float64)
+
     def f32(array):
         return tp.tensor(array, device=dev, dtype=tp.float32)
 
@@ -318,7 +320,7 @@ def quantized(report: Report, dev: str) -> None:
         qb = tp.quantize_per_tensor(tp.tensor(b_np, device=dev), sb, 0, tp.qint8)
         ref = (tp.dequantize(qa) @ tp.dequantize(qb)).to("cpu").float().numpy()
         out_scale = float(np.abs(ref).max()) / 120.0
-        got = tp.dequantize(tp.ao.nn.quantized.functional.matmul(qa, qb, out_scale, 0))
+        got = tp.dequantize(quantized_functional.matmul(qa, qb, out_scale, 0))
         got = got.to("cpu").float().numpy()
         report.check("quantized_matmul", float(np.max(np.abs(got - ref))) / out_scale,
                      TOL_STEP, f"out step {out_scale:.4f}")

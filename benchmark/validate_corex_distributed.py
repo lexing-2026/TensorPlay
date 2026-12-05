@@ -66,6 +66,13 @@ def tensor_of(values, dtype, device):
                      device=device)
 
 
+def max_abs_error(tensor, expected) -> float:
+    value = tensor.cpu()
+    if value.dtype == tp.bfloat16:
+        value = value.float()
+    return float(np.max(np.abs(value.numpy() - expected)))
+
+
 # ---------------------------------------------------------------------------
 # gloo: one worker process per rank
 # ---------------------------------------------------------------------------
@@ -80,13 +87,13 @@ def run_gloo_worker(rank: int, world_size: int, init_method: str) -> int:
         dist.all_reduce(x, op=dist.ReduceOp.SUM)
         want = world_size * (world_size + 1) / 2
         check(failures, f"gloo[{rank}] all_reduce sum",
-              float((x - want).abs().max()), TOL[tp.float32])
+              max_abs_error(x, want), TOL[tp.float32])
 
         # A non-sum reduction takes the other reduction-op mapping.
         x = tensor_of(np.full((3,), rank + 1), tp.float32, "cpu")
         dist.all_reduce(x, op=dist.ReduceOp.MAX)
         check(failures, f"gloo[{rank}] all_reduce max",
-              float((x - world_size).abs().max()), TOL[tp.float32])
+              max_abs_error(x, world_size), TOL[tp.float32])
 
         # Broadcast from rank 0 reaches every rank unchanged.
         b = tensor_of(np.zeros(6), tp.float32, "cpu")
@@ -94,8 +101,7 @@ def run_gloo_worker(rank: int, world_size: int, init_method: str) -> int:
             b = tensor_of(np.arange(6), tp.float32, "cpu")
         dist.broadcast(b, src=0)
         check(failures, f"gloo[{rank}] broadcast",
-              float((b - np.arange(6, dtype=np.float32)).abs().max()),
-              TOL[tp.float32])
+              max_abs_error(b, np.arange(6, dtype=np.float32)), TOL[tp.float32])
 
         # Every rank's own block lands at its index in the gathered list.
         outs = [tensor_of(np.zeros(2), tp.float32, "cpu")
@@ -113,7 +119,7 @@ def run_gloo_worker(rank: int, world_size: int, init_method: str) -> int:
         dist.reduce_scatter(out, inputs, op=dist.ReduceOp.SUM)
         want = world_size * rank + world_size * (world_size - 1) / 2
         check(failures, f"gloo[{rank}] reduce_scatter",
-              float((out - want).abs().max()), TOL[tp.float32])
+              max_abs_error(out, want), TOL[tp.float32])
 
         dist.barrier()
     finally:
@@ -154,7 +160,7 @@ def run_gloo(world_size: int) -> int:
 # ---------------------------------------------------------------------------
 def run_nccl(device: str = "cuda") -> int:
     dist = tp.distributed
-    if not dist.is_available():
+    if not dist.is_nccl_available():
         print("nccl: the build has no collective support")
         return 1
     if not tp.cuda.is_available():
@@ -172,35 +178,35 @@ def run_nccl(device: str = "cuda") -> int:
                 x = tensor_of(np.full((8, 8), 2.0), dtype, device)
                 dist.all_reduce(x, op=dist.ReduceOp.SUM)
                 check(failures, f"nccl all_reduce sum {dtype}",
-                      float((x - 2.0).abs().max()), tol)
+                      max_abs_error(x, 2.0), tol)
 
             x = tensor_of(np.arange(16), tp.float32, device)
             dist.all_reduce(x, op=dist.ReduceOp.MAX)
             check(failures, "nccl all_reduce max",
-                  float((x - 15.0).abs().max()), TOL[tp.float32])
+                  max_abs_error(x, np.arange(16, dtype=np.float32)), TOL[tp.float32])
 
             b = tensor_of(np.linspace(0.0, 1.0, 8), tp.float32, device)
             dist.broadcast(b, src=0)
             want = np.linspace(0.0, 1.0, 8)
             check(failures, "nccl broadcast",
-                  float((b - want).abs().max()), TOL[tp.float32])
+                  max_abs_error(b, want), TOL[tp.float32])
 
             out = tensor_of(np.zeros(4), tp.float32, device)
             dist.all_gather([out], tensor_of(np.ones(4), tp.float32, device))
             check(failures, "nccl all_gather",
-                  float((out - 1.0).abs().max()), TOL[tp.float32])
+                  max_abs_error(out, 1.0), TOL[tp.float32])
 
             send = tensor_of(np.ones(4), tp.float32, device)
             recv = tensor_of(np.zeros(4), tp.float32, device)
             dist.reduce_scatter(recv, [send], op=dist.ReduceOp.SUM)
             check(failures, "nccl reduce_scatter",
-                  float((recv - 1.0).abs().max()), TOL[tp.float32])
+                  max_abs_error(recv, 1.0), TOL[tp.float32])
 
             a2a_in = tensor_of(np.arange(4), tp.float32, device)
             a2a_out = tensor_of(np.zeros(4), tp.float32, device)
             dist.all_to_all_single(a2a_out, a2a_in)
             check(failures, "nccl all_to_all_single",
-                  float((a2a_out - np.arange(4)).abs().max()),
+                  max_abs_error(a2a_out, np.arange(4, dtype=np.float32)),
                   TOL[tp.float32])
 
             dist.barrier()
