@@ -209,6 +209,11 @@ CuptiFns* g_fns = nullptr;     // resolved entry points (null until start)
 DlHandle g_cupti_lib = nullptr;  // runtime handle (kept for the process life)
 std::string g_last_error;      // loader/init diagnostic for the binding
 bool g_kinds_enabled = false;
+// Kernel activity kind the running session enabled.  The concurrent form
+// carries kernels from every stream in one record stream and is preferred;
+// an implementation that does not know it can still offer the plain kernel
+// kind, which this session falls back to.
+CUpti_ActivityKind g_kernel_kind = CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
 int64_t g_time_offset_ns = 0;  // steady_ns ~= cupti_ns + offset
 
 // 1 MiB activity buffers recycled between CUPTI and our parser.
@@ -349,7 +354,8 @@ void parse_buffer_locked(uint8_t* buffer, size_t valid_size) {
     CUpti_Activity* record = nullptr;
     while (g_fns->GetNextRecord(buffer, valid_size, &record) == CUPTI_SUCCESS) {
         switch (record->kind) {
-            case CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL: {
+            case CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL:
+            case CUPTI_ACTIVITY_KIND_KERNEL: {
                 // Revision aliased above; only prefix fields are touched.
                 const auto* k = reinterpret_cast<const ActivityKernel*>(record);
                 const size_t len = k->name ? std::strlen(k->name) : 0;
@@ -446,12 +452,12 @@ void disable_kinds_locked() {
         CUPTI_ACTIVITY_KIND_MEMSET,
         CUPTI_ACTIVITY_KIND_RUNTIME,
         CUPTI_ACTIVITY_KIND_DRIVER,
-        CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
         CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION,
     };
     for (CUpti_ActivityKind kind : kinds) {
         (void)g_fns->Disable(kind);
     }
+    (void)g_fns->Disable(g_kernel_kind);
     g_kinds_enabled = false;
 }
 
@@ -634,7 +640,6 @@ TENSORPLAY_API bool cupti_start() {
         // issue the largest kernels reach for the driver API rather than the
         // runtime one, so leaving it out loses exactly the work worth measuring.
         CUPTI_ACTIVITY_KIND_DRIVER,
-        CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
         CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION,
     };
     CUptiResult rc = CUPTI_SUCCESS;
@@ -647,6 +652,25 @@ TENSORPLAY_API bool cupti_start() {
             disable_kinds_locked();
             return false;
         }
+    }
+    // Kernel activity: the concurrent form is preferred, but an implementation
+    // may reject it as an unknown kind and only offer the plain kernel kind.
+    rc = g_fns->Enable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
+    if (rc == CUPTI_SUCCESS) {
+        g_kernel_kind = CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
+    } else {
+        rc = g_fns->Enable(CUPTI_ACTIVITY_KIND_KERNEL);
+        if (rc != CUPTI_SUCCESS) {
+            g_last_error = std::string("cuptiActivityEnable(") +
+                           std::to_string(static_cast<int>(
+                               CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL)) +
+                           ") failed: " +
+                           std::to_string(static_cast<int>(rc)) +
+                           ", and the plain kernel kind failed too";
+            disable_kinds_locked();
+            return false;
+        }
+        g_kernel_kind = CUPTI_ACTIVITY_KIND_KERNEL;
     }
     g_kinds_enabled = true;
     }
