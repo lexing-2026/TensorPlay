@@ -16,10 +16,24 @@ from tensorplay.nn.parallel.vocab_parallel import (
     VocabParallelHead,
     vocab_parallel_cross_entropy,
 )
+from tensorplay.nn.parallel.tensor_parallel import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+    VocabParallelEmbedding,
+    apply_tensor_parallel,
+    tp_sharded_parameter_names,
+)
 
 __all__ = [
+    "ColumnParallelLinear",
     "DataParallel",
     "DistributedDataParallel",
+    "QKVParallelLinear",
+    "RowParallelLinear",
+    "VocabParallelEmbedding",
     "VocabParallelHead",
+    "apply_tensor_parallel",
+    "tp_sharded_parameter_names",
     "vocab_parallel_cross_entropy",
 ]
