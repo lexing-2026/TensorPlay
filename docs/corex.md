@@ -127,7 +127,6 @@ fastest lane on this part.
 
 ```bash
 export COREX_PATH=/usr/local/corex      # SDK root (default; override if relocated)
-# export TP_COREX_DEVICE_ARCH=ivcore11  # device ISA (default)
 ```
 
 The runtime libraries live in `lib64`; a hand-run binary needs that directory
@@ -141,8 +140,8 @@ export LD_LIBRARY_PATH=$COREX_PATH/lib64:$LD_LIBRARY_PATH
 
 ```bash
 cmake -S . -B build-corex -G Ninja \
-  -DUSE_COREX=ON -DUSE_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
-ninja -C build-corex -j 6 p10
+  -DUSE_COREX=ON -DUSE_CUDA=OFF -DTP_COREX_DEVICE_ARCH=ivcore11 \
+  -DCMAKE_BUILD_TYPE=Release
 ninja -C build-corex -j 6 _C
 ```
 
@@ -160,8 +159,8 @@ macro) with a narrower include set.
 
 Device translation units hold several GB while the compiler optimizes the
 elementwise fan-out.  They share one Ninja pool sized from physical memory
-(`TP_COREX_MB_PER_JOB`, default 6000); override the pool with
-`TP_COREX_JOBS=<n>`.  Keep the job count low on a shared machine.
+(`TP_COREX_MB_PER_JOB`, default 6000). Pass `-DTP_COREX_JOBS=<n>` to CMake
+to set the number of concurrent device compiles.
 
 ## Distributed
 
@@ -213,19 +212,18 @@ The numerical acceptance script compares device results against a CPU
 float64 reference:
 
 ```bash
-python3 benchmark/validate_corex_backend.py
-python3 benchmark/validate_corex_backend.py --device cuda
+PYTHONPATH=. python3 benchmark/validate_corex_backend.py --device cuda
 ```
 
-It covers forward consistency across fp32/fp16/bf16 and the integer path,
-conv2d/conv3d, the fused attention kernel against composed math, backward
-gradients against a finite-difference reference, and the quantized fallback.
-The exit status is non-zero when any case exceeds its tolerance.
+The cases cover fp32, fp16, bf16 and integer tensors, 2D and 3D convolution,
+scaled dot-product attention, gradients, strided volumetric grid sampling, and
+quantized arithmetic. Errors and tolerance failures produce a non-zero exit
+status.
 
 Collective acceptance is separate, because a forward/backward run says nothing
 about whether a process group actually enqueues its reductions:
 
 ```bash
-python3 benchmark/validate_corex_distributed.py
-python3 benchmark/validate_corex_distributed.py --gloo-world-size 3 --skip-nccl
+PYTHONPATH=. python3 benchmark/validate_corex_distributed.py
+PYTHONPATH=. python3 benchmark/validate_corex_distributed.py --gloo-world-size 3 --skip-nccl
 ```
