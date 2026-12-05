@@ -1151,7 +1151,7 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
         """
         first = self._all_params[0]
         typename = str(first.dtype)
-        if first.is_sparse():
+        if first.is_sparse:
             raise ValueError(
                 "ZeroRedundancyOptimizer only supports using "
                 "the same dense type for all parameters but got "
@@ -1159,7 +1159,7 @@ class ZeroRedundancyOptimizer(Optimizer, Joinable):
             )
         for param in self._all_params[1:]:
             other_typename = str(param.dtype)
-            if other_typename != typename or param.is_sparse():
+            if other_typename != typename or param.is_sparse:
                 raise ValueError(
                     "ZeroRedundancyOptimizer only supports "
                     "using the same dense type for all "
