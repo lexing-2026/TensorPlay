@@ -192,46 +192,43 @@ Tensor& logit_out_cuda(const Tensor& self, std::optional<double> eps, Tensor& ou
     return float_math_out(self, out, HFn33{e}, "logit");
 }
 
-// Reflect negative arguments and shift positive arguments to ten before
-// evaluating the asymptotic series.
+// Reflect negative arguments once and shift positives to ten before the
+// asymptotic series.  Poles are compile-time constants so no runtime NaN or
+// infinity helper is needed on the device.
 struct DigammaWideFn : GenFnBase<DigammaWideFn> {
-    template <typename T>
-    __host__ __device__ T evaluate(T v) const {
-        if (v == T{0}) {
-            return ::copysign(std::numeric_limits<T>::infinity(), -v);
+    __host__ __device__ double run(double v) const {
+        constexpr double kPi = 3.14159265358979323846;
+        double reflection = 0.0;
+        if (v == 0.0) return ::copysign(HUGE_VAL, -v);
+        if (v < 0.0) {
+            if (v == ::trunc(v)) return NAN;
+            double whole = 0.0;
+            const double frac = ::modf(v, &whole);
+            reflection = kPi / ::tan(kPi * frac);
+            v = 1.0 - v;
         }
-        if (v < T{0}) {
-            if (v == ::trunc(v)) return std::numeric_limits<T>::quiet_NaN();
-            T whole = 0;
-            const T frac = ::modf(v, &whole);
-            constexpr T kPi = static_cast<T>(3.14159265358979323846);
-            return evaluate(T{1} - v) - kPi / ::tan(kPi * frac);
+        double r = 0.0;
+        for (int i = 0; i < 64 && v < 10.0; ++i) {
+            r -= 1.0 / v;
+            v += 1.0;
         }
-        T r = 0;
-        while (v < T{10}) {
-            r -= T{1} / v;
-            v += T{1};
-        }
-        if (v == T{10}) return r + static_cast<T>(2.25175258906672110764);
-        const T z = T{1} / (v * v);
-        constexpr T kA[7] = {
-            static_cast<T>(8.33333333333333333333e-2),
-            static_cast<T>(-2.10927960927960927961e-2),
-            static_cast<T>(7.57575757575757575758e-3),
-            static_cast<T>(-4.16666666666666666667e-3),
-            static_cast<T>(3.96825396825396825397e-3),
-            static_cast<T>(-8.33333333333333333333e-3),
-            static_cast<T>(8.33333333333333333333e-2)};
-        T y = kA[0];
+        if (v == 10.0) return r + 2.25175258906672110764 - reflection;
+        const double z = 1.0 / (v * v);
+        const double kA[7] = {
+            8.33333333333333333333e-2, -2.10927960927960927961e-2,
+            7.57575757575757575758e-3, -4.16666666666666666667e-3,
+            3.96825396825396825397e-3, -8.33333333333333333333e-3,
+            8.33333333333333333333e-2};
+        double y = kA[0];
         for (int i = 1; i < 7; ++i) y = y * z + kA[i];
         y *= z;
-        return r + ::log(v) - T{0.5} / v - y;
+        return r + ::log(v) - 0.5 / v - y - reflection;
     }
 
-    __host__ __device__ double run(double v) const { return evaluate(v); }
-
 #if defined(USE_COREX)
-    __host__ __device__ float runf(float v) const { return evaluate(v); }
+    __host__ __device__ float runf(float v) const {
+        return static_cast<float>(run(static_cast<double>(v)));
+    }
 #endif
 };
 
