@@ -204,6 +204,12 @@ function(tp_corex_compile_object out_obj src mode)
     set(_flags ${TP_COREX_HOST_COMPILE_FLAGS})
   else()
     set(_flags ${TP_COREX_COMPILE_FLAGS})
+    if(src STREQUAL "src/backend/cuda/UnaryTrigonometricKernels.cu")
+      # The device instruction selector cannot lower packed BF16 transcendental
+      # math. The kernels still use explicit vector loads and stores.
+      list(APPEND _flags -Xarch_device -fno-slp-vectorize
+                         -Xarch_device -fno-vectorize)
+    endif()
   endif()
   set(_includes "")
   foreach(_dir IN LISTS ARGN)
