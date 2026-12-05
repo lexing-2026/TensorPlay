@@ -139,6 +139,7 @@ TensorPlay is a full-stack deep learning framework. NumPy-style tensors with GPU
   - [Automatic Differentiation](#automatic-differentiation)
   - [Defining a Language Model](#defining-a-language-model)
   - [Training Loop](#training-loop)
+  - [Parallel Training](#parallel-training)
   - [Generating Text](#generating-text)
 - [Benchmarks](#benchmarks)
 - [Testing](#testing)
@@ -520,6 +521,51 @@ for step in range(200):
     if step % 50 == 0:
         print(f"step {step}: loss {loss.item():.3f}")
 ```
+
+### Parallel Training
+
+`tensorplay.distributed` owns the process-group surface, and `tensorplay.nn.parallel` plus the distributed optimizer and pipeline packages cover the common parallel axes. Every piece works on plain `nn.Module` objects; there is no separate model format.
+
+| Layer | What it splits |
+| --- | --- |
+| `DistributedDataParallel` | Replicas. Bucketed gradient all-reduce on a side stream, sparse row-wise reduction for embedding tables, and an ignore list for rank-local shards. |
+| `fully_shard` | Parameters, gradients and optimizer state. A 1-D mesh is FSDP; a 2-D `(replicate, shard)` mesh is HSDP. |
+| `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | Tensor parallelism. Column shards the output features and reduces the input gradient; row shards the input features and reduces the partial outputs; QKV keeps each rank's shard aligned to whole attention heads. |
+| `VocabParallelEmbedding` / `VocabParallelHead` | Vocabulary rows. A token lookup all-reduces the rows owned by other ranks; the head exchanges hidden states instead of the `vocab × hidden` weight. |
+| `ZeroRedundancyOptimizer` | Optimizer state across the data-parallel group, then all-gathers the updated parameters. |
+| `pipeline()` + `Schedule1F1B` | Layer stages. Activations are sent to the next stage and gradients received from it while local micro-batches overlap. |
+
+A tensor-parallel model is converted in place from a name plan:
+
+```python
+import os
+
+import tensorplay as tp
+import tensorplay.distributed as dist
+from tensorplay.distributed.device_mesh import init_device_mesh
+from tensorplay.nn.parallel import apply_tensor_parallel
+
+dist.init_process_group("nccl")
+tp.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+mesh = init_device_mesh("cuda", (dist.get_world_size(),), mesh_dim_names=("tp",))
+
+sharded = apply_tensor_parallel(
+    model,
+    mesh.get_group(),
+    plan={
+        "tok": "vocab",
+        "blocks.*.qkv": ("qkv", 8),
+        "blocks.*.proj": "row",
+        "blocks.*.fc1": "column",
+        "blocks.*.fc2": "row",
+        "head": "column-gather",
+    },
+)
+```
+
+`apply_tensor_parallel` returns the qualified parameter names that now hold rank-local shards (`sharded`, above). Keep those weights out of a data-parallel element-wise reduction: either run pure tensor parallelism, or wrap the model in DDP over the orthogonal axis of a 2-D `(dp, tp)` mesh. Replicated tensors — norms, positional tables, row-parallel biases — stay in the reduction.
+
+Combined with the vocabulary-sharded head, the per-step cross-rank payload is the hidden-state exchange and the per-token normalizers, not the output projection or the embedding table. On a two-GPU host without GPUDirect peer access this is what makes 1→2 scaling stay above the dense-DDP baseline.
 
 ### Generating Text
 

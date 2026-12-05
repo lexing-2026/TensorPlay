@@ -138,6 +138,7 @@ TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 
   - [自动微分](#自动微分)
   - [定义一个语言模型](#定义一个语言模型)
   - [训练循环](#训练循环)
+  - [并行训练](#并行训练)
   - [文本生成](#文本生成)
 - [基准测试](#基准测试)
 - [测试](#测试)
@@ -519,6 +520,51 @@ for step in range(200):
     if step % 50 == 0:
         print(f"step {step}: loss {loss.item():.3f}")
 ```
+
+### 并行训练
+
+`tensorplay.distributed` 提供进程组接口，`tensorplay.nn.parallel`、分布式优化器与流水线包覆盖常用的并行维度。所有组件都直接作用于普通 `nn.Module`，没有额外的模型格式。
+
+| 层 | 切分对象 |
+| --- | --- |
+| `DistributedDataParallel` | 副本。侧流上的分桶梯度 all-reduce、embedding 的行稀疏归约，以及 Rank 本地分片的忽略表。 |
+| `fully_shard` | 参数、梯度与优化器状态。一维 mesh 是 FSDP；二维 `(replicate, shard)` mesh 是 HSDP。 |
+| `ColumnParallelLinear` / `RowParallelLinear` / `QKVParallelLinear` | 张量并行。Column 切输出特征、反向归约输入梯度；Row 切输入特征、前向归约部分和；QKV 保证每个 Rank 的分片按整头对齐。 |
+| `VocabParallelEmbedding` / `VocabParallelHead` | 词表行。查表时 all-reduce 其他 Rank 持有的行；输出头交换 hidden 状态，而不是 `vocab × hidden` 权重。 |
+| `ZeroRedundancyOptimizer` | 在数据并行组上切分优化器状态，随后 all-gather 更新后的参数。 |
+| `pipeline()` + `Schedule1F1B` | 层阶段。激活发送到下一阶段、梯度从前一阶段接收，与本地 micro-batch 重叠。 |
+
+张量并行模型通过名称计划原地转换：
+
+```python
+import os
+
+import tensorplay as tp
+import tensorplay.distributed as dist
+from tensorplay.distributed.device_mesh import init_device_mesh
+from tensorplay.nn.parallel import apply_tensor_parallel
+
+dist.init_process_group("nccl")
+tp.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+mesh = init_device_mesh("cuda", (dist.get_world_size(),), mesh_dim_names=("tp",))
+
+sharded = apply_tensor_parallel(
+    model,
+    mesh.get_group(),
+    plan={
+        "tok": "vocab",
+        "blocks.*.qkv": ("qkv", 8),
+        "blocks.*.proj": "row",
+        "blocks.*.fc1": "column",
+        "blocks.*.fc2": "row",
+        "head": "column-gather",
+    },
+)
+```
+
+`apply_tensor_parallel` 返回现在持有 Rank 本地分片的参数名（上面的 `sharded`）。这些权重不应再参与数据并行的逐元素归约：要么纯张量并行，要么在二维 `(dp, tp)` mesh 的正交维度上套 DDP。复制型张量——LayerNorm、位置表、Row 并行的 bias——仍参与归约。
+
+配合词表分片输出头，每步跨 Rank 的载荷只剩 hidden 状态交换和每 token 的归一化向量，而不是输出投影或 embedding 表。在没有 GPUDirect P2P 的双卡主机上，这正是 1→2 扩展能高于稠密 DDP 基线的原因。
 
 ### 文本生成
 
