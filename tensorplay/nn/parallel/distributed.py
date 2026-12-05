@@ -169,6 +169,7 @@ class DistributedDataParallel(Module, Joinable):
         find_unused_parameters=False,
         gradient_as_bucket_view=False,
         static_graph=False,
+        sparse_grad_params=None,
     ):
         super().__init__()
         Joinable.__init__(self)
@@ -259,9 +260,18 @@ class DistributedDataParallel(Module, Joinable):
         self._next_bucket = 0
         # Side stream used to overlap bucket all-reduces with backward compute
         self._comm_stream = None
+        # Parameters whose gradients are reduced as touched rows only. They get
+        # a dedicated bucket so the reduction never mixes in dense tensors.
+        self._sparse_grad_keys = {
+            _param_key(p) for p in (sparse_grad_params or ())
+        }
 
         # Build parameters for the reducer.
         parameters, expect_sparse_gradient = self._build_params_for_reducer()
+        if self._sparse_grad_keys:
+            for i, p in enumerate(parameters):
+                if _param_key(p) in self._sparse_grad_keys:
+                    expect_sparse_gradient[i] = True
 
         # Verify model equivalence and sync params/buffers so all ranks
         # start off at the same value.
@@ -352,6 +362,8 @@ class DistributedDataParallel(Module, Joinable):
                 # batched_grad_copy_ / flush_deferred_copies).
                 "remaining": 0,
                 "deferred": [],
+                "row_sparse": any(
+                    _param_key(p) in self._sparse_grad_keys for p in params),
             }
             self._buckets.append(bstate)
             for i, p in enumerate(params):
@@ -378,6 +390,7 @@ class DistributedDataParallel(Module, Joinable):
             and hasattr(_C, "DDPReducer")
             and not self.find_unused_parameters
             and not self._comm_hooks
+            and not self._sparse_grad_keys
         ):
             self._c_reducer = _C.DDPReducer(
                 [b["params"] for b in self._buckets],
@@ -620,12 +633,59 @@ class DistributedDataParallel(Module, Joinable):
                 params[i].grad = views[i]
         deferred.clear()
 
+    def _row_sparse_reduce(self, bstate):
+        """All-reduce only the rows this rank actually touched.
+
+        An embedding gradient is dense in shape but sparse in content: at most
+        ``tokens`` of its ``vocab`` rows are non-zero in one step. Every rank
+        exchanges the rows it touched (padded to the per-step maximum) and
+        accumulates them into its own buffer. Rows no rank touched are zero
+        everywhere, so the result matches a dense sum exactly while the
+        payload tracks the number of tokens rather than the table size.
+        """
+        buffer = bstate["buffer"]
+        params = bstate["params"]
+        if len(params) != 1:
+            self._log_and_throw(
+                RuntimeError, "row-sparse reduction needs one parameter per bucket")
+        rows, cols = bstate["shapes"][0]
+        grad = buffer.view(rows, cols)
+        index = (grad != 0).any(dim=1).nonzero().reshape(-1)
+        touched = int(index.numel())
+        values = grad.index_select(0, index).div_(self.process_group.size())
+        counts = tp.tensor([touched], dtype=tp.long, device=buffer.device)
+        dist.all_reduce(counts, op=dist.ReduceOp.MAX, group=self.process_group)
+        width = int(counts.item())
+        if width > touched:
+            values = tp.cat([
+                values,
+                tp.zeros((width - touched, cols), dtype=buffer.dtype,
+                         device=buffer.device),
+            ])
+            index = tp.cat([
+                index,
+                tp.zeros(width - touched, dtype=tp.long, device=buffer.device),
+            ])
+        world = self.process_group.size()
+        gathered_values = [tp.empty_like(values) for _ in range(world)]
+        gathered_index = [tp.empty_like(index) for _ in range(world)]
+        dist.all_gather(gathered_values, values, group=self.process_group)
+        dist.all_gather(gathered_index, index, group=self.process_group)
+        grad.zero_()
+        for rank in range(world):
+            grad.index_add_(0, gathered_index[rank], gathered_values[rank])
+        self._copy_bucket_back(bstate, buffer)
+
     def _reduce_bucket(self, bstate):
         """Run the comm hook (or default allreduce) and copy grads back."""
         world_size = self.process_group.size()
         if world_size <= 1:
             return
         bucket = bstate["grad_bucket"]
+        if bstate.get("row_sparse"):
+            self._flush_deferred_copies(bstate)
+            self._row_sparse_reduce(bstate)
+            return
         if self._comm_hooks:
             self._flush_deferred_copies(bstate)
             new_buffer = None

@@ -12,4 +12,14 @@ if _distributed.is_available():
 else:
     DistributedDataParallel = None
 
-__all__ = ["DataParallel", "DistributedDataParallel"]
+from tensorplay.nn.parallel.vocab_parallel import (
+    VocabParallelHead,
+    vocab_parallel_cross_entropy,
+)
+
+__all__ = [
+    "DataParallel",
+    "DistributedDataParallel",
+    "VocabParallelHead",
+    "vocab_parallel_cross_entropy",
+]
