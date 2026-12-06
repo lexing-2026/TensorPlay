@@ -845,6 +845,10 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
             gpu_kernel(iter, [] __host__ __device__(ctype v) { return v; });        \
             break;
         TENSORPLAY_FORALL_SCALAR_TYPES_WITH_COMPLEX(TP_COPY_CAST_CASE)
+        // The narrow float formats are not part of the scalar list above; the
+        // elementwise lane already converts through them on load and store, so
+        // the identity functor covers the conversion in either direction.
+        TENSORPLAY_FORALL_FP8_TYPES(TP_COPY_CAST_CASE)
 #undef TP_COPY_CAST_CASE
         default:
             TP_THROW(NotImplementedError, "Unsupported dst dtype for casting");
