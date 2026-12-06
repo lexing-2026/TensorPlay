@@ -20,8 +20,17 @@
 #include "CuFFTPlanCache.h"
 #include "CudaTunable.h"
 #include "CUDARuntime.h"
-#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
+// CUDA 13 dropped the standalone profiler header while keeping the entry
+// points in the runtime: declare the two documented signatures here.
+#if defined(CUDART_VERSION) && CUDART_VERSION < 13000
+#include <cuda_profiler_api.h>
+#else
+extern "C" {
+cudaError_t cudaProfilerStart(void);
+cudaError_t cudaProfilerStop(void);
+}
+#endif
 #endif
 #ifdef USE_MPS
 #include "backend/mps/MPSDevice.h"
