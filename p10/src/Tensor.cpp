@@ -5,6 +5,7 @@
 #include "tensorplay/ops/TPXOpsGenerated.h"
 namespace ops = tensorplay::tpx::ops;
 #include "TensorImpl.h"
+#include "PrivateUse1Hooks.h"
 #include "Storage.h"
 #include "Quantizer.h"
 #include "SparseKernels.h"
@@ -515,16 +516,29 @@ Tensor Tensor::detach() const {
     return Tensor(make_intrusive<TensorImpl>(*impl_));
 }
 
+namespace {
+
+// Allocator for host memory pinned for the active accelerator, or null when
+// the build has none.
+Allocator* pinned_host_allocator() {
+#ifdef USE_CUDA
+    if (Allocator* allocator = getPinnedMemoryAllocator()) return allocator;
+#endif
+    if (is_privateuse1_hooks_registered()) {
+        return get_privateuse1_hooks().pinned_allocator();
+    }
+    return nullptr;
+}
+
+} // namespace
+
 bool Tensor::is_pinned() const {
     if (impl_ && impl::python_dispatch_active()) {
         return detail::redispatch_is_pinned_method(*this, std::nullopt);
     }
-#ifdef USE_CUDA
-    return impl_ && device().is_cpu() && impl_->has_storage() &&
-           impl_->storage().allocator() == getPinnedMemoryAllocator();
-#else
-    return false;
-#endif
+    if (!impl_ || !device().is_cpu() || !impl_->has_storage()) return false;
+    Allocator* allocator = pinned_host_allocator();
+    return allocator != nullptr && impl_->storage().allocator() == allocator;
 }
 
 Tensor Tensor::pin_memory() const {
@@ -536,18 +550,17 @@ Tensor Tensor::pin_memory() const {
         TP_THROW(RuntimeError, "cannot pin a tensor on " + device().toString() +
                                "; only dense CPU tensors can be pinned");
     }
-#ifdef USE_CUDA
+    Allocator* allocator = pinned_host_allocator();
+    TP_CHECK(allocator != nullptr,
+             "pin_memory requires a backend that provides pinned host memory");
     if (is_pinned()) return *this;
     const auto sizes = static_cast<std::vector<int64_t>>(shape());
     const size_t nbytes =
         static_cast<size_t>(subByteStorageSize(sizes, dtype()));
-    Storage storage(nbytes, getPinnedMemoryAllocator(), Device(DeviceType::CPU));
+    Storage storage(nbytes, allocator, Device(DeviceType::CPU));
     Tensor result(storage, sizes, dtype());
     result.copy_(*this);
     return result;
-#else
-    TP_THROW(RuntimeError, "pin_memory requires a CUDA-enabled TensorPlay build");
-#endif
 }
 
 bool Tensor::is_sparse() const { return impl_ && impl_->is_sparse(); }

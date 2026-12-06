@@ -12,6 +12,7 @@
 #include "Macros.h"
 #include "DType.h"
 #include "Device.h"
+#include "PrivateUse1Hooks.h"
 #include "DispatchKey.h"
 #include "Dispatcher.h"
 #include "InferenceMode.h"
@@ -432,9 +433,7 @@ public:
         if (!has_storage()) return nullptr;
         cow_materialize_if_needed();
         void* base_ptr = storage_.data();
-#ifdef USE_CUDA
-        if (device_.is_cuda()) cuda::recordStream(base_ptr, device_);
-#endif
+        record_data_access(base_ptr);
         return static_cast<T*>(base_ptr) + storage_offset_;
     }
     
@@ -442,12 +441,25 @@ public:
         if (!has_storage()) return nullptr;
         cow_materialize_if_needed();
         void* base_ptr = storage_.data();
-#ifdef USE_CUDA
-        if (device_.is_cuda()) cuda::recordStream(base_ptr, device_);
-#endif
+        record_data_access(base_ptr);
         size_t elem_size = elementSize(dtype_);
         return static_cast<char*>(base_ptr) + storage_offset_ * elem_size;
     }
+
+private:
+    // Tell the allocator that the bytes are about to be used by the stream
+    // work is currently submitted to, so it can defer reuse of a freed block
+    // until that stream has drained.
+    void record_data_access(void* base_ptr) const {
+#ifdef USE_CUDA
+        if (device_.is_cuda()) cuda::recordStream(base_ptr, device_);
+#endif
+        if (device_.is_privateuse1() && is_privateuse1_hooks_registered()) {
+            get_privateuse1_hooks().record_stream(device_.index(), base_ptr);
+        }
+    }
+
+public:
 
     // Deferred state carried by the bytes.  Both forms are resolved on the
     // first access through a data pointer: a block another storage still

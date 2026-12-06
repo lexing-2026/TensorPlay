@@ -581,9 +581,37 @@ Tensor.__index__ = __index__
 
 
 # ---------------------------------------------------------------------------
-# (cpu/cuda/to/pin_memory/record_stream) is bound natively; these are the
-# remaining queries and aliases.
+# (cpu/cuda/to/pin_memory) is bound natively; these are the remaining
+# queries, aliases and the device-routed stream recording.
 # ---------------------------------------------------------------------------
+def _record_stream(self, stream):
+    """Marks this tensor's storage as in use on ``stream``.
+
+    The caching allocator reuses a freed block for allocations running on
+    the stream the block was allocated on.  When a tensor is handed to work
+    on another stream, mark it first so the allocator defers reuse of the
+    block until that stream's recorded work has drained.
+    """
+    from . import get_device_module
+
+    module = get_device_module(self.device)
+    handler = getattr(module, "record_stream", None)
+    if handler is not None:
+        return handler(self, stream)
+    # The device module may install its own method on the class (a native
+    # binding), which is what runs once it has been imported.
+    native = getattr(Tensor, "record_stream", None)
+    if native is not None and native is not _record_stream:
+        return native(self, stream)
+    raise RuntimeError(
+        f"the {self.device.type} device module does not provide record_stream"
+    )
+
+
+if not hasattr(Tensor, "record_stream"):
+    Tensor.record_stream = _record_stream
+
+
 def _is_cpu(self):
     return str(self.device.type) == "cpu"
 

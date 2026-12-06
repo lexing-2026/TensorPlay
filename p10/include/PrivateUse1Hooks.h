@@ -28,6 +28,8 @@
 
 namespace tensorplay {
 
+class Allocator;
+
 struct P10_API PrivateUse1HooksInterface {
     virtual ~PrivateUse1HooksInterface();
 
@@ -62,6 +64,22 @@ struct P10_API PrivateUse1HooksInterface {
     virtual bool is_pinned_ptr(const void* data) const {
         (void)data;
         return false;
+    }
+
+    // Allocator for host memory pinned for transfers to this device, or null
+    // when the backend has none.  ``pin_memory`` allocates through it, and a
+    // host tensor whose storage came from it reports itself as pinned.
+    virtual Allocator* pinned_allocator() const { return nullptr; }
+
+    // ``data`` is the base address of one of this device's allocations; mark
+    // it as used by the stream the calling thread currently submits to on
+    // ``device_index``.  The allocator then defers reuse of the block until
+    // that stream's work has drained.  Called whenever a tensor hands out its
+    // data pointer, so a backend that keeps one free list per stream can rely
+    // on explicit recording alone.
+    virtual void record_stream(int64_t device_index, void* data) const {
+        (void)device_index;
+        (void)data;
     }
 };
 
