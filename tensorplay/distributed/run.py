@@ -215,7 +215,9 @@ def get_args_parser() -> argparse.ArgumentParser:
     parser.add_argument("--node-rank", "--node_rank", action="store", default=0, type=int,
                         help="Rank of this node among static nodes.")
     parser.add_argument("training_script", type=str)
-    parser.add_argument("training_script_args", nargs="*")
+    # REMAINDER (not "*") so the launched script's own options are forwarded
+    # verbatim instead of being rejected as unknown launcher flags.
+    parser.add_argument("training_script_args", nargs=argparse.REMAINDER)
     return parser
 
 
