@@ -59,6 +59,11 @@ def _bind_triton_stream() -> None:
     of truth, including across GPUs.
     """
 
+    if "triton" not in sys.modules:
+        # Never import Triton from here: on hosts where another framework owns
+        # the pybind type registry, importing it while creating a stream can
+        # abort the process.  Binding is only meaningful once Triton is in use.
+        return
     try:
         from triton.runtime import driver as triton_driver
 
