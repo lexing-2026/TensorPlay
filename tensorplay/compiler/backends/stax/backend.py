@@ -279,9 +279,9 @@ def _lower_stax_region(
         getattr(value, "requires_grad", False) for value in example_inputs
     )
     try:
-        on_cuda = example_inputs[0].device.is_cuda()
+        on_triton_device = example_inputs[0].device.type != "cpu"
     except (AttributeError, IndexError):
-        on_cuda = False
+        on_triton_device = False
 
     if strict and training and any(
         getattr(graph_module._get_attr(node.target), "requires_grad", False)
@@ -584,7 +584,7 @@ def _lower_stax_region(
     # The report is on what the caller actually receives, which is this and not
     # the module behind it -- a caller asking which route produced its callable
     # would otherwise be told nothing, since the module is not what it holds.
-    _publish_codegen(compiled, "triton" if on_cuda else "stax-cpu", backward=training)
+    _publish_codegen(compiled, "triton" if on_triton_device else "stax-cpu", backward=training)
     return compiled
 
 
