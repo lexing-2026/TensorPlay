@@ -148,7 +148,7 @@ TensorPlay is a full-stack deep learning framework. NumPy-style tensors with GPU
 - [Releases and Contributing](#releases-and-contributing)
 - [License](#license)
 - [The Organization: TensorPlay](#the-organization-tensorplay)
-  - [Projects](#projects)
+  - [The Ecosystem](#the-ecosystem)
   - [Other dependencies](#other-dependencies)
 
 <!-- tocstop -->
@@ -728,9 +728,23 @@ TensorPlay is licensed under the [Apache 2.0 License](LICENSE).
     </tr>
 </table>
 
-### Projects
+### The Ecosystem
 
-- **[megatensors](https://github.com/ohtensorplay/megatensors)** — the MEGA model-hub SDK powering `.mega` serialization, the `mega://` storage backend, and hub model loading (`pip install megatensors`)
+TensorPlay is the core of an open-source ecosystem. Each project owns one layer, and every layer reuses the same tensor runtime, dispatcher and kernels instead of shipping its own engine — so training, inference and post-training share one set of operator semantics.
+
+| Layer | Project | Responsibility |
+| --- | --- | --- |
+| **Tensor & kernel core** | **TensorPlay** (this repo) | tensor runtime, dispatcher, kernels, autograd (TPX), compiler (Stax), eleven backends |
+| **Training core** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | optimizers, FSDP / compile / AMP, gradient accumulation and clipping, token packing, checkpoint and RNG restore, CE/KL objectives |
+| **Inference & serving** | **[MegaLM](https://github.com/ohtensorplay/megalm)** | continuous batching, paged and prefix KV cache, quantized KV, multi-LoRA, OpenAI/Anthropic-compatible serving |
+| **RL post-training** | **[megaRL](https://github.com/ohtensorplay/megarl)** | asynchronous control plane, token-level policy versioning, delta weight sync, GRPO / PPO / DPO, agentic and diffusion-LM RL |
+| **Hub & serialization** | **[megatensors](https://github.com/ohtensorplay/megatensors)** | `.mega` checkpoints, `mega://` loading, streaming shards, signed artifacts |
+| **Observability** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus metrics, OTLP traces, logs and training trackers shared by MegaLM and megaRL |
+| **Compiler backend** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | TensorRT lowering through `tp.compile(backend="tensorrt")` |
+| **Device plugins** | **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | out-of-tree accelerator backends over the `PrivateUse1` slot |
+| **Domain stacks** | `tensorplay.snn` · `tensorplay.quantum` · `tensorplay.audio` · `tensorplay.lumen` · `tensorplay.metrics` | spiking networks, quantum simulation, audio, interpretability, metrics |
+
+See [docs/ecosystem.md](docs/ecosystem.md) for the full layer-by-layer map of the ecosystem ([中文](docs/ecosystem.zh.md)).
 
 ### Other dependencies
 

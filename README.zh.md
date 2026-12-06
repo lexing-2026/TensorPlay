@@ -147,7 +147,7 @@ TensorPlay 是一个全栈深度学习框架：类 NumPy 的张量计算与 GPU 
 - [发布与贡献](#发布与贡献)
 - [许可证](#许可证)
 - [开发组织](#开发组织)
-  - [项目](#项目)
+  - [生态](#生态)
   - [其他依赖](#其他依赖)
 
 <!-- tocstop -->
@@ -726,9 +726,23 @@ TensorPlay 采用 [Apache 2.0 许可证](LICENSE)。
     </tr>
 </table>
 
-### 项目
+### 生态
 
-- **[megatensors](https://github.com/ohtensorplay/megatensors)** —— MEGA Hub 的 Python SDK，为 `.mega` 序列化、`mega://` 存储后端与 hub 模型加载提供支撑。
+TensorPlay 是一个开源生态的核心。每个项目负责一层，并且每一层都复用同一套张量运行时、dispatcher 和 kernel，而不是各自再实现一个引擎——因此训练、推理与后训练共享同一套算子语义。
+
+| 层 | 项目 | 负责什么 |
+| --- | --- | --- |
+| **张量与内核核心** | **TensorPlay**（本仓库） | 张量运行时、dispatcher、kernel、autograd（TPX）、编译器（Stax）、十一家后端 |
+| **训练内核** | **[megaTrain](https://github.com/ohtensorplay/megatrain)** | 优化器、FSDP / compile / AMP、梯度累积与裁剪、token 打包、checkpoint 与 RNG 恢复、CE/KL 目标 |
+| **推理与服务** | **[MegaLM](https://github.com/ohtensorplay/megalm)** | 连续批处理、分页与前缀 KV cache、量化 KV、多 LoRA、OpenAI/Anthropic 兼容服务 |
+| **RL 后训练** | **[megaRL](https://github.com/ohtensorplay/megarl)** | 异步控制面、token 级策略版本、增量权重同步、GRPO / PPO / DPO、agentic 与扩散语言模型 RL |
+| **Hub 与序列化** | **[megatensors](https://github.com/ohtensorplay/megatensors)** | `.mega` checkpoint、`mega://` 加载、分片流式载入、签名产物 |
+| **可观测性** | **[tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability)** | Prometheus 指标、OTLP 链路、日志与训练 tracker，MegaLM 与 megaRL 共享 |
+| **编译后端** | **[tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt)** | 通过 `tp.compile(backend="tensorrt")` 下沉到 TensorRT |
+| **设备插件** | **[tensorplay-mlu](https://github.com/ohtensorplay/tensorplay-mlu)** · **[tensorplay-npu](https://github.com/ohtensorplay/tensorplay-npu)** · **[tensorplay-musa](https://github.com/ohtensorplay/tensorplay-musa)** · **[tensorplay-gcu](https://github.com/ohtensorplay/tensorplay-gcu)** | 基于 `PrivateUse1` 槽位的树外加速后端 |
+| **领域栈** | `tensorplay.snn` · `tensorplay.quantum` · `tensorplay.audio` · `tensorplay.lumen` · `tensorplay.metrics` | 脉冲网络、量子模拟、音频、可解释性、指标 |
+
+完整的分层说明见 [docs/ecosystem.zh.md](docs/ecosystem.zh.md)（[English](docs/ecosystem.md)）。
 
 ### 其他依赖
 
