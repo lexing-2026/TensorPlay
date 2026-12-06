@@ -440,7 +440,7 @@ struct PoolCodes {
 #else
             const double code = divisor ? ::nearbyintf(static_cast<float>(sum) * (1.f / divisor) + static_cast<float>(g.zp)) : g.zp;
 #endif
-            y[i] = static_cast<T>(::fmin(static_cast<double>(std::numeric_limits<T>::max()), ::fmax(static_cast<double>(std::numeric_limits<T>::lowest()), code)));
+            y[i] = saturate_code<T>(code);
         }
     }
 };

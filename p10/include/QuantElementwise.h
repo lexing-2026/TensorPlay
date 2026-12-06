@@ -62,14 +62,27 @@ struct Activation {
     }
 };
 
+// Saturate a real-valued code to the storage range.  A comparison chain is
+// used instead of the floating point minimum/maximum intrinsics: those are
+// not provided for the wide element on every device, where the intrinsic
+// silently answers zero and every code would then land on the bottom of the
+// range.  The first test also catches a not-a-number code, which saturates the
+// same way the minimum intrinsic does.
+template<class T>
+TP_QE_HD T saturate_code(double code) {
+    constexpr double lo = std::numeric_limits<T>::lowest();
+    constexpr double hi = std::numeric_limits<T>::max();
+    if (!(code >= lo)) code = lo;
+    else if (code > hi) code = hi;
+    return static_cast<T>(code);
+}
+
 // Round the real value before adding the integer zero point, and saturate
 // before converting to storage so infinities cannot overflow an integer cast.
 template<class T>
 TP_QE_HD T encode(float value, float inverse_scale, int64_t zero_point) {
     const double code = static_cast<double>(::nearbyintf(value * inverse_scale)) + zero_point;
-    constexpr double lo = std::numeric_limits<T>::lowest();
-    constexpr double hi = std::numeric_limits<T>::max();
-    return static_cast<T>(::fmin(hi, ::fmax(lo, code)));
+    return saturate_code<T>(code);
 }
 
 Tensor activation_cpu(const Tensor& input, double scale, int64_t zero_point,
