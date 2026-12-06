@@ -259,18 +259,36 @@ def _get_post_forward_mesh_info(
     )
 
 
-def _init_default_mesh(device_type: str = "cpu") -> Any:
-    if dist.is_initialized():
-        return init_device_mesh(device_type, (dist.get_world_size(),))
-    return DeviceMesh(device_type, [0])
+def _current_accelerator_type() -> str:
+    """Device type of the accelerator this build selects, else ``"cpu"``."""
+    try:
+        from ....accelerator import current_accelerator
+    except ImportError:
+        return "cpu"
+    acc = current_accelerator()
+    return getattr(acc, "type", None) or "cpu"
 
 
-def _init_default_fully_shard_mesh(device_type: str = "cpu") -> Any:
+def _init_default_mesh(device_type: str | None = None) -> Any:
+    """Default to the accelerator's global mesh when one is present."""
+    if not dist.is_initialized():
+        dist.init_process_group()
+    if device_type is None:
+        device_type = _current_accelerator_type()
+    return init_device_mesh(device_type, (dist.get_world_size(),))
+
+
+def _init_default_fully_shard_mesh(device_type: str | None = None) -> Any:
     return _init_default_mesh(device_type)
 
 
 def _get_device_from_mesh(mesh: Any) -> Any:
-    return getattr(mesh, "device_type", "cpu")
+    device_type = getattr(mesh, "device_type", "cpu")
+    if device_type == "cpu":
+        return "cpu"
+    from ....accelerator import current_device_index
+
+    return f"{device_type}:{current_device_index()}"
 
 
 def _ignore_module(

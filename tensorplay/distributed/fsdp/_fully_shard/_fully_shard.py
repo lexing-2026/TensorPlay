@@ -88,7 +88,7 @@ def fully_shard(
         if "__replicate_state_key__" in registry or "__replicate_with_fsdp_state__" in registry:
             raise RuntimeError("fully_shard cannot be applied to a replicated module")
     if mesh is None:
-        mesh = _init_default_mesh("cpu")
+        mesh = _init_default_mesh()
     _validate_mesh(mesh, dp_mesh_dims)
     mp_policy = mp_policy or MixedPrecisionPolicy()
     offload_policy = offload_policy or OffloadPolicy()

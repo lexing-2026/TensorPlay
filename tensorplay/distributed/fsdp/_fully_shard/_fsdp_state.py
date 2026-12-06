@@ -112,7 +112,7 @@ class FSDPState:
         self._root_modules = modules
         mesh = getattr(self, "mesh", None)
         if mesh is None:
-            mesh = _init_default_mesh("cpu")
+            mesh = _init_default_mesh()
         self.mesh = mesh
         mesh_info = getattr(self, "mesh_info", None)
         if mesh_info is None:
