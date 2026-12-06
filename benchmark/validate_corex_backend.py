@@ -221,12 +221,16 @@ def backward(report: Report, dev: str) -> None:
     print("\n== backward (device gradient vs CPU float64 reference) ==")
     rng = np.random.RandomState(1)
 
-    x_np = rng.randn(4096).astype(np.float64)
-    w_np = rng.randn(4096).astype(np.float64)
+    # The device tensors are single precision: this part exposes no usable
+    # wide-float transcendental units, so a wide chain would measure that gap
+    # rather than the gradient.  The reference stays wide and is evaluated at
+    # the same single-precision operands the device consumed.
+    x_np = rng.randn(4096).astype(np.float32).astype(np.float64)
+    w_np = rng.randn(4096).astype(np.float32).astype(np.float64)
     # d/dx of tanh(w*x + 0.3).sum()
     want = (1.0 - np.tanh(w_np * x_np + 0.3) ** 2) * w_np
-    x = tp.tensor(x_np, device=dev, requires_grad=True)
-    w = tp.tensor(w_np, device=dev)
+    x = tp.tensor(x_np, device=dev, dtype=tp.float32, requires_grad=True)
+    w = tp.tensor(w_np, device=dev, dtype=tp.float32)
     (dx,) = tp.autograd.grad((w * x + 0.3).tanh().sum(), [x])
     report.check("elementwise (analytic)",
                  max_err(dx.to("cpu").float().numpy(), want), TOL[tp.float32])
@@ -252,12 +256,13 @@ def backward(report: Report, dev: str) -> None:
         errs.append(abs(float(got[i]) - float(num)) / max(abs(float(num)), 1e-6))
     report.check("conv2d (central difference)", max(errs), TOL_FD)
 
-    q_np = rng.randn(1, 2, 16, 8).astype(np.float64)
-    k_np = rng.randn(1, 2, 16, 8).astype(np.float64)
-    v_np = rng.randn(1, 2, 16, 8).astype(np.float64)
-    q = tp.tensor(q_np, device=dev, requires_grad=True)
+    q_np = rng.randn(1, 2, 16, 8).astype(np.float32).astype(np.float64)
+    k_np = rng.randn(1, 2, 16, 8).astype(np.float32).astype(np.float64)
+    v_np = rng.randn(1, 2, 16, 8).astype(np.float32).astype(np.float64)
+    q = tp.tensor(q_np, device=dev, dtype=tp.float32, requires_grad=True)
     out = tp.nn.functional.scaled_dot_product_attention(
-        q, tp.tensor(k_np, device=dev), tp.tensor(v_np, device=dev))
+        q, tp.tensor(k_np, device=dev, dtype=tp.float32),
+        tp.tensor(v_np, device=dev, dtype=tp.float32))
     (dq,) = tp.autograd.grad(out.sum(), [q])
     got = dq.to("cpu").float().numpy()
 
