@@ -39,6 +39,8 @@ def main() -> int:
     parser.add_argument("--merge", default=None, help="previous snapshot to update in place")
     parser.add_argument("--baselines-dir", default=None, help="versioned baseline JSONs to embed for on-site comparison")
     parser.add_argument("--host-probe", default=None, help="host_probe.py JSON with hardware facts and measured peak")
+    parser.add_argument("--violations-file", default=None,
+                        help="performance-gate JSON whose violation keys the next run compares against")
     args = parser.parse_args()
 
     repository = os.environ.get("GITHUB_REPOSITORY", "lexing-2026/TensorPlay")
@@ -122,6 +124,19 @@ def main() -> int:
         "host": probe,
         "history": history,
     }
+
+    # The performance gate records the cells it flagged so the next run only
+    # fails on a repeat of the same measurement; keep the previous list when
+    # this publish step has no gate output of its own.
+    last_violations = previous_arch.get("last_violations", [])
+    if not isinstance(last_violations, list):
+        last_violations = []
+    if args.violations_file:
+        payload = load_json(args.violations_file) or {}
+        keys = payload.get("keys") if isinstance(payload, dict) else None
+        if isinstance(keys, list):
+            last_violations = [str(item) for item in keys]
+    arch_snapshot["last_violations"] = last_violations
 
     if args.baselines_dir:
         embedded = {}

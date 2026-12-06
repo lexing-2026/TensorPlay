@@ -102,7 +102,8 @@ jobs:
           python3 tools/publish_bench_data.py benchmark-results latest.json \
             --arch "$TP_BENCH_ARCH" --merge "$previous" \
             --baselines-dir benchmark/baselines \
-            --host-probe benchmark-results/host-probe.json
+            --host-probe benchmark-results/host-probe.json \
+            --violations-file benchmark-results/cpu-regression-violations.json
 
       - name: Push to bench-data branch
         env:

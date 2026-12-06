@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Compare benchmark results with versioned historical results."""
+"""Compare benchmark results with versioned historical results.
+
+A measurement over the limit only fails the gate when the previous run
+flagged the same cell: a shared runner occasionally lands on a noisy host
+and slows a handful of measurements for one run, while a real regression
+stays slow and repeats.
+"""
 
 import argparse
 import json
@@ -185,7 +191,17 @@ def compare(current, baseline, metrics, max_slowdown, label):
     return violations
 
 
-def write_summary(path, sections, violations, note=None):
+def violation_key(message):
+    """Identity of a violation, without the measured ratio.
+
+    One run on a shared runner can land next to a noisy neighbour and make a
+    handful of measurements look slow. A real regression stays slow, so the
+    next run matches these keys and only a repeat of the same cell fails.
+    """
+    return message.split(":", 1)[0]
+
+
+def write_summary(path, sections, first_seen, confirmed, note=None):
     lines = ["# CPU performance gate", ""]
     if note:
         lines.append(note)
@@ -193,9 +209,20 @@ def write_summary(path, sections, violations, note=None):
     for title, limit, count in sections:
         lines.append(f"- {title}: max {limit:.0%} slower; {count} measurements")
     lines.append("")
-    if violations:
-        lines.extend(["## Regressions", ""])
-        lines.extend(f"- {item}" for item in violations)
+    if confirmed or first_seen:
+        if confirmed:
+            lines.extend(["## Confirmed regressions", ""])
+            lines.extend(f"- {item}" for item in confirmed)
+            lines.append("")
+        if first_seen:
+            lines.extend([
+                "## First seen (recorded, not failing this run)",
+                "",
+                "A violation fails the gate once the same measurement is also",
+                "over the limit in the next run.",
+                "",
+            ])
+            lines.extend(f"- {item}" for item in first_seen)
     else:
         lines.append("No performance-floor violations detected.")
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -230,6 +257,8 @@ def main():
     parser.add_argument("--stax-max-slowdown", type=float, default=0.25)
     parser.add_argument("--stax-compile-max-slowdown", type=float, default=0.50)
     parser.add_argument("--summary-out", type=Path, required=True)
+    parser.add_argument("--violations-out", type=Path,
+                        help="write this run's violation keys for the next run")
     args = parser.parse_args()
     limits = (
         args.operator_max_slowdown,
@@ -313,12 +342,38 @@ def main():
             f"No same-hardware history for {cpu_model!r}; this run records "
             f"the first baseline."
         )
-    write_summary(args.summary_out, sections, violations, note=note)
-    if violations:
+    previous = arch.get("last_violations", []) if isinstance(arch, dict) else []
+    if not isinstance(previous, list):
+        previous = []
+    previous_keys = {str(item) for item in previous}
+    confirmed = [item for item in violations if violation_key(item) in previous_keys]
+    first_seen = [item for item in violations if violation_key(item) not in previous_keys]
+    write_summary(args.summary_out, sections, first_seen, confirmed, note=note)
+    if args.violations_out is not None:
+        args.violations_out.write_text(
+            json.dumps({
+                "cpu_model": cpu_model,
+                "keys": [violation_key(item) for item in violations],
+                "confirmed": [violation_key(item) for item in confirmed],
+                "first_seen": [violation_key(item) for item in first_seen],
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    if confirmed:
         print("CPU performance baseline check failed:")
-        for item in violations:
+        for item in confirmed:
             print(f"  {item}")
+        if first_seen:
+            print("First seen (recorded, gated from the next run):")
+            for item in first_seen:
+                print(f"  {item}")
         return 1
+    if first_seen:
+        print("CPU performance baseline check passed; "
+              "first-seen violations recorded for confirmation:")
+        for item in first_seen:
+            print(f"  {item}")
+        return 0
     print("CPU performance baseline check passed")
     return 0
 

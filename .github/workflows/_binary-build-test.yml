@@ -873,7 +873,8 @@ jobs:
             --train-max-slowdown 0.20 \
             --stax-max-slowdown 0.25 \
             --stax-compile-max-slowdown 0.50 \
-            --summary-out benchmark-results/cpu-regression-summary.md
+            --summary-out benchmark-results/cpu-regression-summary.md \
+            --violations-out benchmark-results/cpu-regression-violations.json
 
       - name: Publish CPU performance summary
         if: ${{ always() && inputs.run_cpu_benchmarks && inputs.cuda == 'cpu' && inputs.rocm == '' }}
