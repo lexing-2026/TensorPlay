@@ -321,7 +321,10 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/LinalgLDL.cu
         src/backend/cuda/CudaBlasGemm.cpp
         src/backend/cuda/CudaTunable.cpp
-        src/backend/cuda/ActivationKernels.cu
+        src/backend/cuda/ActivationCudnnKernels.cu
+        src/backend/cuda/ActivationThresholdKernels.cu
+        src/backend/cuda/ActivationFusedKernels.cu
+        src/backend/cuda/ActivationPreluKernels.cu
         src/backend/cuda/SoftmaxKernels.cu
         src/backend/cuda/norm/LayerNormKernels.cu
         src/backend/cuda/norm/GroupNormKernels.cu
