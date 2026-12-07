@@ -475,7 +475,14 @@ class PackageImporter(Importer):
         return reader.get_record(PYTHON_VERSION_RECORD).decode("utf-8").strip()
 
     def _read_extern(self):
-        text = self.zip_reader.get_record(EXTERN_MODULES_RECORD).decode("utf-8")
+        raw = self.zip_reader.get_record(EXTERN_MODULES_RECORD)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ImportError(
+                f"package {self.filename!r} has an invalid "
+                f"{EXTERN_MODULES_RECORD!r} record: {error}"
+            ) from None
         return [line.strip() for line in text.splitlines() if line.strip()]
 
     def _make_module(

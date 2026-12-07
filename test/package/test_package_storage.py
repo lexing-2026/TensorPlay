@@ -341,6 +341,16 @@ def test_importer_rejects_invalid_byteorder_record():
         PackageImporter(patched)
 
 
+def test_importer_rejects_invalid_extern_record():
+    buffer = _export(tp.ones(1))
+    patched = _rewrite(
+        buffer,
+        lambda name, data: b"\xff\xfe" if name == ".data/extern_modules" else data,
+    )
+    with pytest.raises(ImportError, match="extern_modules"):
+        PackageImporter(patched)
+
+
 def test_cross_endian_archive_is_swapped_on_load():
     value = tp.tensor([1.5, -2.25], dtype=tp.float32)
     buffer = _export(value)
