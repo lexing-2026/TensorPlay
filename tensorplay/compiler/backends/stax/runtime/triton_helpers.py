@@ -634,6 +634,7 @@ def exclusive_scan_decoupled_lookback(
     combine_fn,
     DTYPE_VALUE_AS_UINT: tl.constexpr,
     DTYPE_PACK: tl.constexpr,
+    USE_SPLIT_FLAG_SLOTS: tl.constexpr = False,
 ):
     """The combination of every earlier block's value, by decoupled look-back.
 
@@ -641,10 +642,19 @@ def exclusive_scan_decoupled_lookback(
     it until one has published an inclusive prefix, and finally publishes its
     own inclusive prefix.  A value and its flag are packed into one unsigned
     word of twice the value's width, so values are at most 32 bits wide.
+    When USE_SPLIT_FLAG_SLOTS is True, each block uses three 64-bit slots with
+    32-bit flag atomics on the low word of slot 0 to avoid 64-bit global atomics.
     """
 
     # Published first, so the blocks after this one are never left waiting.
     DTYPE_VALUE = block_value.dtype
+    scratch_base_dtype = tl.core._unwrap_if_constexpr(scratch_base.dtype.element_ty)
+    DTYPE_PACK_UNWRAPPED = tl.core._unwrap_if_constexpr(DTYPE_PACK)
+    pack_and_scratch_same_width = (
+        DTYPE_PACK_UNWRAPPED.primitive_bitwidth
+        == scratch_base_dtype.primitive_bitwidth
+    )
+    scratch_u32 = scratch_base.to(tl.pointer_type(tl.uint32))
     pack = pack_value_flag(
         block_value,
         tl.full(block_value.shape, 1, DTYPE_VALUE_AS_UINT),
@@ -652,7 +662,21 @@ def exclusive_scan_decoupled_lookback(
         DTYPE_PACK,
     )
     if index > 0:
-        tl.atomic_xchg(scratch_base + index, pack, sem="relaxed")
+        if USE_SPLIT_FLAG_SLOTS:
+            if pack_and_scratch_same_width:
+                scratch_pack = pack.to(scratch_base_dtype, bitcast=True)
+            else:
+                scratch_pack = pack.to(scratch_base_dtype)
+            tl.store(
+                scratch_base + 3 * index + 1,
+                scratch_pack,
+                cache_modifier=".cg",
+            )
+            tl.debug_barrier()
+            flag_one = tl.full([], 1, tl.uint32)
+            tl.atomic_xchg(scratch_u32 + 6 * index, flag_one, sem="release")
+        else:
+            tl.atomic_xchg(scratch_base + index, pack, sem="relaxed")
 
     exclusive_prefix = tl.zeros([], DTYPE_VALUE)
     prefix_valid = False
@@ -660,9 +684,23 @@ def exclusive_scan_decoupled_lookback(
     while test_target >= 0:
         flag = tl.full([], 0, DTYPE_VALUE_AS_UINT)
         while flag == 0:
-            pack = tl.atomic_add(scratch_base + test_target, 0, sem="relaxed")
-            flag = unpack_flag(pack, DTYPE_VALUE_AS_UINT)
+            if USE_SPLIT_FLAG_SLOTS:
+                flag_u32 = tl.atomic_add(
+                    scratch_u32 + 6 * test_target, 0, sem="acquire"
+                )
+                flag = flag_u32.to(DTYPE_VALUE_AS_UINT)
+            else:
+                pack = tl.atomic_add(scratch_base + test_target, 0, sem="relaxed")
+                flag = unpack_flag(pack, DTYPE_VALUE_AS_UINT)
 
+        if USE_SPLIT_FLAG_SLOTS:
+            scratch_pack = tl.load(
+                scratch_base + 3 * test_target + flag.to(tl.int32), volatile=True
+            )
+            if pack_and_scratch_same_width:
+                pack = scratch_pack.to(DTYPE_PACK, bitcast=True)
+            else:
+                pack = scratch_pack.to(DTYPE_PACK)
         value = unpack_value(pack, DTYPE_VALUE, DTYPE_VALUE_AS_UINT)
         if prefix_valid:
             exclusive_prefix = combine_fn(value, exclusive_prefix)
@@ -685,31 +723,49 @@ def exclusive_scan_decoupled_lookback(
         DTYPE_VALUE_AS_UINT,
         DTYPE_PACK,
     )
-    tl.atomic_xchg(scratch_base + index, pack, sem="relaxed")
+    if USE_SPLIT_FLAG_SLOTS:
+        if pack_and_scratch_same_width:
+            scratch_pack = pack.to(scratch_base_dtype, bitcast=True)
+        else:
+            scratch_pack = pack.to(scratch_base_dtype)
+        tl.store(
+            scratch_base + 3 * index + 2,
+            scratch_pack,
+            cache_modifier=".cg",
+        )
+        tl.debug_barrier()
+        flag_two = tl.full([], 2, tl.uint32)
+        tl.atomic_xchg(scratch_u32 + 6 * index, flag_two, sem="release")
+    else:
+        tl.atomic_xchg(scratch_base + index, pack, sem="relaxed")
     return exclusive_prefix
 
 
 @triton.jit
 def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combine_fn):
     """The decoupled look-back for 64-bit values, which cannot be packed with
-    their flag: each block keeps a flag word and two value words."""
+    their flag: each block keeps a 32-bit flag in the low word of slot 0 and
+    64-bit aggregate/prefix payloads in slots 1 and 2."""
 
+    scratch_u32 = scratch_base.to(tl.pointer_type(tl.uint32))
     if index > 0:
         block_value_u64 = block_value.to(tl.uint64, bitcast=True)
-        tl.store(scratch_base + 3 * index + 1, block_value_u64)
+        tl.store(scratch_base + 3 * index + 1, block_value_u64, cache_modifier=".cg")
         tl.debug_barrier()
-        flag_one = tl.full([], 1, tl.uint64)
-        tl.atomic_xchg(scratch_base + 3 * index + 0, flag_one, sem="release")
+        flag_one = tl.full([], 1, tl.uint32)
+        tl.atomic_xchg(scratch_u32 + 6 * index, flag_one, sem="release")
 
     exclusive_prefix = tl.zeros([], block_value.dtype)
     prefix_valid = False
     test_target = index - 1
     while test_target >= 0:
-        flag = tl.full([], 0, tl.uint64)
+        flag = tl.full([], 0, tl.uint32)
         while flag == 0:
-            flag = tl.atomic_add(scratch_base + 3 * test_target + 0, 0, sem="acquire")
+            flag = tl.atomic_add(scratch_u32 + 6 * test_target, 0, sem="acquire")
 
-        value_u64 = tl.load(scratch_base + 3 * test_target + flag.to(tl.int32))
+        value_u64 = tl.load(
+            scratch_base + 3 * test_target + flag.to(tl.int32), volatile=True
+        )
         value = value_u64.to(block_value.dtype, bitcast=True)
         if prefix_valid:
             exclusive_prefix = combine_fn(value, exclusive_prefix)
@@ -727,10 +783,10 @@ def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combi
     else:
         inclusive_prefix = block_value
     inclusive_prefix_u64 = inclusive_prefix.to(tl.uint64, bitcast=True)
-    tl.store(scratch_base + 3 * index + 2, inclusive_prefix_u64)
+    tl.store(scratch_base + 3 * index + 2, inclusive_prefix_u64, cache_modifier=".cg")
     tl.debug_barrier()
-    flag_two = tl.full([], 2, tl.uint64)
-    tl.atomic_xchg(scratch_base + 3 * index + 0, flag_two, sem="release")
+    flag_two = tl.full([], 2, tl.uint32)
+    tl.atomic_xchg(scratch_u32 + 6 * index, flag_two, sem="release")
 
     return exclusive_prefix
 

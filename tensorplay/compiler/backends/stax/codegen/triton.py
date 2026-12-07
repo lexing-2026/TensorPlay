@@ -8994,10 +8994,9 @@ class TritonScheduling(SIMDScheduling):
         )
         kernel_type = self.kernel_type
         if is_split_scan:
-            raise NotImplementedError(
-                "a scan that was split into several walks has no kernel printer "
-                "in this backend, so it cannot be printed"
-            )
+            from .triton_split_scan import TritonSplitScanKernel
+
+            kernel_type = TritonSplitScanKernel
 
         if is_scan:
             # A scan is carried inside the kernel, so a reduction that has to

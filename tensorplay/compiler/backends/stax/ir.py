@@ -4955,11 +4955,6 @@ class Reduction(Loops):
             "argmin_with_value",
         )
 
-        if reduction_type == "scan":
-            # Each step reads the result of the step before it, so the partial
-            # results cannot be combined until every block has run.
-            return ReductionHint.INNER, 1
-
         if reduction_type == "dot":
             # This one is already done as a single multiply-accumulate.
             return ReductionHint.DEFAULT, 1
@@ -4969,7 +4964,7 @@ class Reduction(Loops):
             # merged into without re-reading the data.
             return ReductionHint.DEFAULT, 1
 
-        if not config.split_reductions:
+        if reduction_type != "scan" and not config.split_reductions:
             return ReductionHint.DEFAULT, 1
 
         if getattr(device, "type", None) not in (None, "cpu"):
@@ -5010,15 +5005,24 @@ class Reduction(Loops):
         """
 
         from .runtime.hints import DeviceProperties
+        from .utils import is_corex
 
         numel = sympy_product(ranges)
-        try:
-            if V.choices.should_use_cooperative_reduction(device, numel, reduction_numel):
-                return ReductionHint.DEFAULT, 1
-        except Exception:  # noqa: BLE001 - no policy installed: no cooperation
-            pass
+        if reduction_type != "scan":
+            try:
+                if V.choices.should_use_cooperative_reduction(
+                    device, numel, reduction_numel
+                ):
+                    return ReductionHint.DEFAULT, 1
+            except Exception:  # noqa: BLE001 - no policy installed: no cooperation
+                pass
         num_sm = DeviceProperties.create(device).multi_processor_count
-        min_elements_per_thread = 32
+        if is_corex():
+            min_elements_per_thread = 64
+            warp_size = 64
+        else:
+            min_elements_per_thread = 32
+            warp_size = 32
 
         def splits(inner: bool) -> int:
             return V.choices.reduction_split_factor(
@@ -5027,7 +5031,10 @@ class Reduction(Loops):
 
         if numel_hint == 1:
             return ReductionHint.INNER, splits(True)
-        if reduction_numel_hint <= min_elements_per_thread or numel_hint >= num_sm * 2 * 32:
+        if (
+            reduction_numel_hint <= min_elements_per_thread
+            or numel_hint >= num_sm * 2 * warp_size
+        ):
             return ReductionHint.DEFAULT, 1
 
         r = Reduction(
