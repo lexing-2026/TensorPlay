@@ -1,3 +1,4 @@
+// Pointwise CUDA kernels: the hard shrink map and its gradient.
 // Activation kernels: the hard and soft shrink maps and their gradients.
 #include "QuantTensorOperators.h"
 #include "OpsPointwiseCommon.cuh"
@@ -54,17 +55,6 @@ struct HardshrinkFunctor {
         return (x >= -l && x <= l) ? static_cast<T>(0) : x;
     }
 };
-struct SoftshrinkFunctor {
-    double l_;
-    __host__ __device__ SoftshrinkFunctor(double l) : l_(l) {}
-    template <typename T> __device__ T operator()(T x) const {
-        const T l = static_cast<T>(l_);
-        if (x > l) return static_cast<T>(x - l);
-        if (x < -l) return static_cast<T>(x + l);
-        return static_cast<T>(x * static_cast<T>(0));
-    }
-};
-
 Tensor hardshrink_cuda(const Tensor& self, const Scalar& lambd) {
     check_shrink_dtype(self, "hardshrink");
     double l = lambd.toDouble();
@@ -74,17 +64,7 @@ Tensor hardshrink_cuda(const Tensor& self, const Scalar& lambd) {
     }
     return dtype_unary_cuda(self, HFn54{l}, "hardshrink");
 }
-Tensor softshrink_cuda(const Tensor& self, const Scalar& lambd) {
-    check_shrink_dtype(self, "softshrink");
-    double l = lambd.toDouble();
-    if (full_precision_float(self.dtype())) {
-        // (a < -l ? a+l : 0)); the x*0 middle branch keeps NaN propagating.
-        return unary_float_op_kernel_v2(self, SoftshrinkFunctor{l});
-    }
-    return dtype_unary_cuda(self, HFn55{l}, "softshrink");
-}
-// hard/soft): grad passes through where self is outside the inclusive
-// [-lambd, lambd] band.
+
 Tensor hardshrink_backward_cuda(const Tensor& grad_out, const Tensor& self, const Scalar& lambd) {
     check_shrink_dtype(self, "hardshrink_backward");
     double l = lambd.toDouble();
@@ -92,20 +72,10 @@ Tensor hardshrink_backward_cuda(const Tensor& grad_out, const Tensor& self, cons
                             HFn56{l},
                             "hardshrink_backward");
 }
-Tensor softshrink_backward_cuda(const Tensor& grad_output, const Tensor& self, const Scalar& lambd) {
-    check_shrink_dtype(self, "softshrink_backward");
-    double l = lambd.toDouble();
-    return binary_same_cuda(grad_output, self,
-                            HFn57{l},
-                            "softshrink_backward");
-}
-
 TENSORPLAY_LIBRARY_IMPL(CUDA, ActivationKernels) {
     m.impl("hardshrink", hardshrink_cuda);
     m.impl("hardshrink_backward", hardshrink_backward_cuda);
-    m.impl("softshrink", softshrink_cuda);
-    m.impl("softshrink_backward", softshrink_backward_cuda);
 }
 
-}  // namespace cuda
-}  // namespace tensorplay
+} // namespace cuda
+} // namespace tensorplay
