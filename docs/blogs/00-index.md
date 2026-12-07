@@ -19,6 +19,9 @@
 | [04](04-tensor-iterator-dtype.md) | **TensorIterator 与类型提升：逐元素算子的“执行模板”** | 广播、类型提升、维度重排如何在 1145 行内完成？ | `p10/include/TensorIterator.h:32`、`p10/src/TensorIterator.cpp:1077`、`p10/include/TypePromotion.h:12` |
 | [05](05-autograd-engine.md) | **自动微分引擎：DAG/Engine/SavedVariable** | 为什么没有 `Tape`？`Node` 如何在多设备 ReadyQueue 间调度？ | `tpx/include/Node.h:26`、`tpx/include/Engine.h:23`、`tpx/include/SavedVariable.h:15` |
 | [06](06-compiler-stax-graph.md) | **编译器栈：compiler / _stax / graph 三层捕获与 lowering** | 符号式捕获如何与 C++ 静态 IR 衔接？Pointwise 融合如何生成 C++/Triton？ | `tensorplay/compiler/__init__.py:1`、`tensorplay/_stax/__init__.py:1`、`tensorplay/graph/tracer.py:1`、`stax/include/Graph.h:47` |
+| [07](07-ep-dp-accounting.md) | **并行账本：EP 与 DP 的加速从哪里来**（番外·训练篇） | 两张 5090 上，EP 为什么能把单步砍半、DP 为什么只涨吞吐？ | `../megaTrain/src/megatrain/moe.py:72`、`../megaTrain/src/megatrain/trainer.py:404`、`../megaTrain/bench/results/qwen4_ep_5090.json` |
+
+> 07 是训练侧番外：实测数据来自同级的 `megaTrain` 工作树（2 × RTX 5090），其余各篇仍以本仓库 `p10 / tpx / stax / bindings` 的源码为准。
 
 ## 阅读建议
 
