@@ -138,7 +138,9 @@ TP_NORM_HD Storage normalization_requantize(float value, float inv_scale,
     // which cannot be represented exactly in Float32. Byte codes and their zero
     // points are exact in Float32, so only wide storage needs the double sum.
     if constexpr (sizeof(Storage) > 1) {
-        const double rounded = static_cast<double>(::nearbyintf(value * inv_scale))
+        const float raw_rounded = ::nearbyintf(value * inv_scale);
+        if (raw_rounded != raw_rounded) return std::numeric_limits<Storage>::min();
+        const double rounded = (raw_rounded == 0.0f ? 0.0 : static_cast<double>(raw_rounded))
                                + static_cast<double>(zero_point);
         constexpr double lower = static_cast<double>(std::numeric_limits<Storage>::min());
         constexpr double upper = static_cast<double>(std::numeric_limits<Storage>::max());

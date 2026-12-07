@@ -77,12 +77,32 @@ TP_QE_HD T saturate_code(double code) {
     return static_cast<T>(code);
 }
 
+// Convert a rounded float value to double safely across device backends.
+// Normalizing negative zero avoids hardware float-to-double conversion quirks
+// where -0.0f can expand with a corrupted exponent; NaN is handled by callers.
+TP_QE_HD inline double rounded_float_to_double(float rounded) {
+    if (rounded == 0.0f) return 0.0;
+    return static_cast<double>(rounded);
+}
+
 // Round the real value before adding the integer zero point, and saturate
 // before converting to storage so infinities cannot overflow an integer cast.
 template<class T>
 TP_QE_HD T encode(float value, float inverse_scale, int64_t zero_point) {
-    const double code = static_cast<double>(::nearbyintf(value * inverse_scale)) + zero_point;
-    return saturate_code<T>(code);
+    const float rounded = ::nearbyintf(value * inverse_scale);
+    if constexpr (sizeof(T) == 1) {
+        // Byte codes and their zero points are exact in Float32.
+        const float code = rounded + static_cast<float>(zero_point);
+        constexpr float lo = static_cast<float>(std::numeric_limits<T>::lowest());
+        constexpr float hi = static_cast<float>(std::numeric_limits<T>::max());
+        if (!(code >= lo)) return std::numeric_limits<T>::lowest();
+        if (code > hi) return std::numeric_limits<T>::max();
+        return static_cast<T>(code);
+    } else {
+        if (rounded != rounded) return std::numeric_limits<T>::lowest();
+        const double code = rounded_float_to_double(rounded) + static_cast<double>(zero_point);
+        return saturate_code<T>(code);
+    }
 }
 
 Tensor activation_cpu(const Tensor& input, double scale, int64_t zero_point,

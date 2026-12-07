@@ -435,8 +435,11 @@ struct PoolCodes {
             const int64_t divisor = g.divisor ? g.divisor : (g.mode == 1 || !g.include_pad ? valid : count);
             const int32_t sum = static_cast<int32_t>(wrapped_sum);
 #ifdef TP_QUANT_CUDA
-            const double code = divisor ? ::nearbyintf(__fadd_rn(
-                __fmul_rn(static_cast<float>(sum), 1.f / divisor), static_cast<float>(g.zp))) : g.zp;
+            const float raw_code = divisor ? ::nearbyintf(__fadd_rn(
+                __fmul_rn(static_cast<float>(sum), 1.f / divisor), static_cast<float>(g.zp))) : static_cast<float>(g.zp);
+            const double code = raw_code != raw_code
+                ? static_cast<double>(std::numeric_limits<T>::lowest())
+                : rounded_float_to_double(raw_code);
 #else
             const double code = divisor ? ::nearbyintf(static_cast<float>(sum) * (1.f / divisor) + static_cast<float>(g.zp)) : g.zp;
 #endif
