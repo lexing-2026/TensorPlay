@@ -150,11 +150,12 @@ static ConvBwdAlgo autotune_conv_fwd(
     const Device& device) {
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
         kConvAutotuneWorkspaceCap, device);
-    cudnnConvolutionFwdAlgoPerf_t perfs[16];
+    cudnnConvolutionFwdAlgoPerf_t perfs[CUDNN_CONVOLUTION_FWD_ALGO_COUNT];
     int returned = 0;
     CUDNN_CHECK(cudnnFindConvolutionForwardAlgorithmEx(
         handle, x_desc, x_ptr, w_desc, w_ptr, conv_desc, y_desc, y_ptr,
-        16, &returned, perfs, workspace.get(), kConvAutotuneWorkspaceCap));
+        CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned, perfs,
+        workspace.get(), kConvAutotuneWorkspaceCap));
     for (int i = 0; i < returned; ++i) {
         if (perfs[i].status == CUDNN_STATUS_SUCCESS) {
             return ConvBwdAlgo{static_cast<int>(perfs[i].algo), perfs[i].memory};
@@ -323,36 +324,60 @@ Tensor conv2d_cudnn_legacy(
             input_c, weight_c, bias, stride, padding, dilation, groups);
     }
 
+    const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
-    TensorDesc x_desc; x_desc.set(input_c);
-    FilterDesc w_desc; w_desc.set(weight_c);
+    auto x_desc = get_cached_tensor_desc(input_c);
+    auto w_desc = get_cached_filter_desc(weight_c);
     Tensor out = Tensor::empty({n, k, oh, ow}, input_c.dtype(), input_c.device());
-    TensorDesc y_desc; y_desc.set(out);
-    ConvDesc conv_desc;
-    conv_desc.set(
+    auto y_desc = get_cached_tensor_desc(out);
+    auto conv_desc = get_cached_conv_desc(
         static_cast<int>(padding[0]), static_cast<int>(padding[1]),
         static_cast<int>(stride[0]), static_cast<int>(stride[1]),
         static_cast<int>(dilation[0]), static_cast<int>(dilation[1]),
         static_cast<int>(groups), input_c.dtype());
 
-    const std::string cache_key = make_conv_fwd_cache_key(
+    std::string cache_key = make_conv_fwd_cache_key(
         input_c, weight_c, stride, padding, dilation, groups, false);
-    cudnnConvolutionFwdAlgo_t algorithm;
-    size_t workspace_size;
+    if (deterministic) cache_key += ":det";
+
+    cudnnConvolutionFwdAlgo_t algorithm = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
+    size_t workspace_size = 0;
+    bool found = false;
     {
         std::lock_guard<std::mutex> lock(g_conv_fwd_cache_mutex);
         auto it = g_conv_fwd_algo_cache.find(cache_key);
-        if (it == g_conv_fwd_algo_cache.end()) {
+        if (it != g_conv_fwd_algo_cache.end()) {
+            algorithm = it->second.algorithm;
+            workspace_size = it->second.workspace_size;
+            found = true;
+        }
+    }
+    if (!found) {
+        const double flops = 2.0 * static_cast<double>(n) * static_cast<double>(k) *
+                             static_cast<double>(oh) * static_cast<double>(ow) *
+                             (static_cast<double>(input_c.size(1)) / static_cast<double>(groups)) *
+                             static_cast<double>(r) * static_cast<double>(s);
+        const bool time_candidates =
+            conv_autotune_enabled() || (!deterministic && flops >= 5e7);
+        if (time_candidates) {
+            ConvBwdAlgo tuned = autotune_conv_fwd(
+                handle, *x_desc, input_c.data_ptr(),
+                *w_desc, weight_c.data_ptr(),
+                *conv_desc, *y_desc, out.data_ptr(), input_c.device());
+            algorithm = static_cast<cudnnConvolutionFwdAlgo_t>(tuned.algorithm);
+            workspace_size = tuned.workspace_size;
+        } else {
             cudnnConvolutionFwdAlgoPerf_t perf_results[CUDNN_CONVOLUTION_FWD_ALGO_COUNT];
             int returned_algo_count = 0;
             CUDNN_CHECK(cudnnGetConvolutionForwardAlgorithm_v7(
-                handle, x_desc, w_desc, conv_desc, y_desc,
+                handle, *x_desc, *w_desc, *conv_desc, *y_desc,
                 CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned_algo_count,
                 perf_results));
             // Same skip-unexecutable rule as the fused path.
             int chosen = -1;
             for (int i = 0; i < returned_algo_count; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS) {
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
+                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
                     chosen = i;
                     break;
                 }
@@ -362,14 +387,12 @@ Tensor conv2d_cudnn_legacy(
             }
             algorithm = perf_results[chosen].algo;
             CUDNN_CHECK(cudnnGetConvolutionForwardWorkspaceSize(
-                handle, x_desc, w_desc, conv_desc, y_desc,
+                handle, *x_desc, *w_desc, *conv_desc, *y_desc,
                 algorithm, &workspace_size));
-            g_conv_fwd_algo_cache.emplace(
-                cache_key, ConvFwdAlgo{algorithm, workspace_size});
-        } else {
-            algorithm = it->second.algorithm;
-            workspace_size = it->second.workspace_size;
         }
+        std::lock_guard<std::mutex> lock(g_conv_fwd_cache_mutex);
+        g_conv_fwd_algo_cache.emplace(
+            cache_key, ConvFwdAlgo{algorithm, workspace_size});
     }
 
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
@@ -383,9 +406,9 @@ Tensor conv2d_cudnn_legacy(
         beta_p = &beta_d;
     }
     CUDNN_CHECK(cudnnConvolutionForward(
-        handle, alpha_p, x_desc, input_c.data_ptr(), w_desc,
-        weight_c.data_ptr(), conv_desc, algorithm, workspace.get(),
-        workspace_size, beta_p, y_desc, out.data_ptr()));
+        handle, alpha_p, *x_desc, input_c.data_ptr(), *w_desc,
+        weight_c.data_ptr(), *conv_desc, algorithm, workspace.get(),
+        workspace_size, beta_p, *y_desc, out.data_ptr()));
 
     if (bias.defined() && bias.numel() != 0) {
         Tensor bias_c = bias.is_contiguous() ? bias : bias.contiguous();
@@ -402,7 +425,7 @@ Tensor conv2d_cudnn_legacy(
             if (input_c.dtype() == DType::Float64) beta_one_p = &beta_one_d;
             CUDNN_CHECK(cudnnAddTensor(
                 handle, alpha_p, bias_desc, bias_4d.data_ptr(), beta_one_p,
-                y_desc, out.data_ptr()));
+                *y_desc, out.data_ptr()));
         }
     }
     if (fused_relu) relu_inplace_kernel_cudnn(out);

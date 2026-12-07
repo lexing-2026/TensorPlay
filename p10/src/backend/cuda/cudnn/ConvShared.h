@@ -207,11 +207,12 @@ inline ConvBwdAlgo autotune_conv_bwd_data(
     const Device& device) {
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
         kConvAutotuneWorkspaceCap, device);
-    cudnnConvolutionBwdDataAlgoPerf_t perfs[16];
+    cudnnConvolutionBwdDataAlgoPerf_t perfs[CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT];
     int returned = 0;
     CUDNN_CHECK(cudnnFindConvolutionBackwardDataAlgorithmEx(
         handle, w_desc, w_ptr, dy_desc, dy_ptr, conv_desc, dx_desc, dx_ptr,
-        16, &returned, perfs, workspace.get(), kConvAutotuneWorkspaceCap));
+        CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perfs,
+        workspace.get(), kConvAutotuneWorkspaceCap));
     for (int i = 0; i < returned; ++i) {
         if (perfs[i].status == CUDNN_STATUS_SUCCESS) {
             return ConvBwdAlgo{static_cast<int>(perfs[i].algo), perfs[i].memory};
@@ -230,11 +231,12 @@ inline ConvBwdAlgo autotune_conv_bwd_filter(
     const Device& device) {
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
         kConvAutotuneWorkspaceCap, device);
-    cudnnConvolutionBwdFilterAlgoPerf_t perfs[16];
+    cudnnConvolutionBwdFilterAlgoPerf_t perfs[CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT];
     int returned = 0;
     CUDNN_CHECK(cudnnFindConvolutionBackwardFilterAlgorithmEx(
         handle, x_desc, x_ptr, dy_desc, dy_ptr, conv_desc, dw_desc, dw_ptr,
-        16, &returned, perfs, workspace.get(), kConvAutotuneWorkspaceCap));
+        CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT, &returned, perfs,
+        workspace.get(), kConvAutotuneWorkspaceCap));
     for (int i = 0; i < returned; ++i) {
         if (perfs[i].status == CUDNN_STATUS_SUCCESS) {
             return ConvBwdAlgo{static_cast<int>(perfs[i].algo), perfs[i].memory};

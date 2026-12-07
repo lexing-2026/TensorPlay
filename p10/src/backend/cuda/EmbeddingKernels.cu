@@ -10,8 +10,10 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#if !defined(__ILUVATAR__)
 #ifdef NDEBUG
 #undef NDEBUG
+#endif
 #endif
 #include <cassert>
 #include <algorithm>
@@ -52,6 +54,28 @@ inline int block_size_for(int64_t work_items) {
   return kThreads;
 }
 
+__device__ __forceinline__ void embedding_check_index(
+    int64_t index, int64_t num_weights) {
+#if defined(__ILUVATAR__)
+  if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(num_weights)) {
+    __trap();
+  }
+#else
+  assert(index >= 0 && index < num_weights);
+#endif
+}
+
+__device__ __forceinline__ void embedding_check_signed_index(
+    int64_t index, int64_t num_weights) {
+#if defined(__ILUVATAR__)
+  if (index < -num_weights || index >= num_weights) {
+    __trap();
+  }
+#else
+  assert(index >= -num_weights && index < num_weights);
+#endif
+}
+
 template <typename IndexT>
 __global__ void embedding_validate_indices_kernel(
     int64_t n_indices,
@@ -60,7 +84,7 @@ __global__ void embedding_validate_indices_kernel(
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n_indices) return;
   const int64_t index = static_cast<int64_t>(indices[i]);
-  assert(index >= 0 && index < num_weights);
+  embedding_check_index(index, num_weights);
 }
 
 // One CUDA thread owns one lookup. This is the lowest-overhead path for the
@@ -77,7 +101,7 @@ __global__ void embedding_forward_flat_kernel(
   if (row >= n_indices) return;
 
   const int64_t index = static_cast<int64_t>(indices[row]);
-  assert(index >= 0 && index < num_weights);
+  embedding_check_index(index, num_weights);
 
   const T* src = weight + index * embedding_dim;
   T* dst = output + row * embedding_dim;
@@ -98,7 +122,7 @@ __global__ void embedding_forward_float4_flat_kernel(
   if (row >= n_indices) return;
 
   const int64_t index = static_cast<int64_t>(indices[row]);
-  assert(index >= 0 && index < num_weights);
+  embedding_check_index(index, num_weights);
 
   const float4* src = weight + index * n_vectors;
   float4* dst = output + row * n_vectors;
@@ -119,7 +143,7 @@ __global__ void embedding_forward_half2_flat_kernel(
   if (row >= n_indices) return;
 
   const int64_t index = static_cast<int64_t>(indices[row]);
-  assert(index >= 0 && index < num_weights);
+  embedding_check_index(index, num_weights);
 
   const __half2* src = weight + index * n_vectors;
   __half2* dst = output + row * n_vectors;
@@ -128,9 +152,9 @@ __global__ void embedding_forward_half2_flat_kernel(
   }
 }
 
-// For wider rows, one block owns a lookup and all threads copy that row. The
-// index is loaded once into shared memory, avoiding both repeated index loads
-// and the integer divide required by a flat output-element kernel.
+// For wider rows, one block owns a lookup and all threads copy that row.
+// Every thread reads the same row index through the read-only/L1 cache without
+// requiring a block-wide barrier.
 template <typename T, typename IndexT>
 __global__ void embedding_forward_row_kernel(
     int64_t n_indices,
@@ -142,16 +166,41 @@ __global__ void embedding_forward_row_kernel(
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   if (row >= n_indices) return;
 
-  __shared__ int64_t index;
+  const int64_t index = static_cast<int64_t>(indices[row]);
   if (threadIdx.x == 0) {
-    index = static_cast<int64_t>(indices[row]);
-    assert(index >= 0 && index < num_weights);
+    embedding_check_index(index, num_weights);
   }
-  __syncthreads();
+  if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(num_weights)) return;
 
   const T* src = weight + index * embedding_dim;
   T* dst = output + row * embedding_dim;
   for (int64_t col = threadIdx.x; col < embedding_dim; col += blockDim.x) {
+    dst[col] = src[col];
+  }
+}
+
+template <typename IndexT>
+__global__ void embedding_forward_u32_row_kernel(
+    int64_t n_indices,
+    int64_t n_vectors,
+    int64_t num_weights,
+    const uint32_t* __restrict__ weight,
+    const IndexT* __restrict__ indices,
+    uint32_t* __restrict__ output) {
+  const int64_t row = static_cast<int64_t>(blockIdx.x);
+  if (row >= n_indices) return;
+
+  const int64_t index = static_cast<int64_t>(indices[row]);
+  if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(num_weights)) {
+    if (threadIdx.x == 0) {
+      embedding_check_index(index, num_weights);
+    }
+    return;
+  }
+
+  const uint32_t* src = weight + index * n_vectors;
+  uint32_t* dst = output + row * n_vectors;
+  for (int64_t col = threadIdx.x; col < n_vectors; col += blockDim.x) {
     dst[col] = src[col];
   }
 }
@@ -167,12 +216,13 @@ __global__ void embedding_forward_float4_row_kernel(
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   if (row >= n_indices) return;
 
-  __shared__ int64_t index;
-  if (threadIdx.x == 0) {
-    index = static_cast<int64_t>(indices[row]);
-    assert(index >= 0 && index < num_weights);
+  const int64_t index = static_cast<int64_t>(indices[row]);
+  if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(num_weights)) {
+    if (threadIdx.x == 0) {
+      embedding_check_index(index, num_weights);
+    }
+    return;
   }
-  __syncthreads();
 
   const float4* src = weight + index * n_vectors;
   float4* dst = output + row * n_vectors;
@@ -192,12 +242,13 @@ __global__ void embedding_forward_half2_row_kernel(
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   if (row >= n_indices) return;
 
-  __shared__ int64_t index;
-  if (threadIdx.x == 0) {
-    index = static_cast<int64_t>(indices[row]);
-    assert(index >= 0 && index < num_weights);
+  const int64_t index = static_cast<int64_t>(indices[row]);
+  if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(num_weights)) {
+    if (threadIdx.x == 0) {
+      embedding_check_index(index, num_weights);
+    }
+    return;
   }
-  __syncthreads();
 
   const __half2* src = weight + index * n_vectors;
   __half2* dst = output + row * n_vectors;
@@ -248,6 +299,28 @@ void launch_embedding_forward_dtype(
         n_indices, embedding_dim, num_weights, weight, indices, output);
     return;
   }
+
+  const int64_t row_bytes = embedding_dim * static_cast<int64_t>(sizeof(T));
+#if defined(__ILUVATAR__)
+  // On 64-lane warps, 32-bit loads/stores per thread form 256-byte coalesced
+  // transactions and saturate HBM bandwidth better than 128-bit float4 vectors.
+  const bool use_u32 =
+      (row_bytes % static_cast<int64_t>(sizeof(uint32_t)) == 0) &&
+      (reinterpret_cast<uintptr_t>(weight) % alignof(uint32_t) == 0) &&
+      (reinterpret_cast<uintptr_t>(output) % alignof(uint32_t) == 0);
+  if (use_u32) {
+    const int64_t n_u32 = row_bytes / static_cast<int64_t>(sizeof(uint32_t));
+    const int threads = block_size_for(n_u32);
+    const dim3 block(static_cast<unsigned int>(threads));
+    const dim3 grid(static_cast<unsigned int>(n_indices));
+    embedding_forward_u32_row_kernel<<<grid, block, 0, stream>>>(
+        n_indices, n_u32, num_weights,
+        reinterpret_cast<const uint32_t*>(weight), indices,
+        reinterpret_cast<uint32_t*>(output));
+    return;
+  }
+#endif
+  (void)row_bytes;
 
   // Any trivially-copyable element type whose row length is a multiple of
   // 16 bytes can transfer full 128-bit float4 vectors per thread (e.g. 4x
@@ -358,7 +431,7 @@ __global__ void embedding_backward_flat_kernel(
   const int64_t index_pos = linear / row_size;
   const int64_t column = linear - index_pos * row_size;
   const int64_t index = static_cast<int64_t>(indices[index_pos]);
-  assert(index >= 0 && index < num_weights);
+  embedding_check_index(index, num_weights);
   if (index == padding_idx) return;
 
   Accum value = static_cast<Accum>(grad_output[linear]);
@@ -381,12 +454,13 @@ __global__ void embedding_backward_row_kernel(
   const int64_t index_pos = static_cast<int64_t>(blockIdx.x);
   if (index_pos >= n_indices) return;
 
-  __shared__ int64_t index;
-  if (threadIdx.x == 0) {
-    index = static_cast<int64_t>(indices[index_pos]);
-    assert(index >= 0 && index < num_weights);
+  const int64_t index = static_cast<int64_t>(indices[index_pos]);
+  if (static_cast<uint64_t>(index) >= static_cast<uint64_t>(num_weights)) {
+    if (threadIdx.x == 0) {
+      embedding_check_index(index, num_weights);
+    }
+    return;
   }
-  __syncthreads();
   if (index == padding_idx) return;
 
   const Accum scale = counts == nullptr
@@ -408,7 +482,7 @@ __global__ void embedding_backward_single_row_kernel(
     const IndexT* __restrict__ indices,
     Accum* __restrict__ grad_weight) {
   const int64_t index = static_cast<int64_t>(indices[0]);
-  assert(index >= 0 && index < num_weights);
+  embedding_check_index(index, num_weights);
   if (index == padding_idx) return;
 
   Accum* dst = grad_weight + index * row_size;
@@ -437,7 +511,7 @@ __global__ void embedding_count_indices_kernel(
   if (i >= n_indices) return;
 
   const int64_t index = static_cast<int64_t>(indices[i]);
-  assert(index >= 0 && index < num_weights);
+  embedding_check_index(index, num_weights);
   if (index != padding_idx) {
     tp_atomic_add64(reinterpret_cast<unsigned long long*>(counts + index), 1ULL);
   }
@@ -1114,7 +1188,7 @@ __global__ void embedding_renorm_kernel(
     extern __shared__ unsigned char shared_bytes[];
     Acc* shared = reinterpret_cast<Acc*>(shared_bytes);
     const int64_t index = static_cast<int64_t>(indices[blockIdx.x]);
-    assert(index >= 0 && index < num_weights);
+    embedding_check_index(index, num_weights);
     const int64_t base = index * weights_stride0;
 
     Acc value = Acc(0);
@@ -1151,7 +1225,7 @@ __global__ void embedding_renorm_wrap_indices_kernel(
     const int64_t offset = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (offset >= num_indices) return;
     int64_t index = static_cast<int64_t>(indices[offset]);
-    assert(index >= -num_weights && index < num_weights);
+    embedding_check_signed_index(index, num_weights);
     if (index < 0) index += num_weights;
     wrapped_indices[offset] = static_cast<Index>(index);
 }
