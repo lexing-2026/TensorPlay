@@ -485,7 +485,15 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/CompareKernels.cu
         src/backend/cuda/BinaryLogicalKernels.cu
         src/backend/cuda/FloatPredicateKernels.cu
-        src/backend/cuda/UnaryMathKernels.cu
+        src/backend/cuda/UnarySignKernels.cu
+        src/backend/cuda/UnaryScaleKernels.cu
+        src/backend/cuda/UnarySpecialKernels.cu
+        src/backend/cuda/UnaryLogAddExpKernels.cu
+        src/backend/cuda/UnaryCopysignKernels.cu
+        src/backend/cuda/UnaryHypotKernels.cu
+        src/backend/cuda/UnaryNextafterKernels.cu
+        src/backend/cuda/UnaryIntegerPairKernels.cu
+        src/backend/cuda/UnaryHeavisideKernels.cu
         src/backend/cuda/SnnKernels.cu
         src/backend/cuda/ClampKernels.cu
         src/backend/cuda/BinaryBitwiseKernels.cu
