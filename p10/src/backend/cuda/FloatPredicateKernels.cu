@@ -23,52 +23,52 @@ enum class FloatPredOp : int {
     ISPOSINF = 5,
 };
 
+// The predicate is a compile-time parameter so each instantiation carries a
+// single branch instead of the full switch.
+template <FloatPredOp Op>
 struct FloatPredFunctor {
-    FloatPredOp op;
     template <typename T>
     __host__ __device__ __forceinline__ bool operator()(T x) const {
         const double d = static_cast<double>(x);
         const double inf = std::numeric_limits<double>::infinity();
-        switch (op) {
-            case FloatPredOp::SIGNBIT:
-                return ::signbit(d) != 0;
-            case FloatPredOp::ISFINITE:
-                return d == d && d != inf && d != -inf;
-            case FloatPredOp::ISINF:
-                return d == inf || d == -inf;
-            case FloatPredOp::ISNAN:
-                return d != d;
-            case FloatPredOp::ISNEGINF:
-                return d == -inf;
-            case FloatPredOp::ISPOSINF:
-                return d == inf;
+        if constexpr (Op == FloatPredOp::SIGNBIT) {
+            return ::signbit(d) != 0;
+        } else if constexpr (Op == FloatPredOp::ISFINITE) {
+            return d == d && d != inf && d != -inf;
+        } else if constexpr (Op == FloatPredOp::ISINF) {
+            return d == inf || d == -inf;
+        } else if constexpr (Op == FloatPredOp::ISNAN) {
+            return d != d;
+        } else if constexpr (Op == FloatPredOp::ISNEGINF) {
+            return d == -inf;
+        } else {
+            return d == inf;
         }
-        return false;
     }
 };
 
 Tensor signbit_cuda(const Tensor& self) {
-    return bool_unary_cuda(self, FloatPredFunctor{FloatPredOp::SIGNBIT}, "signbit");
+    return bool_unary_cuda(self, FloatPredFunctor<FloatPredOp::SIGNBIT>{}, "signbit");
 }
 
 Tensor isfinite_cuda(const Tensor& self) {
-    return bool_unary_cuda(self, FloatPredFunctor{FloatPredOp::ISFINITE}, "isfinite");
+    return bool_unary_cuda(self, FloatPredFunctor<FloatPredOp::ISFINITE>{}, "isfinite");
 }
 
 Tensor isinf_cuda(const Tensor& self) {
-    return bool_unary_cuda(self, FloatPredFunctor{FloatPredOp::ISINF}, "isinf");
+    return bool_unary_cuda(self, FloatPredFunctor<FloatPredOp::ISINF>{}, "isinf");
 }
 
 Tensor isnan_cuda(const Tensor& self) {
-    return bool_unary_cuda(self, FloatPredFunctor{FloatPredOp::ISNAN}, "isnan");
+    return bool_unary_cuda(self, FloatPredFunctor<FloatPredOp::ISNAN>{}, "isnan");
 }
 
 Tensor isneginf_cuda(const Tensor& self) {
-    return bool_unary_cuda(self, FloatPredFunctor{FloatPredOp::ISNEGINF}, "isneginf");
+    return bool_unary_cuda(self, FloatPredFunctor<FloatPredOp::ISNEGINF>{}, "isneginf");
 }
 
 Tensor isposinf_cuda(const Tensor& self) {
-    return bool_unary_cuda(self, FloatPredFunctor{FloatPredOp::ISPOSINF}, "isposinf");
+    return bool_unary_cuda(self, FloatPredFunctor<FloatPredOp::ISPOSINF>{}, "isposinf");
 }
 
 } // namespace
