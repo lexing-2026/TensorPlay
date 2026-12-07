@@ -7,6 +7,7 @@ device plumbing for factories, pointwise ops, reductions, matmuls and copies,
 plus the error paths for anything that would need real data.
 """
 
+import numpy as np
 import pytest
 
 import tensorplay as tp
@@ -2869,14 +2870,14 @@ def test_resize_on_meta():
 
 
 def test_special_float_math_dtype_contracts():
-    # the float-math sweeps refuse complex and boolean operands for the
-    # members that have no single-precision pass over those planes
+    # the float-math sweeps refuse complex operands for the members that have
+    # no single-precision pass over that plane, while a boolean operand is
+    # widened the same way an integral one is
     for name in ("erf", "erfc", "lgamma"):
         f = getattr(tp._C, name)
         with pytest.raises(TypeError):
             f(_meta(2, 3, dtype=tp.complex128))
-        with pytest.raises(TypeError):
-            f(_meta(2, 3, dtype=tp.bool))
+        assert f(_meta(2, 3, dtype=tp.bool)).dtype == tp.float32
         assert f(_meta(2, 3, dtype=tp.int64)).dtype == tp.float32
     for name in ("round", "floor", "ceil", "trunc", "frac"):
         with pytest.raises(TypeError):
@@ -2924,14 +2925,13 @@ REAL_MATH_UNARY = (
 
 def test_real_math_sweeps_keep_their_planes():
     # the logarithm / exponential / trigonometric sweeps compute over real
-    # numbers or a complex lane of their own: a whole-number operand is
-    # answered in single precision, a boolean or 8-bit float operand has no
+    # numbers or a complex lane of their own: a whole-number or boolean
+    # operand is answered in single precision, an 8-bit float operand has no
     # form to run in, and a floating or complex operand keeps its width
     f8 = getattr(tp, "float8_e4m3fn", None)
     for name in REAL_MATH_UNARY:
         f = getattr(tp._C, name)
-        with pytest.raises(TypeError):
-            f(_meta(2, 3, dtype=tp.bool))
+        assert f(_meta(2, 3, dtype=tp.bool)).dtype == tp.float32
         if f8 is not None:
             with pytest.raises(TypeError):
                 f(_meta(2, 3, dtype=f8))
@@ -2963,6 +2963,43 @@ def test_real_only_activations_refuse_planes():
             with pytest.raises(TypeError):
                 f(_meta(2, 3, dtype=f8), *args)
         assert f(_meta(2, 3, dtype=tp.int64), *args).dtype == tp.float32
+
+
+def test_boolean_operands_are_widened_by_the_real_math_maps():
+    # the declared widening reaches the values: a boolean operand is read as
+    # 0.0 / 1.0 and answered in single precision
+    operand = tp.tensor([0, 1, 1, 0], dtype=tp.bool)
+    as_floats = tp.tensor([0.0, 1.0, 1.0, 0.0], dtype=tp.float64)
+    for name in REAL_MATH_UNARY:
+        got = getattr(tp, name)(operand)
+        assert got.dtype == tp.float32
+        # the widened pass need not share the vector lane's rounding, so the
+        # agreement is asked at single precision
+        np.testing.assert_allclose(got.numpy(),
+                                   getattr(tp, name)(as_floats).numpy(),
+                                   rtol=1e-6, atol=1e-6)
+
+
+def test_boolean_operands_are_refused_by_the_activation_family():
+    operand = tp.tensor([0, 1], dtype=tp.bool)
+    for name, args in REAL_ONLY_ACTIVATIONS:
+        with pytest.raises(TypeError):
+            getattr(tp, name)(operand, *args)
+
+
+def test_boolean_operand_out_forms_follow_the_same_contract():
+    operand = tp.tensor([0, 1], dtype=tp.bool)
+
+    out = tp.empty(2, dtype=tp.float32)
+    got = tp.exp(operand, out=out)
+    assert got is out
+    np.testing.assert_allclose(
+        out.numpy(),
+        tp.exp(tp.tensor([0.0, 1.0], dtype=tp.float64)).numpy(),
+        rtol=1e-6)
+
+    with pytest.raises(TypeError):
+        tp.hardswish(operand, out=tp.empty(2, dtype=tp.float32))
 
 
 def test_pointwise_inplace_dtype_gates():

@@ -444,7 +444,17 @@ Tensor unary_op_kernel(const Tensor& self, Func func,
     return result;
 }
 
-// Helper for operations that promote integer to float (e.g. sin, cos, exp).
+// The real-number maps widen a boolean operand to single precision.  The
+// activation family and the angle map keep a float-only contract instead, so
+// they call this first and refuse the operand rather than answering it.
+static inline void reject_boolean_operand(const Tensor& self) {
+    if (self.dtype() == DType::Bool) {
+        TP_THROW(TypeError, "Unsupported dtype (expected float)");
+    }
+}
+
+// Helper for operations that promote an integral or boolean input to float
+// (e.g. sin, cos, exp).
 // vec_op selects the AVX2 fast path (see cpu/VecUnary.h) for float/double and
 // the widen-compute-narrow paths for half/bfloat16; the scalar lambda remains
 // as fallback.
@@ -454,7 +464,7 @@ Tensor unary_float_op_kernel(const Tensor& self, Func func,
                              vecunary::VParams vec_prm = {},
                              const Tensor* destination = nullptr) {
     DType out_dtype = self.dtype();
-    if (isIntegralType(out_dtype)) {
+    if (isIntegralType(out_dtype, /*includeBool=*/true)) {
         out_dtype = DType::Float32;
     }
     // A caller that has already judged its own destination hands it over, so the
@@ -471,7 +481,7 @@ Tensor unary_float_op_kernel(const Tensor& self, Func func,
             || self.dtype() == DType::Float16 || self.dtype() == DType::BFloat16);
     const bool contiguous_path = flat_layout_pair(self, result);
 
-    if (isIntegralType(self.dtype())) {
+    if (isIntegralType(self.dtype(), /*includeBool=*/true)) {
         // Input int, Output float
         #define INT_CASE(ctype, name) \
         case DType::name: { \
@@ -497,9 +507,12 @@ Tensor unary_float_op_kernel(const Tensor& self, Func func,
             break; \
         }
         switch (self.dtype()) {
-            // Only the integral dtypes reach this branch; a case per float or bool
-            // dtype would be two more instantiated loops per map for nothing.
+            // Only the integral and boolean dtypes reach this branch; a case
+            // per float dtype would be two more instantiated loops per map for
+            // nothing.
             TENSORPLAY_FORALL_INT_TYPES(INT_CASE)
+            // Bool carries only 0 and 1, and the same widening applies.
+            INT_CASE(bool, Bool)
             default: TP_THROW(TypeError, "Unsupported dtype");
         }
         #undef INT_CASE
@@ -720,8 +733,15 @@ Tensor& unary_float_out_kernel(const Tensor& self, Tensor& out,
                                Alloc allocating, Func func,
                                vecunary::VOp vec_op,
                                vecunary::VParams vec_prm = {}) {
-    const DType want =
-        isIntegralType(self.dtype()) ? DType::Float32 : self.dtype();
+    // A boolean operand goes to the allocating kernel, which decides whether
+    // the map widens it or refuses it; the single pass below answers every map
+    // the same way.
+    if (self.dtype() == DType::Bool) {
+        return write_out(out, allocating(self));
+    }
+    const DType want = isIntegralType(self.dtype())
+                           ? DType::Float32
+                           : self.dtype();
     const bool plain_float =
         !isComplexType(self.dtype()) && !isQuantizedType(self.dtype());
     if (plain_float && destination_writable(self, out, want)) {
@@ -761,8 +781,15 @@ Tensor& unary_float_strict_out_kernel(const Tensor& self, Tensor& out,
                                       const char* op, Alloc allocating, Func func,
                                       vecunary::VOp vec_op,
                                       vecunary::VParams vec_prm = {}) {
-    const DType want =
-        isIntegralType(self.dtype()) ? DType::Float32 : self.dtype();
+    // A boolean operand goes to the allocating kernel, which decides whether
+    // the map widens it or refuses it; the single pass below answers every map
+    // the same way.
+    if (self.dtype() == DType::Bool) {
+        return write_out(out, allocating(self));
+    }
+    const DType want = isIntegralType(self.dtype())
+                           ? DType::Float32
+                           : self.dtype();
     const bool plain_float =
         !isComplexType(self.dtype()) && !isQuantizedType(self.dtype());
     if (plain_float && destination_writable(self, out, want)) {
@@ -1427,6 +1454,7 @@ static constexpr auto gelu_none_map = [](auto x) {
 };
 
 Tensor gelu_kernel(const Tensor& self, const std::string& approximate) {
+    reject_boolean_operand(self);
     if (isQuantizedType(self.dtype())) { TP_CHECK(approximate == "none" || approximate == "tanh", "GELU approximation must be none or tanh"); return quantized::activation(self, approximate == "tanh" ? 9 : 8); }
 
     // GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2))); tanh approximation from
@@ -1475,6 +1503,7 @@ static bool silu_keeps_stub(const Tensor& self) {
 }
 
 Tensor silu_kernel(const Tensor& self) {
+    reject_boolean_operand(self);
     if (silu_keeps_stub(self)) {
         Tensor result = Tensor::empty(
             static_cast<std::vector<int64_t>>(self.shape()), self.dtype(),
@@ -2035,6 +2064,7 @@ struct HardtanhAt {
 };
 
 Tensor hardtanh_kernel_impl(const Tensor& self, const Scalar& min_val, const Scalar& max_val) {
+    reject_boolean_operand(self);
     if (isQuantizedType(self.dtype())) return quantized::activation(self, 7, min_val.toDouble(), max_val.toDouble());
 
     vecunary::VParams prm;
@@ -2115,6 +2145,7 @@ static constexpr auto hardswish_map = [](auto x) {
 };
 
 Tensor hardswish_kernel_impl(const Tensor& self) {
+    reject_boolean_operand(self);
     return unary_float_op_kernel(self, hardswish_map, vecunary::VOp::Hardswish);
 }
 
@@ -2217,6 +2248,7 @@ static constexpr auto hardsigmoid_map = [](auto x) {
 };
 
 Tensor hardsigmoid_kernel_impl(const Tensor& self) {
+    reject_boolean_operand(self);
     if (isQuantizedType(self.dtype())) return quantized::activation(self, 3);
 
     return unary_float_op_kernel(self, hardsigmoid_map, vecunary::VOp::Hardsigmoid);
@@ -2307,6 +2339,7 @@ struct LeakyAt {
 };
 
 Tensor leaky_relu_kernel_impl(const Tensor& self, const Scalar& negative_slope) {
+    reject_boolean_operand(self);
     if (isQuantizedType(self.dtype())) return quantized::activation(self, 0, negative_slope.toDouble());
 
     double slope = negative_slope.toDouble();
@@ -2384,6 +2417,7 @@ struct EluAt {
 };
 
 Tensor elu_kernel_impl(const Tensor& self, const Scalar& alpha, const Scalar& scale, const Scalar& input_scale) {
+    reject_boolean_operand(self);
     double negcoef = alpha.toDouble() * scale.toDouble();
     double poscoef = scale.toDouble();
     double negiptcoef = input_scale.toDouble();
@@ -2515,6 +2549,7 @@ static constexpr auto mish_map = [](auto x) {
 };
 
 Tensor mish_kernel_impl(const Tensor& self) {
+    reject_boolean_operand(self);
     return unary_float_op_kernel(self, mish_map, vecunary::VOp::Mish);
 }
 
@@ -2604,6 +2639,7 @@ Tensor mish_backward_kernel_impl(const Tensor& grad_output, const Tensor& self) 
 }
 
 Tensor selu_kernel_impl(const Tensor& self) {
+    reject_boolean_operand(self);
     //   lambda_ = 1.0507009873554804934193349852946
     //   alpha_  = 1.6732632423543772848170429916717
     constexpr double lambda_ = 1.0507009873554804934193349852946;
@@ -2645,6 +2681,7 @@ struct SoftplusAt {
 };
 
 Tensor softplus_kernel_impl(const Tensor& self, const Scalar& beta, const Scalar& threshold) {
+    reject_boolean_operand(self);
     double beta_in = beta.toDouble();
     double threshold_in = threshold.toDouble();
     vecunary::VParams prm; // p0=beta_in, p1=threshold_in
@@ -2720,6 +2757,7 @@ static constexpr auto log_sigmoid_map = [](auto x) {
 };
 
 Tensor log_sigmoid_kernel_impl(const Tensor& self) {
+    reject_boolean_operand(self);
     return unary_float_op_kernel(self, log_sigmoid_map, vecunary::VOp::LogSigmoid);
 }
 
@@ -2968,6 +3006,7 @@ static constexpr auto angle_real_map = [](auto x) {
 };
 
 Tensor angle_kernel(const Tensor& self) {
+    reject_boolean_operand(self);
     if (isComplexType(self.dtype())) {
         if ((self.dtype() == DType::ComplexFloat ||
              self.dtype() == DType::ComplexDouble) &&

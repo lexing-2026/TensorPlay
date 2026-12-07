@@ -398,22 +398,31 @@ Tensor threshold_kernel(const Tensor& self, const Scalar& /*threshold*/,
                           self.device());                                     \
     }
 
-// The real-only sweeps have neither a complex lane nor a boolean one:
-// integers answer in single precision, every other operand is refused.
+// The real-only sweeps have no complex lane: integers and booleans answer in
+// single precision, every other operand is refused.
 #define META_REAL_ONLY_FLOAT_KERNEL(NAME)                                     \
     Tensor NAME##_kernel(const Tensor& self) {                                \
         const DType dt = self.dtype();                                        \
-        if (dt == DType::Bool || isComplexType(dt) || isFloat8Type(dt)) {     \
+        if (isComplexType(dt) || isFloat8Type(dt)) {                          \
             TP_THROW(TypeError, "Unsupported dtype (expected float)");        \
         }                                                                     \
         return empty_meta(shape_of(self), float_math_dtype(dt),               \
                           self.device());                                     \
     }
 
-META_REAL_ONLY_FLOAT_KERNEL(silu)
 META_REAL_ONLY_FLOAT_KERNEL(erf)
 META_REAL_ONLY_FLOAT_KERNEL(erfc)
 META_REAL_ONLY_FLOAT_KERNEL(lgamma)
+
+// The exceptional member of the family: a boolean lane is refused rather than
+// widened, so this one cannot reuse the macro above.
+Tensor silu_kernel(const Tensor& self) {
+    const DType dt = self.dtype();
+    if (dt == DType::Bool || isComplexType(dt) || isFloat8Type(dt)) {
+        TP_THROW(NotImplementedError, "silu: unsupported dtype (expected float)");
+    }
+    return empty_meta(shape_of(self), float_math_dtype(dt), self.device());
+}
 META_REAL_MATH_KERNEL(rsqrt)
 META_REAL_MATH_KERNEL(cos)
 META_REAL_MATH_KERNEL(sin)

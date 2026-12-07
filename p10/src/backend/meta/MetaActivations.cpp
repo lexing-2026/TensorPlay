@@ -28,9 +28,9 @@ Tensor unary_meta(const Tensor& self) {
     return empty_meta(shape_of(self), self.dtype(), self.device());
 }
 
-// A real-number sweep keeps a complex lane of its own: a whole-number
-// operand answers in single precision, a boolean or 8-bit float operand has
-// no form to run in, and a floating or complex operand keeps its width.
+// A real-number sweep keeps a complex lane of its own: a whole-number or
+// boolean operand answers in single precision, an 8-bit float operand has no
+// form to run in, and a floating or complex operand keeps its width.
 Tensor real_math_meta(const Tensor& self) {
     return empty_meta(shape_of(self), real_math_dtype(self.dtype()),
                       self.device());
