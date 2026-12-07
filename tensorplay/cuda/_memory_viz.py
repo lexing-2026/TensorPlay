@@ -2,10 +2,12 @@
 """Text and HTML views of allocator snapshots.
 
 The snapshot dictionary is the one returned by
-:func:`tensorplay.cuda.memory._snapshot`.  Text views (``segsum``, ``trace``)
-and flamegraph input generators (``segments``, ``memory``, ``compare``) need
-no third-party packages.  The HTML views render a self-contained SVG so no
-network asset is required.
+:func:`tensorplay.cuda.memory._snapshot`.  Every view here works without
+third-party packages: the text views (``segsum``, ``trace``) print directly,
+the flamegraph views (``segments``, ``memory``, ``compare``) draw an SVG with
+a built-in renderer when a local ``flamegraph.pl`` is not usable, and the
+timeline views (``trace_plot``, ``segment_plot``) emit a self-contained HTML
+page with no network asset.
 
 This module is also usable as a script::
 
@@ -24,6 +26,7 @@ import pickle
 import subprocess
 import sys
 import warnings
+import zlib
 from functools import lru_cache
 from itertools import groupby
 from typing import Any
@@ -49,7 +52,14 @@ def _frame_fmt(f, full_filename=False):
     if not full_filename:
         fname = fname.split("/")[-1]
     func = f["name"]
-    return f"{fname}:{i}:{func}"
+
+    # The folded-stack format is semicolon separated, one record per line, and
+    # ends with an integer weight, so those characters cannot appear inside a
+    # frame label.
+    def clean(text):
+        return text.replace(";", ":").replace("\n", " ").replace("\r", " ")
+
+    return f"{clean(fname)}:{i}:{clean(func)}"
 
 
 @cache
@@ -100,46 +110,167 @@ def _block_extra(b):
     return b["frames"], b["requested_size"]
 
 
-def format_flamegraph(flamegraph_lines, flamegraph_script=None):
-    if flamegraph_script is None:
-        cache_dir = os.path.expanduser("~/.cache/")
-        os.makedirs(cache_dir, exist_ok=True)
-        flamegraph_script = f"{cache_dir}/flamegraph.pl"
-    if not os.path.exists(flamegraph_script):
+_FLAME_COLORS = (
+    "#a6cee3",
+    "#b2df8a",
+    "#fb9a99",
+    "#fdbf6f",
+    "#cab2d6",
+    "#e31a1c",
+    "#33a02c",
+    "#7fc97f",
+    "#beaed4",
+    "#fdc086",
+    "#ffff99",
+    "#386cb0",
+    "#f0027f",
+    "#bf5b17",
+    "#666666",
+)
+
+_FLAME_SCRIPT_URL = (
+    "https://raw.githubusercontent.com/brendangregg/FlameGraph/master/flamegraph.pl"
+)
+
+
+def _flame_color(name):
+    return _FLAME_COLORS[zlib.crc32(name.encode("utf-8")) % len(_FLAME_COLORS)]
+
+
+def _flame_tree(flamegraph_lines):
+    """Rebuild the folded-stack tree, accumulating weight on every ancestor."""
+    root = {"name": "", "value": 0, "children": {}}
+    for line in flamegraph_lines.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            stack, value = line.rsplit(" ", 1)
+            value = int(value)
+        except ValueError:
+            continue
+        if value <= 0:
+            continue
+        node = root
+        node["value"] += value
+        for part in stack.split(";"):
+            child = node["children"].get(part)
+            if child is None:
+                child = {"name": part, "value": 0, "children": {}}
+                node["children"][part] = child
+            node = child
+            node["value"] += value
+    return root
+
+
+def _flame_layout(node, depth, x, out):
+    for child in sorted(node["children"].values(), key=lambda c: -c["value"]):
+        out.append((depth, x, child["value"], child["name"]))
+        _flame_layout(child, depth + 1, x, out)
+        x += child["value"]
+
+
+def _render_flamegraph_svg(flamegraph_lines, title="memory"):
+    """Draw folded stacks as an SVG without any external tool."""
+    root = _flame_tree(flamegraph_lines)
+    total = root["value"]
+    width = 1200
+    frame_height = 18
+    font_size = 12
+    rects = []
+    if total:
+        _flame_layout(root, 0, 0, rects)
+    max_depth = max((depth for depth, *_ in rects), default=0)
+    height = max(40, (max_depth + 1) * frame_height + 24)
+    scale = (width - 2) / total if total else 0.0
+
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
+        f'height="{height}" font-family="monospace" font-size="{font_size}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+        f'<text x="4" y="16" font-size="14">{html.escape(title)}'
+        f" - {_format_size(total)}</text>",
+    ]
+    for depth, x, value, name in rects:
+        w = value * scale
+        if w < 1:
+            continue
+        px = 1 + x * scale
+        py = 22 + depth * frame_height
+        label = name
+        max_chars = int(w / (font_size * 0.62))
+        if max_chars < 3:
+            label = ""
+        elif len(label) > max_chars:
+            label = label[: max_chars - 2] + ".."
+        out.append(
+            f"<g><title>{html.escape(name)} ({_format_size(value)})</title>"
+            f'<rect x="{px:.2f}" y="{py}" width="{max(w - 0.5, 0.5):.2f}" '
+            f'height="{frame_height - 1}" fill="{_flame_color(name)}" '
+            'stroke="#ffffff" stroke-width="0.5"/>'
+        )
+        if label:
+            out.append(
+                f'<text x="{px + 2:.2f}" y="{py + frame_height - 5}" '
+                f'fill="#111111">{html.escape(label)}</text>'
+            )
+        out.append("</g>")
+    out.append("</svg>")
+    return "".join(out)
+
+
+def _resolve_flamegraph_script(flamegraph_script):
+    """Return a usable flamegraph.pl path, or ``None`` when unavailable."""
+    if flamegraph_script is not None:
+        return flamegraph_script if os.path.exists(flamegraph_script) else None
+    cache_dir = os.path.expanduser("~/.cache/")
+    os.makedirs(cache_dir, exist_ok=True)
+    path = os.path.join(cache_dir, "flamegraph.pl")
+    if os.path.exists(path):
+        return path
+    try:
         import tempfile
         import urllib.request
 
-        print(f"Downloading flamegraph.pl to: {flamegraph_script}")
-        fd, tmp_name = tempfile.mkstemp(
-            suffix=".pl", dir=os.path.dirname(flamegraph_script) or None
-        )
+        fd, tmp_name = tempfile.mkstemp(suffix=".pl", dir=cache_dir)
         os.close(fd)
         try:
-            urllib.request.urlretrieve(
-                "https://raw.githubusercontent.com/brendangregg/FlameGraph/master/flamegraph.pl",
-                tmp_name,
-            )
+            urllib.request.urlretrieve(_FLAME_SCRIPT_URL, tmp_name)
             os.chmod(tmp_name, 0o755)
-            os.replace(tmp_name, flamegraph_script)
+            os.replace(tmp_name, path)
         finally:
             if os.path.exists(tmp_name):
                 os.remove(tmp_name)
-    args = [flamegraph_script, "--countname", "bytes"]
-    with subprocess.Popen(
-        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8"
-    ) as p:
-        if p.stdin is None:
-            raise AssertionError("p.stdin is None")
-        if p.stdout is None:
-            raise AssertionError("p.stdout is None")
-        p.stdin.write(flamegraph_lines)
-        p.stdin.close()
-        result = p.stdout.read()
-        p.stdout.close()
-        p.wait()
-        if p.wait() != 0:
-            raise AssertionError(f"flamegraph process exited with code {p.wait()}")
-        return result
+    except OSError:
+        return None
+    return path
+
+
+def format_flamegraph(flamegraph_lines, flamegraph_script=None):
+    """Render folded stacks to an SVG string.
+
+    A local ``flamegraph.pl`` is used when one is available (fetching it once
+    into the cache directory on first use); otherwise the built-in renderer
+    draws the same stacks so the text views work fully offline.
+    """
+    if not flamegraph_lines.strip():
+        return _render_flamegraph_svg("", title="memory")
+    script = _resolve_flamegraph_script(flamegraph_script)
+    if script is None:
+        return _render_flamegraph_svg(flamegraph_lines)
+    try:
+        completed = subprocess.run(
+            [script, "--countname", "bytes"],
+            input=flamegraph_lines,
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except OSError:
+        return _render_flamegraph_svg(flamegraph_lines)
+    if completed.returncode != 0 or not completed.stdout.strip():
+        return _render_flamegraph_svg(flamegraph_lines)
+    return completed.stdout
 
 
 def _write_blocks(f, prefix, blocks):
@@ -165,7 +296,7 @@ def _write_blocks(f, prefix, blocks):
                 else:
                     f.write(f"{prefix};{b['state']};<no-context> {sz}\n")
         gaps = b["size"] - accounted_for_size
-        if gaps:
+        if gaps > 0:
             f.write(f"{prefix};{b['state']};<gaps> {gaps}\n")
 
 
@@ -780,7 +911,10 @@ if __name__ == "__main__":
     elif args.action == "trace":
         print(trace(_read(args.input)))
     elif args.action == "compare":
-        _write(args.output, compare(_read(args.before), _read(args.after)))
+        _write(
+            args.output,
+            compare(_read(args.before)["segments"], _read(args.after)["segments"]),
+        )
     elif args.action == "trace_plot":
         _write(
             args.output,

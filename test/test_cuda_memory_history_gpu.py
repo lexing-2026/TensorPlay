@@ -83,3 +83,28 @@ def test_snapshot_text_views_accept_history():
         assert x.numel() == 32 * 32
     finally:
         cuda_memory._record_memory_history(None)
+
+
+def test_snapshot_flamegraph_views():
+    device = _cuda_device()
+    tp.cuda.init()
+    cuda_memory._record_memory_history("all", context="all")
+    try:
+        x = tp.randn((48, 48), device=device)
+        snapshot = cuda_memory._snapshot()
+
+        for render in (_memory_viz.segments, _memory_viz.memory):
+            svg = render(snapshot)
+            assert "<svg" in svg and len(svg) > 500
+
+        # Comparing a snapshot with itself must render instead of failing on
+        # an empty stack set.
+        svg = _memory_viz.compare(snapshot["segments"], snapshot["segments"])
+        assert "<svg" in svg
+
+        # The built-in renderer must work when no external tool is present.
+        svg = _memory_viz.segment_plot(snapshot)
+        assert "<svg" in svg
+        assert x.numel() == 48 * 48
+    finally:
+        cuda_memory._record_memory_history(None)
