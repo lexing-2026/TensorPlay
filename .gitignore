@@ -82,6 +82,8 @@ CMakeCache.txt
 # Local backend staging and tool artifacts
 tensorplay-hip/
 .tp_cache/
+.ruff_cache/
+.atomcode/
 build-hip/
 tensorplay-hip/
 tools/bin/
