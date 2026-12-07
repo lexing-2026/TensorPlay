@@ -118,6 +118,11 @@ TENSORPLAY_API void record_segment_alloc(void* addr, size_t size, int device,
                                          uint32_t stack);
 TENSORPLAY_API void record_segment_free(void* addr, size_t size, int device,
                                         uint64_t pool_id);
+TENSORPLAY_API void record_segment_map(void* addr, size_t size, int device,
+                                       int64_t stream, uint64_t pool_id,
+                                       uint32_t stack);
+TENSORPLAY_API void record_segment_unmap(void* addr, size_t size, int device,
+                                         int64_t stream, uint64_t pool_id);
 TENSORPLAY_API void record_oom(size_t requested, size_t device_free,
                                int device);
 TENSORPLAY_API void record_snapshot();

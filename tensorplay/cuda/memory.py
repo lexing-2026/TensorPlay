@@ -668,7 +668,8 @@ def _set_allocator_settings(env: str) -> None:
     r"""Update CUDA caching allocator configuration settings at runtime.
 
     Supported comma-separated ``key:value`` options include
-    ``max_split_size_mb:<int>`` and ``garbage_collection_threshold:<float>``.
+    ``expandable_segments:<True|False>``, ``max_split_size_mb:<int>``, and
+    ``garbage_collection_threshold:<float>``.
     """
     _lcuda.set_allocator_settings(env)
 

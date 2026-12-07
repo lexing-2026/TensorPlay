@@ -14,7 +14,9 @@ pytestmark = pytest.mark.skipif(
 def _reset_allocator():
     gc.collect()
     tp.cuda.synchronize()
-    cuda_mem._set_allocator_settings("max_split_size_mb:0,garbage_collection_threshold:0.0")
+    cuda_mem._set_allocator_settings(
+        "expandable_segments:False,max_split_size_mb:0,garbage_collection_threshold:0.0"
+    )
     tp.cuda.set_per_process_memory_fraction(1.0, 0)
     tp.cuda.empty_cache()
     tp.cuda.reset_peak_memory_stats(0)
@@ -135,3 +137,69 @@ def test_cross_stream_event_pool_stress():
     tp.cuda.synchronize(0)
     tp.cuda.empty_cache()
     assert tp.cuda.memory_allocated(0) == 0
+
+
+def test_expandable_segments_grow_and_unmap_partially_live_segment():
+    _reset_allocator()
+    try:
+        cuda_mem._set_allocator_settings("expandable_segments:True")
+
+        # Anchor a 2 MiB live tensor and expand the same segment with a 40 MiB tensor.
+        anchor = tp.full((512 * 1024,), 3.0, dtype=tp.float32, device="cuda:0")
+        big = tp.full((10 * 1024 * 1024,), 2.0, dtype=tp.float32, device="cuda:0")
+        assert float((anchor[:8] + 1.0).sum().item()) == pytest.approx(32.0)
+        assert float((big[:8] + 1.0).sum().item()) == pytest.approx(24.0)
+
+        snaps = tp.cuda.memory_snapshot(0)
+        exp_snaps = [s for s in snaps if s["is_expandable"]]
+        assert exp_snaps, "Expected at least one VMM expandable segment"
+        for seg in exp_snaps:
+            assert seg["total_size"] == sum(b["size"] for b in seg["blocks"])
+
+        reserved_with_big = tp.cuda.memory_reserved(0)
+        assert reserved_with_big >= 40 * 1024 * 1024
+
+        # Free big while keeping anchor alive; empty_cache() must physically
+        # unmap the freed chunks even though anchor still resides in the segment.
+        del big
+        tp.cuda.empty_cache()
+        reserved_after_unmap = tp.cuda.memory_reserved(0)
+        assert reserved_after_unmap <= reserved_with_big - 20 * 1024 * 1024
+
+        # Live anchor data must remain intact after unmapping sibling pages.
+        assert float(anchor[:8].sum().item()) == pytest.approx(24.0)
+        for seg in tp.cuda.memory_snapshot(0):
+            assert seg["total_size"] == sum(b["size"] for b in seg["blocks"])
+
+        # Re-expanding the segment works cleanly.
+        regrown = tp.full((10 * 1024 * 1024,), 5.0, dtype=tp.float32, device="cuda:0")
+        assert float(regrown[:4].sum().item()) == pytest.approx(20.0)
+
+        del regrown
+        del anchor
+        tp.cuda.empty_cache()
+        assert tp.cuda.memory_allocated(0) == 0
+        assert tp.cuda.memory_reserved(0) == 0
+    finally:
+        _reset_allocator()
+
+
+def test_expandable_segments_memory_history_map_unmap_events():
+    _reset_allocator()
+    try:
+        cuda_mem._set_allocator_settings("expandable_segments:True")
+        cuda_mem._record_memory_history("all", clear_history=True)
+        buf = tp.ones((6 * 1024 * 1024,), dtype=tp.float32, device="cuda:0")
+        del buf
+        tp.cuda.empty_cache()
+        snap = cuda_mem._snapshot()
+        actions = {
+            ev["action"]
+            for trace in snap.get("device_traces", [])
+            for ev in trace
+        }
+        assert "segment_map" in actions
+        assert "segment_unmap" in actions
+    finally:
+        cuda_mem._record_memory_history(None)
+        _reset_allocator()

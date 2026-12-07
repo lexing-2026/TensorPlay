@@ -227,6 +227,16 @@ void record_segment_free(void* addr, size_t size, int device, uint64_t pool_id) 
     record(Action::SegmentFree, addr, size, device, 0, pool_id, 0, 0);
 }
 
+void record_segment_map(void* addr, size_t size, int device, int64_t stream,
+                        uint64_t pool_id, uint32_t stack) {
+    record(Action::SegmentMap, addr, size, device, stream, pool_id, 0, stack);
+}
+
+void record_segment_unmap(void* addr, size_t size, int device, int64_t stream,
+                          uint64_t pool_id) {
+    record(Action::SegmentUnmap, addr, size, device, stream, pool_id, 0, 0);
+}
+
 void record_oom(size_t requested, size_t device_free, int device) {
     record(Action::Oom, nullptr, requested, device, 0, 0, device_free, 0);
 }
