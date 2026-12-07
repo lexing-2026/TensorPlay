@@ -1,5 +1,6 @@
 #include "QuantTensorOperators.h"
 #include "OpsPointwiseCommon.cuh"
+#include "OpsPointwiseFunctors.cuh"
 #include "PointwiseCommon.cuh"
 #include "Tensor.h"
 #include "Dispatcher.h"

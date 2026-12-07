@@ -6,6 +6,7 @@
 // from the pointwise header and the per-operator bodies live here.
 
 #include "OpsPointwiseCommon.cuh"
+#include "OpsPointwiseFunctors.cuh"
 #include "Tensor.h"
 #include "Dispatcher.h"
 #include "Scalar.h"
