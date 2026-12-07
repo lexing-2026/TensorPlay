@@ -7,7 +7,7 @@ slot is a full backend. It has its own dispatch key and its own autograd,
 autocast and vmap layers, and it can take a name of its own, so
 `tp.ones(3, device="npu")` reads like any other device.
 
-The reference backend under `test/cpp_extensions/openreg/` is about 200 lines
+The reference backend under `test/cpp_extensions/opentp/` is about 200 lines
 and implements everything below. Read it alongside this note.
 
 ## What a backend provides
