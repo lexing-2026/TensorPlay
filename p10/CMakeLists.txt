@@ -481,7 +481,9 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/transformers/flash_fwd_split_hdim96_fp16_sm80.cu
         src/backend/cuda/GroupedGemmKernels.cu
         src/backend/cuda/IndexingKernels.cu
-        src/backend/cuda/MaskedKernels.cu
+        src/backend/cuda/MaskedTriangularKernels.cu
+        src/backend/cuda/MaskedFillKernels.cu
+        src/backend/cuda/MaskedScatterKernels.cu
         src/backend/cuda/GatherScatterKernels.cu
         src/backend/cuda/ScatterReduceKernels.cu
         src/backend/cuda/RepeatKernels.cu
