@@ -300,7 +300,9 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/FmaxPointwiseKernels.cu
         src/backend/cuda/LdexpPointwiseKernels.cu
         src/backend/cuda/ClampTensorKernels.cu
-        src/backend/cuda/PowPointwiseKernels.cu
+        src/backend/cuda/PowTensorKernels.cu
+        src/backend/cuda/PowScalarKernels.cu
+        src/backend/cuda/PowFloatPowerKernels.cu
         src/backend/cuda/Atan2Kernels.cu
         src/backend/cuda/LerpKernels.cu
         src/backend/cuda/InplaceUnaryPointwiseKernels.cu
