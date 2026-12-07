@@ -234,7 +234,11 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/CuFFTPlanCache.cpp
         src/backend/cuda/CUDAGraphKernels.cu
         src/backend/cuda/CUDARuntimeKernels.cu
-        src/backend/cuda/ArithmeticKernels.cu
+        src/backend/cuda/BinaryAddKernels.cu
+        src/backend/cuda/BinarySubKernels.cu
+        src/backend/cuda/BinaryMulKernels.cu
+        src/backend/cuda/BinaryDivKernels.cu
+        src/backend/cuda/BinaryAddcKernels.cu
         src/backend/cuda/CopyKernels.cu
         src/backend/cuda/HalfGemmKernels.cu
         src/backend/cuda/Cross.cu
