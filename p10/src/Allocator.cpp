@@ -4,12 +4,13 @@
 #include "Profiler.h"
 #include <array>
 #include <atomic>
-#include <memory>
-#include <mutex>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <unordered_map>
-#include <vector>
 
 #ifdef USE_CUDA
 #include "CUDARuntime.h"
@@ -29,23 +30,84 @@
 #include <malloc.h>
 #endif
 
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace tensorplay {
 
 namespace {
 
-// Portable aligned allocation
-void* alloc_aligned(size_t nbytes, size_t alignment = 64) {
-    if (nbytes == 0) return nullptr;
-#ifdef _WIN32
-    return _aligned_malloc(nbytes, alignment);
-#else
-    void* ptr = nullptr;
-    if (posix_memalign(&ptr, alignment, nbytes) != 0) return nullptr;
-    return ptr;
-#endif
+constexpr size_t kCPUAlignment = 64;
+constexpr size_t kCPUPageSize = 4096;
+constexpr size_t kAllocThresholdTHP = static_cast<size_t>(2) * 1024 * 1024;
+
+#if defined(__linux__) && !defined(__ANDROID__)
+bool is_thp_alloc_enabled() {
+    static bool value = [] {
+        const char* env = std::getenv("THP_MEM_ALLOC_ENABLE");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    return value;
 }
 
-void free_aligned(void* data) {
+bool is_thp_alloc(size_t nbytes) {
+    return is_thp_alloc_enabled() && nbytes >= kAllocThresholdTHP;
+}
+
+size_t compute_cpu_alignment(size_t nbytes) {
+    static const long pagesize = sysconf(_SC_PAGESIZE);
+    const size_t thp_alignment =
+        pagesize > 0 ? static_cast<size_t>(pagesize) : kCPUPageSize;
+    return is_thp_alloc(nbytes) ? thp_alignment : kCPUAlignment;
+}
+#else
+constexpr size_t compute_cpu_alignment(size_t /*nbytes*/) {
+    return kCPUAlignment;
+}
+
+constexpr bool is_thp_alloc(size_t /*nbytes*/) {
+    return false;
+}
+#endif
+
+void* alloc_cpu(size_t nbytes) {
+    if (nbytes == 0) {
+        return nullptr;
+    }
+    if (static_cast<ptrdiff_t>(nbytes) < 0) {
+        TP_THROW(RuntimeError,
+                 "DefaultCPUAllocator: negative allocation size requested: " +
+                     std::to_string(nbytes));
+    }
+
+    void* data = nullptr;
+#ifdef _WIN32
+    data = _aligned_malloc(nbytes, kCPUAlignment);
+    if (!data) {
+        TP_THROW(RuntimeError,
+                 "DefaultCPUAllocator: not enough memory: tried to allocate " +
+                     std::to_string(nbytes) + " bytes.");
+    }
+#else
+    const int err = posix_memalign(&data, compute_cpu_alignment(nbytes), nbytes);
+    if (err != 0 || !data) {
+        TP_THROW(RuntimeError,
+                 "DefaultCPUAllocator: can't allocate memory: tried to allocate " +
+                     std::to_string(nbytes) + " bytes (errno " +
+                     std::to_string(err) + ").");
+    }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (is_thp_alloc(nbytes)) {
+        (void)madvise(data, nbytes, MADV_HUGEPAGE);
+    }
+#endif
+#endif
+    return data;
+}
+
+void free_cpu(void* data) {
     if (!data) return;
 #ifdef _WIN32
     _aligned_free(data);
@@ -54,83 +116,75 @@ void free_aligned(void* data) {
 #endif
 }
 
-// Caching Allocator
-class CachingAllocator : public Allocator {
-    // Header structure
-    struct Header {
-        size_t size; // Total allocated size (including header)
-    };
-    static constexpr size_t HEADER_SIZE = 64; // Keep 64-byte alignment
-
-    mutable std::mutex mutex_;
-    mutable std::unordered_map<size_t, std::vector<void*>> free_blocks_;
+// Tracks exact byte counts for active CPU allocations only while memory
+// profiling is enabled. On the common path (profiling off, zero tracked
+// entries), allocate/free avoid mutex acquisition and map lookups completely.
+class ProfiledCPUMemoryTracker {
+    std::mutex mutex_;
+    std::unordered_map<void*, size_t> size_table_;
+    std::atomic<size_t> tracked_count_{0};
 
 public:
-    static CachingAllocator* instance() {
-        static CachingAllocator* inst = new CachingAllocator();
+    static ProfiledCPUMemoryTracker& instance() {
+        static ProfiledCPUMemoryTracker* tracker = new ProfiledCPUMemoryTracker();
+        return *tracker;
+    }
+
+    void record_alloc(void* ptr, size_t nbytes) {
+        if (!ptr || nbytes == 0) return;
+        if (!prof::g_mem_capture.load(std::memory_order_acquire)) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_table_[ptr] = nbytes;
+            tracked_count_.fetch_add(1, std::memory_order_release);
+        }
+        prof::mem_record_alloc(ptr, static_cast<int64_t>(nbytes),
+                               /*cuda=*/false, /*device=*/-1, /*stream=*/-1);
+    }
+
+    void record_free(void* ptr) {
+        if (!ptr) return;
+        if (tracked_count_.load(std::memory_order_acquire) == 0) return;
+        size_t nbytes = 0;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = size_table_.find(ptr);
+            if (it != size_table_.end()) {
+                nbytes = it->second;
+                size_table_.erase(it);
+                tracked_count_.fetch_sub(1, std::memory_order_release);
+                found = true;
+            }
+        }
+        if (found && prof::g_mem_capture.load(std::memory_order_acquire)) {
+            prof::mem_record_free(ptr, static_cast<int64_t>(nbytes),
+                                  /*cuda=*/false, /*device=*/-1, /*stream=*/-1);
+        }
+    }
+};
+
+// Default CPU allocator delegating directly to the system aligned allocator.
+// Freed blocks are returned immediately so dynamic shapes do not accumulate
+// unbounded resident memory and multi-threaded workloads do not contend on a
+// global free-list mutex.
+class DefaultCPUAllocator final : public Allocator {
+public:
+    static DefaultCPUAllocator* instance() {
+        static DefaultCPUAllocator* inst = new DefaultCPUAllocator();
         return inst;
     }
 
-    static void deleter(void* ptr) {
+    static void report_and_delete(void* ptr) {
         if (!ptr) return;
-        // Pointer points to data, header is before it
-        char* raw_ptr = static_cast<char*>(ptr) - HEADER_SIZE;
-        Header* header = reinterpret_cast<Header*>(raw_ptr);
-        size_t size = header->size;
-
-        // Allocator-level memory capture (profile_memory sessions).  The
-        // requested size is not recoverable after 64-byte bucket rounding,
-        // so frees report the block's rounded size -- consistent with the
-        // alloc side, which also records the rounded size.
-        prof::mem_record_free(ptr, static_cast<int64_t>(size - HEADER_SIZE),
-                              /*cuda=*/false, /*device=*/-1, /*stream=*/-1);
-        instance()->free(raw_ptr, size);
-    }
-
-    void free(void* ptr, size_t size) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        free_blocks_[size].push_back(ptr);
+        ProfiledCPUMemoryTracker::instance().record_free(ptr);
+        free_cpu(ptr);
     }
 
     DataPtr allocate(size_t nbytes) const override {
-        // Calculate total size: nbytes + header, aligned to 64 bytes
-        // We want the *data* to be aligned to 64.
-        // If we allocate X, and return X+64, X+64 is aligned if X is aligned to 64.
-        
-        size_t total_size = nbytes + HEADER_SIZE;
-        // Normalize size to reduce fragmentation (buckets of 64 bytes)
-        total_size = (total_size + 63) & ~63;
-
-        void* ptr = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            auto it = free_blocks_.find(total_size);
-            if (it != free_blocks_.end() && !it->second.empty()) {
-                ptr = it->second.back();
-                it->second.pop_back();
-            }
-        }
-
-        if (!ptr) {
-            ptr = alloc_aligned(total_size);
-        }
-        
-        if (!ptr) TP_THROW(RuntimeError, "Out of memory");
-
-        // Setup header
-        Header* header = reinterpret_cast<Header*>(ptr);
-        header->size = total_size;
-
-        // Return data pointer
-        void* data_ptr = static_cast<char*>(ptr) + HEADER_SIZE;
-
-        // Allocator-level memory capture (profile_memory sessions); reports
-        // the bucket-rounded block so alloc/free bytes stay consistent.
-        prof::mem_record_alloc(data_ptr,
-                               static_cast<int64_t>(total_size - HEADER_SIZE),
-                               /*cuda=*/false, /*device=*/-1, /*stream=*/-1);
-
-        return DataPtr(data_ptr, deleter, Device(DeviceType::CPU));
+        void* data = alloc_cpu(nbytes);
+        ProfiledCPUMemoryTracker::instance().record_alloc(data, nbytes);
+        return DataPtr(data, data, &report_and_delete, Device(DeviceType::CPU));
     }
 };
 
@@ -156,7 +210,7 @@ Allocator* getMetaAllocator() {
 }
 
 Allocator* getCPUAllocator() {
-    return CachingAllocator::instance();
+    return DefaultCPUAllocator::instance();
 }
 
 void copyAllocationBytes(void* destination, const Device& destination_device,
