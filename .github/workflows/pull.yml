@@ -55,7 +55,7 @@ jobs:
         {"name":"compiler-guards","test_files":"test/stax/test_guards.py test/stax/test_compiler_backends.py test/stax/test_codecache.py"},
         {"name":"frontend-coverage","test_files":"test/ao/test_ao_completeness.py test/audio/test_datasets.py test/distributed/test_fsdp_e2e.py test/distributed/test_rdzv_probe_retry.py"},
         {"name":"tensor-core","test_files":"test/test_tensor_creation_ops.py test/test_type_promotion.py test/test_indexing_ops.py test/test_complex_ops.py test/test_view_ops.py test/test_random_reproducibility.py test/distributions/test_distribution_semantics.py test/test_inplace_ops.py test/test_from_file.py test/test_legacy_linalg.py test/test_sgn.py test/test_meta_device.py test/test_unique_dim.py"},
-        {"name":"special-functions","test_files":"test/test_special_native.py test/test_special_bessel_airy.py test/test_special_out_destination_native.py test/test_incomplete_gamma.py"},
+        {"name":"special-functions","test_files":"test/test_special_native.py test/test_special_bessel_airy.py test/test_special_out_destination_native.py test/test_incomplete_gamma.py test/test_special_polynomials.py"},
         {"name":"module-contracts","test_files":"test/test_module_contracts.py test/test_optimizer_contracts.py"},
         {"name":"ops-basic","test_files":"test/test_ops.py test/test_pointwise.py"}]
     secrets: inherit
