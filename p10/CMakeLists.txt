@@ -283,7 +283,8 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/UnaryErfSqrtKernels.cu
         src/backend/cuda/UnaryCircularKernels.cu
         src/backend/cuda/UnaryCircularInverseKernels.cu
-        src/backend/cuda/UnaryHyperbolicKernels.cu
+        src/backend/cuda/UnaryHyperbolicForwardKernels.cu
+        src/backend/cuda/UnaryHyperbolicInverseKernels.cu
         src/backend/cuda/ActivationBackwardPointwiseKernels.cu
         src/backend/cuda/ActivationSmoothForwardKernels.cu
         src/backend/cuda/ActivationThresholdForwardKernels.cu
