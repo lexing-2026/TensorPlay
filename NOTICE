@@ -1,0 +1,206 @@
+TensorPlay NOTICE
+=================
+
+TensorPlay is licensed under the Apache License, Version 2.0, at LICENSE.
+It incorporates code adapted from several open-source projects and builds
+against additional vendored dependencies. Their copyright holders and
+licenses are acknowledged below.
+
+Apache License 2.0 Section 4(d) requires derivative distributions to
+carry this attribution information.
+
+Adapted code
+------------
+
+The following files contain code adapted from the named projects:
+
+* tensorplay/autograd/anomaly_mode.py
+* tensorplay/autograd/forward_ad.py
+* tensorplay/autograd/functional.py
+* tensorplay/autograd/grad_mode.py
+* tensorplay/autograd/gradcheck.py
+* tensorplay/autograd/profiler_legacy.py
+* tensorplay/autograd/profiler_util.py
+  -- adapted from PyTorch (BSD-3-Clause)
+
+* tpx/src/Engine.cpp (GraphTask::init_to_execute)
+* p10/include/MT19937RNGEngine.h
+* p10/src/backend/cuda/transformers/flash/philox.cuh
+* p10/src/backend/cuda/StatelessPhilox4x32.cuh
+  -- adapted from PyTorch / flash-attention (BSD-3-Clause)
+
+* p10/include/SpecialMath.h
+  -- rational approximations derived from the Cephes Math Library,
+     Copyright (c) 2018 Steven Moshier (BSD-3-Clause)
+
+* p10/include/pocketfft_hdronly.h
+  -- Copyright (C) 2010-2024 Max-Planck-Society; Copyright (C) 2019-2020
+     Peter Bell; Copyright (C) 2003, 2007-14 Matteo Frigo (BSD-3-Clause)
+
+* p10/include/avx_mathfun.h
+  -- Based on "sse_mathfun.h" by Julien Pommier; Copyright (C) 2012
+     Giovanni Garberoglio, LISC, FBK and University of Trento (zlib)
+
+* p10/src/backend/mps/kernels/PrefillAttention.h
+* p10/src/backend/mps/kernels/DecodeAttention.h
+  -- Adapted from kernels-community/metal-flash-sdpa, itself adapted
+     from MLX (Apache-2.0)
+
+PyTorch attribution (BSD-3-Clause)
+----------------------------------
+
+Copyright (c) 2016-     Facebook, Inc            (Adam Paszke)
+Copyright (c) 2014-     Facebook, Inc            (Soumith Chintala)
+Copyright (c) 2011-2014 Idiap Research Institute (Ronan Collobert)
+Copyright (c) 2012-2014 Deepmind Technologies    (Koray Kavukcuoglu)
+Copyright (c) 2011-2012 NEC Laboratories America (Koray Kavukcuoglu)
+Copyright (c) 2011-2013 NYU                      (Clement Farabet)
+Copyright (c) 2006-2010 NEC Laboratories America (Ronan Collobert, Leon Bottou, Iain Melvin, Jason Weston)
+Copyright (c) 2006      Idiap Research Institute (Samy Bengio)
+Copyright (c) 2001-2004 Idiap Research Institute (Ronan Collobert, Samy Bengio, Johnny Mariethoz)
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from this
+   software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+Cephes Math Library attribution (BSD-3-Clause)
+----------------------------------------------
+
+Copyright (c) 2018 Steven Moshier
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from this
+   software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL STEVEN MOSHIER BE LIABLE FOR ANY DIRECT,
+INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+pocketfft attribution (BSD-3-Clause)
+------------------------------------
+
+Copyright (C) 2010-2024 Max-Planck-Society
+Copyright (C) 2019-2020 Peter Bell
+Copyright (C) 2003, 2007-14 Matteo Frigo
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from this
+   software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+avx_mathfun attribution (zlib)
+------------------------------
+
+Based on "sse_mathfun.h", by Julien Pommier
+http://gruntthepeon.free.fr/ssemath/
+
+Copyright (C) 2012 Giovanni Garberoglio
+Interdisciplinary Laboratory for Computational Science (LISC)
+Fondazione Bruno Kessler and University of Trento
+via Sommarive, 18
+I-38123 Trento (Italy)
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+metal-flash-sdpa / MLX attribution (Apache-2.0)
+----------------------------------------------
+
+TensorPlay's Metal attention kernels are adapted from
+kernels-community/metal-flash-sdpa, which is itself adapted from MLX.
+MLX is distributed under the Apache License, Version 2.0; its full text
+is at https://github.com/ml-explore/mlx/blob/main/LICENSE.
+
+Vendored third-party dependencies
+---------------------------------
+
+The following libraries live under third_party/ as git submodules, are
+built as part of the optional build flag surface, and carry their own
+licenses inside their directories:
+
+* Sleef            -- Boost Software License 1.0
+* NNPACK           -- BSD-3-Clause (Facebook / Georgia Tech)
+* cpuinfo          -- BSD-3-Clause (Google / Georgia Tech)
+* FP16             -- MIT
+* FXdiv            -- MIT
+* psimd            -- MIT
+* gloo             -- BSD-2-Clause (Facebook)
+* tensorpipe       -- BSD-2-Clause (Facebook)
+* cutlass          -- BSD-3-Clause (NVIDIA)
+* flash-attention  -- BSD-3-Clause (Dao-AILab)
+* cudnn_frontend   -- Apache-2.0 (NVIDIA)
+* vulkan-headers   -- MIT (KhronosGroup)
+* vulkan-memory-allocator -- MIT (AMD)
+* oneDNN           -- Apache-2.0 (optional build: USE_ONEDNN)
+
+These components are distributed as submodule links with their own
+licenses intact; their contents are not part of the TensorPlay codebase.
