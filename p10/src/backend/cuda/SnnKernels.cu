@@ -6,7 +6,6 @@
 // and the backward computes all four input gradients in a single pass using
 // the selected surrogate gradient.
 
-#include "OpsPointwiseCommon.cuh"
 #include "Tensor.h"
 #include "Dispatcher.h"
 #include "Scalar.h"
@@ -31,6 +30,16 @@ namespace cuda {
 namespace ops = tensorplay::tpx::ops;
 
 namespace {
+
+constexpr int kThreads = 256;
+
+#define CUDA_CHECK(condition) \
+  do { \
+    cudaError_t error = condition; \
+    if (error != cudaSuccess) { \
+      TP_THROW(RuntimeError, std::string("CUDA Error: ") + cudaGetErrorString(error)); \
+    } \
+  } while (0)
 
 template <typename T>
 using snn_compute_t = std::conditional_t<std::is_same_v<T, double>, double, float>;
