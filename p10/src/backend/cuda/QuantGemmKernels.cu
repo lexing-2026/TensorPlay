@@ -10,6 +10,8 @@
 #include <cuda_bf16.h>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -482,11 +484,9 @@ constexpr __host__ __device__ bool isPowerOf2(T v) {
 }
 
 // The tinygemm schedule below and the direct tensor-core GEMM further down are
-// written in one vendor's matrix and copy instructions (mma.sync, cp.async,
-// ldmatrix, lop3), which the AMD toolchain does not have.  Neither is reached
-// on any lane -- the tinygemm launcher has no caller and the direct path is
-// switched off in _weight_int4pack_mm_cuda -- so the AMD lane compiles both
-// out, as it does the toolchain-specific attention schedules.
+// written in CUDA-specific matrix and copy instructions (mma.sync, cp.async,
+// lop3), which the ROCm toolchain does not have, so ROCm builds compile them
+// out and use the dequantize + BLAS path.
 #if !defined(USE_ROCM)
 
 // Converts eight int4 nibbles held in one uint32 into four bf16x2 values
@@ -524,13 +524,46 @@ __device__ inline bf16x2x4 convert_i4x8_to_bf16x2x4(uint32_t source) {
   return result;
 }
 
+struct __align__(16) fp16x2x4_u32 { uint32_t vals[4]; };
+
+__device__ inline fp16x2x4_u32 convert_i4x8_to_fp16x2x4(uint32_t source) {
+  fp16x2x4_u32 result;
+  constexpr int kElements = 8;
+  uint32_t* h = result.vals;
+  uint32_t const source_i4s = source;
+  static constexpr uint32_t immLut = (0xf0 & 0xcc) | 0xaa;
+  static constexpr uint32_t MASK = 0x000f000f;
+  static constexpr uint32_t I4s_TO_FP16s_MAGIC_NUM = 0x64006400;
+
+  uint32_t i4s = source_i4s;
+  asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n"
+               : "=r"(h[0])
+               : "r"(i4s), "n"(MASK), "n"(I4s_TO_FP16s_MAGIC_NUM), "n"(immLut));
+#pragma unroll
+  for (int ii = 1; ii < kElements / 2; ++ii) {
+    i4s >>= 4;
+    asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n"
+                 : "=r"(h[ii])
+                 : "r"(i4s), "n"(MASK), "n"(I4s_TO_FP16s_MAGIC_NUM), "n"(immLut));
+  }
+  const __half2 one = __half2half2(__float2half(1.0f));
+  const __half2 bias = __half2half2(__float2half(-1032.0f));
+#pragma unroll
+  for (int ii = 0; ii < kElements / 2; ++ii) {
+    __half2 vv = *reinterpret_cast<__half2*>(&h[ii]);
+    vv = __hfma2(vv, one, bias);
+    h[ii] = *reinterpret_cast<uint32_t*>(&vv);
+  }
+  return result;
+}
+
 enum class KReductionType {
   None,
 };
 
 // Loads the A matrix in 16-bit standard m x k row-major layout and stores
 // the C matrix in 16-bit standard m x n row-major layout.
-template <KReductionType ReduceType>
+template <typename T, KReductionType ReduceType>
 struct ALayout_RM {
   static constexpr int32_t kMTileSize = 16;
   static constexpr int32_t kNTileSize = 8;
@@ -543,9 +576,10 @@ struct ALayout_RM {
                               bf16x2x4_u32 out[KTilesToLoad]) {
     const auto mLane = mTile * kMTileSize + (laneId / 4);
     const auto kLane = kTileStart * kKTileSize + (laneId % 4) * 2;
-    auto aPtr = reinterpret_cast<const __nv_bfloat16*>(A) + mLane * k + kLane;
+    auto aPtr = reinterpret_cast<const uint16_t*>(A) +
+                static_cast<int64_t>(mLane) * k + kLane;
     bool m0InBounds = mLane < m;
-    auto aPtrPlus8Rows = aPtr + 8 * k;
+    auto aPtrPlus8Rows = aPtr + static_cast<int64_t>(8) * k;
     bool m1InBounds = (mLane + 8) < m;
 #pragma unroll
     for (int i = 0; i < KTilesToLoad; ++i) {
@@ -574,19 +608,34 @@ struct ALayout_RM {
     static_assert(ReduceType == KReductionType::None);
     const int outRow = mTile * kMTileSize + (laneId / 4);
     const int outCol = nTile * kNTileSize + (laneId % 4) * 2;
-    auto cPtr = reinterpret_cast<__nv_bfloat16*>(C) + outRow * n + outCol;
-    auto v01 = __float22bfloat162_rn(float2{out.x, out.y});
-    auto v23 = __float22bfloat162_rn(float2{out.z, out.w});
-    if (outRow < m) {
-      *reinterpret_cast<__nv_bfloat162*>(cPtr) = v01;
-    }
-    if (outRow + 8 < m) {
-      *reinterpret_cast<__nv_bfloat162*>(cPtr + 8 * n) = v23;
+    if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
+      auto cPtr = reinterpret_cast<__nv_bfloat16*>(C) +
+                  static_cast<int64_t>(outRow) * n + outCol;
+      auto v01 = __float22bfloat162_rn(float2{out.x, out.y});
+      auto v23 = __float22bfloat162_rn(float2{out.z, out.w});
+      if (outRow < m) {
+        *reinterpret_cast<__nv_bfloat162*>(cPtr) = v01;
+      }
+      if (outRow + 8 < m) {
+        *reinterpret_cast<__nv_bfloat162*>(cPtr + static_cast<int64_t>(8) * n) =
+            v23;
+      }
+    } else {
+      auto cPtr = reinterpret_cast<__half*>(C) +
+                  static_cast<int64_t>(outRow) * n + outCol;
+      auto v01 = __float22half2_rn(float2{out.x, out.y});
+      auto v23 = __float22half2_rn(float2{out.z, out.w});
+      if (outRow < m) {
+        *reinterpret_cast<__half2*>(cPtr) = v01;
+      }
+      if (outRow + 8 < m) {
+        *reinterpret_cast<__half2*>(cPtr + static_cast<int64_t>(8) * n) = v23;
+      }
     }
   }
 };
 
-template <int InnerKTiles, int QGroupSize>
+template <typename T, int InnerKTiles, int QGroupSize>
 struct BLayout_TC_int4 {
   static constexpr int32_t kInnerKTiles = InnerKTiles;
   static constexpr int32_t kMTileSize = 16;
@@ -602,8 +651,9 @@ struct BLayout_TC_int4 {
                               bf16x2x4_u32 out[KTilesToLoad / InnerKTiles]
                                               [InnerKTiles / 2]) {
     auto bPtr = reinterpret_cast<const int32_t*>(B) +
-        (((nTile * (kTiles / InnerKTiles) + (kTileStart / InnerKTiles)) *
-          kWarpSize) +
+        (static_cast<int64_t>(nTile * (kTiles / InnerKTiles) +
+                              (kTileStart / InnerKTiles)) *
+             kWarpSize +
          laneId) *
             (InnerKTiles / 2);
 
@@ -636,54 +686,91 @@ struct BLayout_TC_int4 {
                                     ? 1
                                     : (KTilesToLoad / kKTilesPerQGroup);
 
-    __nv_bfloat162 qScaleAndZero[kNumQGroups];
-    {
-      int32_t laneN = nTile * kNTileSize + (laneId / 4);
-      int32_t groupStart = (kTileStart * kKTileSize) / QGroupSize;
-      int32_t nFull = nTiles * kNTileSize;
-      auto qInfoPtr = reinterpret_cast<const __nv_bfloat16*>(quantizationInfo) +
-          (groupStart * nFull + laneN) * 2;
+    int32_t laneN = nTile * kNTileSize + (laneId / 4);
+    int32_t groupStart = (kTileStart * kKTileSize) / QGroupSize;
+    int32_t nFull = nTiles * kNTileSize;
+
+    if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
+      __nv_bfloat162 qScaleAndZero[kNumQGroups];
+      auto qInfoPtr =
+          reinterpret_cast<const __nv_bfloat16*>(quantizationInfo) +
+          (static_cast<int64_t>(groupStart) * nFull + laneN) * 2;
 #pragma unroll
       for (int i = 0; i < kNumQGroups; ++i) {
-        qScaleAndZero[i] =
-            *reinterpret_cast<const __nv_bfloat162*>(qInfoPtr + i * nFull * 2);
+        qScaleAndZero[i] = *reinterpret_cast<const __nv_bfloat162*>(
+            qInfoPtr + static_cast<int64_t>(i) * nFull * 2);
       }
-    }
 
-    __nv_bfloat162 qScale[kNumQGroups];
-    __nv_bfloat162 qZero[kNumQGroups];
+      __nv_bfloat162 qScale[kNumQGroups];
+      __nv_bfloat162 qZero[kNumQGroups];
 #pragma unroll
-    for (int i = 0; i < kNumQGroups; ++i) {
-      qScale[i] = __bfloat162bfloat162(qScaleAndZero[i].x);
-      qZero[i] = __bfloat162bfloat162(qScaleAndZero[i].y);
-    }
+      for (int i = 0; i < kNumQGroups; ++i) {
+        qScale[i] = __bfloat162bfloat162(qScaleAndZero[i].x);
+        qZero[i] = __bfloat162bfloat162(qScaleAndZero[i].y);
+      }
 
 #pragma unroll
-    for (int i = 0; i < KTilesToLoad / InnerKTiles; ++i) {
+      for (int i = 0; i < KTilesToLoad / InnerKTiles; ++i) {
 #pragma unroll
-      for (int j = 0; j < InnerKTiles / 2; ++j) {
-        bf16x2x4 v = convert_i4x8_to_bf16x2x4(b_int4[i][j]);
-        int curKTile = i * InnerKTiles + j * 2;
-        int curQGroup = (curKTile * kKTileSize) / QGroupSize;
+        for (int j = 0; j < InnerKTiles / 2; ++j) {
+          bf16x2x4 v = convert_i4x8_to_bf16x2x4(b_int4[i][j]);
+          int curKTile = i * InnerKTiles + j * 2;
+          int curQGroup = (curKTile * kKTileSize) / QGroupSize;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          v.vals[k] = __hfma2(v.vals[k], qScale[curQGroup], qZero[curQGroup]);
+          for (int kk = 0; kk < 4; ++kk) {
+            v.vals[kk] =
+                __hfma2(v.vals[kk], qScale[curQGroup], qZero[curQGroup]);
+          }
+          static_assert(sizeof(bf16x2x4) == sizeof(out[0][0]));
+          memcpy(&out[i][j], &v, sizeof(bf16x2x4_u32));
         }
-        static_assert(sizeof(bf16x2x4) == sizeof(out[0][0]));
-        memcpy(&out[i][j], &v, sizeof(bf16x2x4_u32));
+      }
+    } else {
+      __half2 qScaleAndZero[kNumQGroups];
+      auto qInfoPtr = reinterpret_cast<const __half*>(quantizationInfo) +
+                      (static_cast<int64_t>(groupStart) * nFull + laneN) * 2;
+#pragma unroll
+      for (int i = 0; i < kNumQGroups; ++i) {
+        qScaleAndZero[i] = *reinterpret_cast<const __half2*>(
+            qInfoPtr + static_cast<int64_t>(i) * nFull * 2);
+      }
+
+      __half2 qScale[kNumQGroups];
+      __half2 qZero[kNumQGroups];
+#pragma unroll
+      for (int i = 0; i < kNumQGroups; ++i) {
+        qScale[i] = __half2half2(qScaleAndZero[i].x);
+        qZero[i] = __half2half2(qScaleAndZero[i].y);
+      }
+
+#pragma unroll
+      for (int i = 0; i < KTilesToLoad / InnerKTiles; ++i) {
+#pragma unroll
+        for (int j = 0; j < InnerKTiles / 2; ++j) {
+          fp16x2x4_u32 v = convert_i4x8_to_fp16x2x4(b_int4[i][j]);
+          int curKTile = i * InnerKTiles + j * 2;
+          int curQGroup = (curKTile * kKTileSize) / QGroupSize;
+#pragma unroll
+          for (int kk = 0; kk < 4; ++kk) {
+            __half2 vv = *reinterpret_cast<__half2*>(&v.vals[kk]);
+            vv = __hfma2(vv, qScale[curQGroup], qZero[curQGroup]);
+            out[i][j].vals[kk] = *reinterpret_cast<uint32_t*>(&vv);
+          }
+        }
       }
     }
   }
 };
 
-template <typename ALayout, typename BLayout, typename CLayout, int Warps,
-          int KTilesPerIteration>
+template <typename T, typename ALayout, typename BLayout, typename CLayout,
+          int Warps, int KTilesPerIteration>
 __global__ __launch_bounds__(Warps* kWarpSize)
     void tinygemm_m16n8k16_chunk_kernel(
         const void* const __restrict__ A, const void* const __restrict__ B,
         const void* const __restrict__ B_quantizationInfo,
         void* __restrict__ C, int32_t m, int32_t n, int32_t k, int32_t mTiles,
         int32_t nTiles, int32_t kTiles) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
   constexpr int32_t kMTileSize = 16;
   constexpr int32_t kNTileSize = 8;
   constexpr int32_t kKTileSize = 16;
@@ -708,6 +795,25 @@ __global__ __launch_bounds__(Warps* kWarpSize)
   int32_t nTile = blockIdx.y;
   float4 c{0.0f, 0.0f, 0.0f, 0.0f};
 
+  auto run_mma = [](float4& dst, const uint32_t a_vals[4], uint32_t b0,
+                    uint32_t b1) {
+    if constexpr (std::is_same_v<T, tensorplay::BFloat16>) {
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+          : "=f"(dst.x), "=f"(dst.y), "=f"(dst.z), "=f"(dst.w)
+          : "r"(a_vals[0]), "r"(a_vals[1]), "r"(a_vals[2]), "r"(a_vals[3]),
+            "r"(b0), "r"(b1), "f"(dst.x), "f"(dst.y), "f"(dst.z), "f"(dst.w));
+    } else {
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+          : "=f"(dst.x), "=f"(dst.y), "=f"(dst.z), "=f"(dst.w)
+          : "r"(a_vals[0]), "r"(a_vals[1]), "r"(a_vals[2]), "r"(a_vals[3]),
+            "r"(b0), "r"(b1), "f"(dst.x), "f"(dst.y), "f"(dst.z), "f"(dst.w));
+    }
+  };
+
   auto kTilesLimit = roundDown(kTiles, KTilesPerIteration);
   for (int32_t kTileBase = (blockIdx.x * Warps + warpId) * KTilesPerIteration;
        kTileBase < kTilesLimit; kTileBase += Warps * KTilesPerIteration) {
@@ -726,31 +832,21 @@ __global__ __launch_bounds__(Warps* kWarpSize)
       for (int j = 0; j < kInnerKTiles / 2; ++j) {
         float4 cTmp[2];
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          cTmp[k] = float4{0.0f, 0.0f, 0.0f, 0.0f};
+        for (int kk = 0; kk < 2; ++kk) {
+          cTmp[kk] = float4{0.0f, 0.0f, 0.0f, 0.0f};
         }
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          asm volatile(
-              "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-              "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
-              : "=f"(cTmp[k].x), "=f"(cTmp[k].y), "=f"(cTmp[k].z),
-                "=f"(cTmp[k].w)
-              : "r"(a[i * kInnerKTiles + j * 2 + k].vals[0]),
-                "r"(a[i * kInnerKTiles + j * 2 + k].vals[1]),
-                "r"(a[i * kInnerKTiles + j * 2 + k].vals[2]),
-                "r"(a[i * kInnerKTiles + j * 2 + k].vals[3]),
-                "r"(b[i][(j * 2 + k) / 2].vals[((j * 2 + k) % 2) * 2 + 0]),
-                "r"(b[i][(j * 2 + k) / 2].vals[((j * 2 + k) % 2) * 2 + 1]),
-                "f"(cTmp[k].x), "f"(cTmp[k].y), "f"(cTmp[k].z),
-                "f"(cTmp[k].w));
+        for (int kk = 0; kk < 2; ++kk) {
+          run_mma(cTmp[kk], a[i * kInnerKTiles + j * 2 + kk].vals,
+                  b[i][(j * 2 + kk) / 2].vals[((j * 2 + kk) % 2) * 2 + 0],
+                  b[i][(j * 2 + kk) / 2].vals[((j * 2 + kk) % 2) * 2 + 1]);
         }
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-          c.x += cTmp[k].x;
-          c.y += cTmp[k].y;
-          c.z += cTmp[k].z;
-          c.w += cTmp[k].w;
+        for (int kk = 0; kk < 2; ++kk) {
+          c.x += cTmp[kk].x;
+          c.y += cTmp[kk].y;
+          c.z += cTmp[kk].z;
+          c.w += cTmp[kk].w;
         }
       }
     }
@@ -770,29 +866,21 @@ __global__ __launch_bounds__(Warps* kWarpSize)
     for (int j = 0; j < kInnerKTiles / 2; ++j) {
       float4 cTmp[2];
 #pragma unroll
-      for (int k = 0; k < 2; ++k) {
-        cTmp[k] = float4{0.0f, 0.0f, 0.0f, 0.0f};
+      for (int kk = 0; kk < 2; ++kk) {
+        cTmp[kk] = float4{0.0f, 0.0f, 0.0f, 0.0f};
       }
 #pragma unroll
-      for (int k = 0; k < 2; ++k) {
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
-            : "=f"(cTmp[k].x), "=f"(cTmp[k].y), "=f"(cTmp[k].z),
-              "=f"(cTmp[k].w)
-            : "r"(a[j * 2 + k].vals[0]), "r"(a[j * 2 + k].vals[1]),
-              "r"(a[j * 2 + k].vals[2]), "r"(a[j * 2 + k].vals[3]),
-              "r"(b[0][(j * 2 + k) / 2].vals[((j * 2 + k) % 2) * 2 + 0]),
-              "r"(b[0][(j * 2 + k) / 2].vals[((j * 2 + k) % 2) * 2 + 1]),
-              "f"(cTmp[k].x), "f"(cTmp[k].y), "f"(cTmp[k].z),
-              "f"(cTmp[k].w));
+      for (int kk = 0; kk < 2; ++kk) {
+        run_mma(cTmp[kk], a[j * 2 + kk].vals,
+                b[0][(j * 2 + kk) / 2].vals[((j * 2 + kk) % 2) * 2 + 0],
+                b[0][(j * 2 + kk) / 2].vals[((j * 2 + kk) % 2) * 2 + 1]);
       }
 #pragma unroll
-      for (int k = 0; k < 2; ++k) {
-        c.x += cTmp[k].x;
-        c.y += cTmp[k].y;
-        c.z += cTmp[k].z;
-        c.w += cTmp[k].w;
+      for (int kk = 0; kk < 2; ++kk) {
+        c.x += cTmp[kk].x;
+        c.y += cTmp[kk].y;
+        c.z += cTmp[kk].z;
+        c.w += cTmp[kk].w;
       }
     }
   }
@@ -811,10 +899,11 @@ __global__ __launch_bounds__(Warps* kWarpSize)
     }
     CLayout::store(C, m, n, mTiles, mTile, nTiles / 2, nTile, laneId, sum_f32);
   }
+#endif
 }
 
-template <typename ALayout, typename BLayout, typename CLayout, int Warps,
-          int KTilesPerWarp>
+template <typename T, typename ALayout, typename BLayout, typename CLayout,
+          int Warps, int KTilesPerWarp>
 void launch_tinygemm_kernel(const Tensor& A, const Tensor& B,
                             const Tensor& qScaleAndZeros, Tensor& C_final,
                             int32_t mTiles, int32_t nTiles, int32_t kTiles,
@@ -823,12 +912,68 @@ void launch_tinygemm_kernel(const Tensor& A, const Tensor& B,
   int32_t postKernelKTiles = 1;
   auto grid = dim3(postKernelKTiles, nTiles, mTiles);
   auto block = dim3(kWarpSize, Warps);
-  auto func = tinygemm_m16n8k16_chunk_kernel<ALayout, BLayout, CLayout, Warps,
-                                             KTilesPerWarp>;
+  auto func = tinygemm_m16n8k16_chunk_kernel<T, ALayout, BLayout, CLayout,
+                                             Warps, KTilesPerWarp>;
   func<<<grid, block, 0, stream>>>(
       A.data_ptr(), B.data_ptr(), qScaleAndZeros.data_ptr(), C_final.data_ptr(),
       m, n, k, mTiles, nTiles, kTiles);
   checkCuda(cudaGetLastError(), "int4 tinygemm kernel");
+}
+
+template <typename T>
+void dispatch_tinygemm_int4(const Tensor& A, const Tensor& B,
+                            const Tensor& qScaleAndZeros, Tensor& C_final,
+                            int64_t inner, int64_t q_group_size,
+                            int32_t mTiles, int32_t nTiles, int32_t kTiles,
+                            int32_t m, int32_t n, int32_t k,
+                            cudaStream_t stream) {
+#define TP_RUN_TINYGEMM(WARPS, K_TILES_PER_WARP, Q_GROUP_SIZE)               \
+  do {                                                                        \
+    using ACLayout = ALayout_RM<T, KReductionType::None>;                     \
+    switch (inner) {                                                          \
+      case 2:                                                                 \
+        launch_tinygemm_kernel<T, ACLayout,                                   \
+                               BLayout_TC_int4<T, 2, Q_GROUP_SIZE>,           \
+                               ACLayout, WARPS, K_TILES_PER_WARP>(            \
+            A, B, qScaleAndZeros, C_final, mTiles, nTiles, kTiles, m, n, k,  \
+            stream);                                                          \
+        break;                                                                \
+      case 4:                                                                 \
+        launch_tinygemm_kernel<T, ACLayout,                                   \
+                               BLayout_TC_int4<T, 4, Q_GROUP_SIZE>,           \
+                               ACLayout, WARPS, K_TILES_PER_WARP>(            \
+            A, B, qScaleAndZeros, C_final, mTiles, nTiles, kTiles, m, n, k,  \
+            stream);                                                          \
+        break;                                                                \
+      case 8:                                                                 \
+        launch_tinygemm_kernel<T, ACLayout,                                   \
+                               BLayout_TC_int4<T, 8, Q_GROUP_SIZE>,           \
+                               ACLayout, WARPS, K_TILES_PER_WARP>(            \
+            A, B, qScaleAndZeros, C_final, mTiles, nTiles, kTiles, m, n, k,  \
+            stream);                                                          \
+        break;                                                                \
+      default:                                                                \
+        break;                                                                \
+    }                                                                         \
+  } while (false)
+
+  switch (q_group_size) {
+    case 32:
+      TP_RUN_TINYGEMM(8, 8, 32);
+      break;
+    case 64:
+      TP_RUN_TINYGEMM(8, 8, 64);
+      break;
+    case 128:
+      TP_RUN_TINYGEMM(8, 8, 128);
+      break;
+    case 256:
+      TP_RUN_TINYGEMM(8, 8, 256);
+      break;
+    default:
+      break;
+  }
+#undef TP_RUN_TINYGEMM
 }
 
 #endif // !defined(USE_ROCM)
@@ -887,41 +1032,6 @@ __global__ void matrix_to_m16n8k16_Bint4_layout(
 // fragment layout, and per-group (scale, zero) dequantization happens in
 // registers right before the MMA.  No dense weight matrix is ever built.
 // ---------------------------------------------------------------------------
-
-struct __align__(16) fp16x2x4_u32 { uint32_t vals[4]; };
-
-__device__ inline fp16x2x4_u32 convert_i4x8_to_fp16x2x4(uint32_t source) {
-  fp16x2x4_u32 result;
-  constexpr int kElements = 8;
-  uint32_t* h = result.vals;
-  uint32_t const source_i4s = source;
-  static constexpr uint32_t immLut = (0xf0 & 0xcc) | 0xaa;
-  static constexpr uint32_t MASK = 0x000f000f;
-  static constexpr uint32_t I4s_TO_FP16s_MAGIC_NUM = 0x64006400;
-
-  uint32_t i4s = source_i4s;
-  asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n"
-               : "=r"(h[0])
-               : "r"(i4s), "n"(MASK), "n"(I4s_TO_FP16s_MAGIC_NUM), "n"(immLut));
-#pragma unroll
-  for (int ii = 1; ii < kElements / 2; ++ii) {
-    i4s >>= 4;
-    asm volatile("lop3.b32 %0, %1, %2, %3, %4;\n"
-                 : "=r"(h[ii])
-                 : "r"(i4s), "n"(MASK), "n"(I4s_TO_FP16s_MAGIC_NUM), "n"(immLut));
-  }
-  static constexpr uint32_t FP16_BIAS = 0xC808C808;
-  static constexpr uint32_t FP16_ONE = 0x3C003C00;
-  const __half2 one = __half2half2(__float2half(1.0f));
-  const __half2 bias = __half2half2(__float2half(-1032.0f));
-#pragma unroll
-  for (int ii = 0; ii < kElements / 2; ++ii) {
-    __half2 vv = *reinterpret_cast<__half2*>(&h[ii]);
-    vv = __hfma2(vv, one, bias);
-    h[ii] = *reinterpret_cast<uint32_t*>(&vv);
-  }
-  return result;
-}
 
 // Dequantizes one packed int4 word in registers: the eight nibbles become
 // eight T values (two B fragments for two consecutive m16n8k16 MMAs over a
@@ -1171,17 +1281,23 @@ template <typename T>
 __global__ void int4_tc_dequantize_kernel(const int32_t* __restrict__ B,
                                           const T* __restrict__ QSZ,
                                           T* __restrict__ W, int N, int K,
-                                          int group_size, int kSuper) {
-  const int total = (N / 8) * kSuper * 32;
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                          int group_size, int kSuper,
+                                          int words_per_lane) {
+  const int64_t total =
+      static_cast<int64_t>(N / 8) * kSuper * 32 * words_per_lane;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) return;
-  const int lane = idx % 32;
-  const int kTile = (idx / 32) % kSuper;
-  const int nTile = idx / (32 * kSuper);
+  const int wordIdx = static_cast<int>(idx % words_per_lane);
+  const int64_t rem = idx / words_per_lane;
+  const int lane = static_cast<int>(rem % 32);
+  const int kOuter = static_cast<int>((rem / 32) % kSuper);
+  const int nTile = static_cast<int>(rem / (32 * kSuper));
   const int n = nTile * 8 + (lane >> 2);
   const int t4 = lane & 3;
-  const int kBase = kTile * 32 + 2 * t4;
-  const int group = (kTile * 32) / group_size;
+  const int kChunk = kOuter * words_per_lane + wordIdx;
+  const int kBase = kChunk * 32 + 2 * t4;
+  const int group = (kChunk * 32) / group_size;
   const T* sz = QSZ + ((int64_t)group * N + n) * 2;
   const T scale = sz[0];
   const T zero = sz[1];
@@ -1201,10 +1317,26 @@ __global__ void int4_tc_dequantize_kernel(const int32_t* __restrict__ B,
   }
 }
 
+#if !defined(USE_ROCM)
+bool device_supports_ampere_tc(int device) {
+  static std::mutex cc_mutex;
+  static std::map<int, int> major_cache;
+  std::lock_guard<std::mutex> lock(cc_mutex);
+  auto it = major_cache.find(device);
+  if (it != major_cache.end()) {
+    return it->second >= 8;
+  }
+  cudaDeviceProp prop{};
+  checkCuda(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
+  major_cache[device] = prop.major;
+  return prop.major >= 8;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // _weight_int4pack_mm: group-quantized 4-bit weight [N, K] packed two codes
-// per byte against fp activations [B, K].  qScaleAndZeros [N, groups, 2]
-// carries (scale, zero) per group; qGroupSize is 32, 64 or 128.
+// per byte against fp activations [B, K].  qScaleAndZeros [groups, N, 2]
+// carries (scale, zero) per group; qGroupSize is 32, 64, 128 or 256.
 // ---------------------------------------------------------------------------
 
 Tensor _weight_int4pack_mm_cuda(const Tensor& self, const Tensor& mat2,
@@ -1226,9 +1358,10 @@ Tensor _weight_int4pack_mm_cuda(const Tensor& self, const Tensor& mat2,
         TP_THROW(TypeError,
                  "_weight_int4pack_mm(): activations must be floating point");
     }
-    if (q_group_size != 32 && q_group_size != 64 && q_group_size != 128) {
+    if (q_group_size != 32 && q_group_size != 64 && q_group_size != 128 &&
+        q_group_size != 256) {
         TP_THROW(ValueError,
-                 "_weight_int4pack_mm(): qGroupSize must be 32, 64 or 128");
+                 "_weight_int4pack_mm(): qGroupSize must be 32, 64, 128 or 256");
     }
     const int64_t m = self.size(0);
     const int64_t k = self.size(1);
@@ -1256,52 +1389,53 @@ Tensor _weight_int4pack_mm_cuda(const Tensor& self, const Tensor& mat2,
         return Tensor::empty({m, n}, self.dtype(), self.device());
     }
 
-    // The direct tensor-core path (int4pack_tc_mm_kernel) is correct and
-    // remains in this file, but the dequantized cuBLAS path below is the
-    // default: cuBLASLt reaches a much higher fraction of peak FP16/bf16
-    // throughput than the hand-written MMA loop on current hardware, so the
-    // cuBLAS path is faster for production shapes.  Flip this flag to true
-    // to route aligned fp16/bf16 shapes through the direct path instead.
+    Tensor mat2_c = mat2.contiguous();
+
+    // For memory-bound small-M regimes (decode and skinny batches), fuse
+    // in-register int4 dequantization with m16n8k16 tensor-core MMA so the
+    // dense [N, K] weight matrix is never materialized in device memory.
+    // For compute-bound large-M prefill, dequantize into fp16/bf16 and run
+    // cuBLASLt, which reaches higher arithmetic utilization.
 #if !defined(USE_ROCM)
-    const bool direct_ok = false;
-    if (direct_ok) {
+    constexpr int64_t kTinyGemmMaxM = 64;
+    const bool tinygemm_ok =
+        m <= kTinyGemmMaxM &&
+        (self.dtype() == DType::BFloat16 || self.dtype() == DType::Float16) &&
+        (k % (inner * 16) == 0) && (k >= q_group_size) &&
+        (k % q_group_size == 0) &&
+        device_supports_ampere_tc(self.device().index());
+    if (tinygemm_ok) {
         Tensor A = self.contiguous();
         Tensor QSZ = q_scale_and_zeros.to(self.dtype()).contiguous();
         Tensor C = Tensor::empty({m, n}, self.dtype(), self.device());
         auto stream = getCurrentCUDAStream().stream();
-        const unsigned nBlocks = static_cast<unsigned>((n + 127) / 128);
-        const unsigned mBlocks = static_cast<unsigned>((m + 63) / 64);
-        const dim3 grid(nBlocks, mBlocks);
-        if (self.dtype() == DType::Float16) {
-            int4pack_tc_mm_kernel<tensorplay::Half><<<grid, 256, 0, stream>>>(
-                static_cast<const tensorplay::Half*>(A.data_ptr()),
-                static_cast<const int32_t*>(mat2.data_ptr()),
-                static_cast<const tensorplay::Half*>(QSZ.data_ptr()),
-                static_cast<tensorplay::Half*>(C.data_ptr()),
-                static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
-                static_cast<int>(q_group_size));
+        const int32_t mTiles = static_cast<int32_t>(divUp(m, int64_t{16}));
+        const int32_t kTiles = static_cast<int32_t>(k / 16);
+        if (self.dtype() == DType::BFloat16) {
+            dispatch_tinygemm_int4<tensorplay::BFloat16>(
+                A, mat2_c, QSZ, C, inner, q_group_size, mTiles,
+                static_cast<int32_t>(nTiles), kTiles,
+                static_cast<int32_t>(m), static_cast<int32_t>(n),
+                static_cast<int32_t>(k), stream);
         } else {
-            int4pack_tc_mm_kernel<tensorplay::BFloat16>
-                <<<grid, 256, 0, stream>>>(
-                    static_cast<const tensorplay::BFloat16*>(A.data_ptr()),
-                    static_cast<const int32_t*>(mat2.data_ptr()),
-                    static_cast<const tensorplay::BFloat16*>(QSZ.data_ptr()),
-                    static_cast<tensorplay::BFloat16*>(C.data_ptr()),
-                    static_cast<int>(m), static_cast<int>(n),
-                    static_cast<int>(k), static_cast<int>(q_group_size));
+            dispatch_tinygemm_int4<tensorplay::Half>(
+                A, mat2_c, QSZ, C, inner, q_group_size, mTiles,
+                static_cast<int32_t>(nTiles), kTiles,
+                static_cast<int32_t>(m), static_cast<int32_t>(n),
+                static_cast<int32_t>(k), stream);
         }
-        checkCuda(cudaGetLastError(), "int4pack tc mm kernel");
         return C;
     }
 #endif
 
-    // Fallback: dequantize the packed weight (from the tensor-core layout)
-    // and run a cuBLAS GEMM (out = activations @ weight.T).
-    Tensor xf = self.to(self.dtype()).contiguous();
+    // Compute-bound / generic fallback: dequantize the packed weight (from the
+    // tensor-core layout) and run a cuBLAS GEMM (out = activations @ weight.T).
+    Tensor xf = self.contiguous();
     Tensor wf = Tensor::empty({n, k}, self.dtype(), self.device());
     Tensor out = Tensor::empty({m, n}, self.dtype(), self.device());
     Tensor qsz_t = q_scale_and_zeros.to(self.dtype()).contiguous();
-    const int64_t numel = (n / 8) * kSuper * 32;
+    const int words_per_lane = static_cast<int>(inner / 2);
+    const int64_t numel = (n / 8) * kSuper * 32 * words_per_lane;
     constexpr int kThreads = 256;
     const unsigned blocks =
         static_cast<unsigned>((numel + kThreads - 1) / kThreads);
@@ -1309,27 +1443,30 @@ Tensor _weight_int4pack_mm_cuda(const Tensor& self, const Tensor& mat2,
     switch (self.dtype()) {
         case DType::Float16:
             int4_tc_dequantize_kernel<tensorplay::Half><<<blocks, kThreads, 0, stream>>>(
-                static_cast<const int32_t*>(mat2.data_ptr()),
+                static_cast<const int32_t*>(mat2_c.data_ptr()),
                 static_cast<const tensorplay::Half*>(qsz_t.data_ptr()),
                 static_cast<tensorplay::Half*>(wf.data_ptr()),
                 static_cast<int>(n), static_cast<int>(k),
-                static_cast<int>(q_group_size), static_cast<int>(kSuper));
+                static_cast<int>(q_group_size), static_cast<int>(kSuper),
+                words_per_lane);
             break;
         case DType::BFloat16:
             int4_tc_dequantize_kernel<tensorplay::BFloat16><<<blocks, kThreads, 0, stream>>>(
-                static_cast<const int32_t*>(mat2.data_ptr()),
+                static_cast<const int32_t*>(mat2_c.data_ptr()),
                 static_cast<const tensorplay::BFloat16*>(qsz_t.data_ptr()),
                 static_cast<tensorplay::BFloat16*>(wf.data_ptr()),
                 static_cast<int>(n), static_cast<int>(k),
-                static_cast<int>(q_group_size), static_cast<int>(kSuper));
+                static_cast<int>(q_group_size), static_cast<int>(kSuper),
+                words_per_lane);
             break;
         case DType::Float32:
             int4_tc_dequantize_kernel<float><<<blocks, kThreads, 0, stream>>>(
-                static_cast<const int32_t*>(mat2.data_ptr()),
+                static_cast<const int32_t*>(mat2_c.data_ptr()),
                 static_cast<const float*>(qsz_t.data_ptr()),
                 static_cast<float*>(wf.data_ptr()),
                 static_cast<int>(n), static_cast<int>(k),
-                static_cast<int>(q_group_size), static_cast<int>(kSuper));
+                static_cast<int>(q_group_size), static_cast<int>(kSuper),
+                words_per_lane);
             break;
         default:
             TP_THROW(TypeError,
