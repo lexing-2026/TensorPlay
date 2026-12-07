@@ -23,6 +23,7 @@ from ._archive import (
     PYTHON_VERSION_RECORD,
     PackageFileReader,
     package_record_name,
+    validate_package_name,
 )
 from ._directory_reader import DirectoryReader
 from ._importlib import (
@@ -762,8 +763,6 @@ class PackageImporter(Importer):
             return package_record_name(name, resource)
         else:
             # The package name addresses a directory in the archive.
-            from ._archive import validate_package_name
-
             return "/".join(validate_package_name(name).split("."))
 
     def _get_or_create_package(self, atoms: list[str]) -> "_PackageNode | _ExternNode":

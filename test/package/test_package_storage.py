@@ -474,6 +474,13 @@ def test_pickle_protocol_is_validated():
         (PackageImporter(buffer).load_pickle("checkpoint", "data") == tp.ones(2)).all()
     )
 
+    # Protocol 4 also carries the storage records.
+    buffer = _export(tp.ones(2), pickle_protocol=4)
+    assert len(_storage_records(buffer)) == 1
+    assert bool(
+        (PackageImporter(buffer).load_pickle("checkpoint", "data") == tp.ones(2)).all()
+    )
+
 
 def test_duplicate_resource_is_rejected():
     with pytest.raises(AssertionError, match="already exists"):
