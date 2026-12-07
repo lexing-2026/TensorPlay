@@ -535,7 +535,8 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/ReduceAMinMaxKernels.cu
         src/backend/cuda/ReduceMomentKernels.cu
         src/backend/cuda/ReduceNormKernels.cu
-        src/backend/cuda/ReduceLogicKernels.cu
+        src/backend/cuda/ReduceAllKernels.cu
+        src/backend/cuda/ReduceAnyKernels.cu
         src/backend/cuda/ReduceArgMaxKernels.cu
         src/backend/cuda/ReduceArgMinKernels.cu
         src/backend/cuda/CumminmaxKernels.cu
