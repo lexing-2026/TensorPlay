@@ -324,6 +324,26 @@ Storage payloads written on the other endianness are swapped while loading.
 are read from disk, and record paths that would escape the package directory are
 rejected.
 
+## Detecting packaged code
+
+{func}`tensorplay.package.is_from_package` returns ``True`` for modules and instances
+whose defining module was loaded from a package. Objects from externed modules
+and the standard library return ``False``:
+
+```python
+import tensorplay.package as tp_package
+
+module = importer.import_module("my_model")
+instance = importer.load_pickle("my_model", "state.pkl")
+
+assert tp_package.is_from_package(module)
+assert tp_package.is_from_package(instance)
+```
+
+Packaged modules also receive `__tensorplay_package__ = True` in their
+namespace. Prefer checking that flag only when code must behave differently
+inside a package; in general the same source should work in both contexts.
+
 ## Limitations
 
 - **Only plain Python source is packaged.** C extension modules, shared objects
