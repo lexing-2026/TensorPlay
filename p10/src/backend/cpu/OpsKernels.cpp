@@ -361,10 +361,12 @@ Tensor& dtype_unary_out_kernel(const Tensor& self, Tensor& out,
 }
 
 struct SgnScalar {
+    // Real inputs use the sign convention: a value is +1 when positive, -1
+    // when negative and 0 otherwise.  NaN is neither, so it maps to 0.
     template <typename T>
     T operator()(T x) const {
         double d = static_cast<double>(x);
-        if (d != d) return static_cast<T>(x);           // NaN passthrough
+        if (d != d) return static_cast<T>(0);
         if (d > 0) return static_cast<T>(1);
         if (d < 0) return static_cast<T>(-1);
         return static_cast<T>(0);
