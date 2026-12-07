@@ -12,6 +12,21 @@ namespace tpx {
 
 namespace {
 thread_local std::vector<std::shared_ptr<SavedVariableHooks>> g_hooks;
+
+class ScopedNoGrad {
+public:
+    ScopedNoGrad() : prev_(GradMode::is_enabled()) {
+        if (prev_) GradMode::set_enabled(false);
+    }
+    ~ScopedNoGrad() {
+        if (prev_) GradMode::set_enabled(true);
+    }
+    ScopedNoGrad(const ScopedNoGrad&) = delete;
+    ScopedNoGrad& operator=(const ScopedNoGrad&) = delete;
+
+private:
+    bool prev_;
+};
 }
 
 std::shared_ptr<SavedVariableHooks> current_saved_variable_hooks() {
@@ -48,6 +63,14 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
         saved_version_ = 0;
         return;
     }
+    if (tensor.unsafeGetTensorImpl()->is_inference()) {
+        TP_THROW(
+            RuntimeError,
+            "Inference tensors cannot be saved for backward. Please do not use "
+            "Tensors created in inference mode in computation tracked by autograd. "
+            "To work around this, you can make a clone to get a normal tensor and "
+            "use it in autograd, or use `no_grad()` instead of `inference_mode()`.");
+    }
     was_default_constructed_ = false;
     hooks_ = current_saved_variable_hooks();
     data_ = is_output ? tensor.detach() : tensor;
@@ -64,7 +87,16 @@ void SavedVariable::save(const Tensor& tensor, bool is_output) {
         }
     }
     if (hooks_) {
-        packed_ = hooks_->pack(data_);
+        ScopedNoGrad no_grad;
+        const uint32_t version_before_pack = data_.unsafeGetTensorImpl()->version();
+        packed_ = hooks_->pack(is_output ? data_ : data_.detach());
+        if (version_before_pack != data_.unsafeGetTensorImpl()->version()) {
+            TP_THROW(
+                RuntimeError,
+                "A saved tensor pack hook is modifying its input in place. "
+                "Tensors provided as input to pack hook cannot be modified by "
+                "in-place operations as this can lead to unexpected side-effects.");
+        }
         data_ = Tensor();
     } else {
         packed_.reset();
