@@ -15,17 +15,25 @@ from weakref import WeakValueDictionary
 
 from tensorplay.types import FileLike
 
-from ._archive import PackageFileReader
+from ._archive import (
+    VERSION_RECORD,
+    BYTEORDER_RECORD,
+    EXTERN_MODULES_RECORD,
+    FORMAT_VERSION,
+    PYTHON_VERSION_RECORD,
+    PackageFileReader,
+    package_record_name,
+)
 from ._directory_reader import DirectoryReader
 from ._importlib import (
     _calc___package__,
     _normalize_line_endings,
-    _normalize_path,
     _resolve_name,
     _sanity_check,
 )
 from ._mangling import demangle, PackageMangler
 from ._package_unpickler import PackageUnpickler
+from ._storage import PackedStorage
 from .file_structure_representation import _create_directory_from_file_list, Directory
 from .importer import Importer
 
@@ -104,50 +112,147 @@ class PackageImporter(Importer):
                 does not support. Defaults to allowing anything.
 
         Raises:
-            ImportError: If the package will use a disallowed module.
+            ImportError: If the package will use a disallowed module, or if the
+                archive is not a readable package or uses a newer layout.
         """
         self.zip_reader: Any
-        if isinstance(file_or_buffer, PackageFileReader):
+        self._owns_reader = False
+        if hasattr(file_or_buffer, "get_record") and hasattr(
+            file_or_buffer, "has_record"
+        ):
             self.filename = "<package_file_reader>"
             self.zip_reader = file_or_buffer
         elif isinstance(file_or_buffer, (os.PathLike, str)):
             self.filename = os.fspath(file_or_buffer)
-            if not os.path.isdir(self.filename):
-                self.zip_reader = PackageFileReader(self.filename)
-            else:
+            if os.path.isdir(self.filename):
                 self.zip_reader = DirectoryReader(self.filename)
+            else:
+                self.zip_reader = PackageFileReader(self.filename)
+            self._owns_reader = True
         else:
             self.filename = "<binary>"
             self.zip_reader = PackageFileReader(file_or_buffer)
+            self._owns_reader = True
 
-        self.root = _PackageNode(None)
-        self.modules = {}
-        self.extern_modules = self._read_extern()
+        try:
+            for attribute in ("get_record", "has_record", "get_all_records"):
+                if not callable(getattr(self.zip_reader, attribute, None)):
+                    raise TypeError(
+                        "package reader must provide "
+                        f"{attribute}(); got {type(self.zip_reader).__name__}"
+                    )
+            self._validate_archive()
+            self._archive_version = self._read_archive_version()
+            self._swap_bytes = self._read_byteorder()
 
-        for extern_module in self.extern_modules:
-            if not module_allowed(extern_module):
-                raise ImportError(
-                    f"package '{file_or_buffer}' needs the external module '{extern_module}' "
-                    f"but that module has been disallowed"
-                )
-            self._add_extern(extern_module)
+            self.root = _PackageNode(None)
+            self.modules = {}
+            self.extern_modules = self._read_extern()
 
-        for fname in self.zip_reader.get_all_records():
-            self._add_file(fname)
+            for extern_module in self.extern_modules:
+                if not module_allowed(extern_module):
+                    raise ImportError(
+                        f"package '{self.filename}' needs the external module "
+                        f"'{extern_module}' but that module has been disallowed"
+                    )
+                self._add_extern(extern_module)
 
-        self.patched_builtins = builtins.__dict__.copy()
-        self.patched_builtins["__import__"] = self.__import__
-        # Allow packaged modules to reference their PackageImporter
-        self.modules["tensorplay_package_importer"] = self  # type: ignore[assignment]
+            for fname in self.zip_reader.get_all_records():
+                self._add_file(fname)
 
-        self._mangler = PackageMangler()
+            self.patched_builtins = builtins.__dict__.copy()
+            self.patched_builtins["__import__"] = self.__import__
+            # Allow packaged modules to reference their PackageImporter
+            self.modules["tensorplay_package_importer"] = self  # type: ignore[assignment]
 
-        # used for reduce deserialization
-        self.storage_context: Any = None
-        self.last_map_location = None
+            self._mangler = PackageMangler()
 
-        # used by callers that want a pickle factory bound to this importer
-        self.Unpickler = lambda *args, **kwargs: PackageUnpickler(self, *args, **kwargs)
+            # used for reduce deserialization
+            self.storage_context: Any = None
+            self.last_map_location = None
+
+            # used by callers that want a pickle factory bound to this importer
+            self.Unpickler = lambda *args, **kwargs: PackageUnpickler(
+                self, *args, **kwargs
+            )
+        except BaseException:
+            if self._owns_reader:
+                try:
+                    self.zip_reader.close()
+                except Exception:
+                    pass
+            raise
+
+    # -- archive metadata -------------------------------------------------
+
+    def _validate_archive(self) -> None:
+        if not self.zip_reader.has_record(EXTERN_MODULES_RECORD):
+            raise ImportError(
+                f"{self.filename!r} is not a readable package: the archive has "
+                f"no {EXTERN_MODULES_RECORD!r} record"
+            )
+
+    def _read_archive_version(self) -> int:
+        if not self.zip_reader.has_record(VERSION_RECORD):
+            # Archives written before layout versioning are still readable.
+            return 1
+        raw = self.zip_reader.get_record(VERSION_RECORD).decode("ascii", "replace")
+        raw = raw.strip()
+        try:
+            version = int(raw)
+        except ValueError:
+            raise ImportError(
+                f"package {self.filename!r} has an invalid layout version {raw!r}"
+            ) from None
+        if version > FORMAT_VERSION:
+            raise ImportError(
+                f"package {self.filename!r} uses layout version {version}, but this "
+                f"build reads versions up to {FORMAT_VERSION}; upgrade tensorplay "
+                "to load it"
+            )
+        return version
+
+    def _read_byteorder(self) -> bool:
+        if not self.zip_reader.has_record(BYTEORDER_RECORD):
+            return False
+        raw = (
+            self.zip_reader.get_record(BYTEORDER_RECORD).decode("ascii", "replace")
+        ).strip()
+        if raw not in ("little", "big"):
+            raise ImportError(
+                f"package {self.filename!r} has an invalid byte order record {raw!r}"
+            )
+        return raw != sys.byteorder
+
+    def format_version(self) -> int:
+        """Return the archive layout version this package was written with."""
+        return self._archive_version
+
+    def serialization_id(self) -> str:
+        """Return the content identity recorded when the package was written."""
+        reader = self.zip_reader
+        if reader is None:
+            return ""
+        reader_id = getattr(reader, "serialization_id", None)
+        return reader_id() if callable(reader_id) else ""
+
+    def close(self) -> None:
+        """Release the archive handle held by this importer.
+
+        Imported modules remain usable; only lazy archive reads (resource loads
+        and not-yet-imported modules) stop working afterwards.
+        """
+        if not self._owns_reader:
+            return
+        reader, self.zip_reader = self.zip_reader, None
+        if reader is not None:
+            reader.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
 
     def import_module(self, name: str, package=None):
         """Load a module from the package if it hasn't already been loaded, and then return
@@ -172,6 +277,14 @@ class PackageImporter(Importer):
 
         return self._gcd_import(name)
 
+    def _require_reader(self):
+        if self.zip_reader is None:
+            raise RuntimeError(
+                "this PackageImporter is closed; create a new importer to read "
+                "more resources"
+            )
+        return self.zip_reader
+
     def load_binary(self, package: str, resource: str) -> bytes:
         """Load raw bytes.
 
@@ -181,10 +294,18 @@ class PackageImporter(Importer):
 
         Returns:
             bytes: The loaded data.
-        """
 
+        Raises:
+            KeyError: The package or resource is not present in the archive.
+        """
+        reader = self._require_reader()
         path = self._zipfile_path(package, resource)
-        return self.zip_reader.get_record(path)
+        if not reader.has_record(path):
+            raise KeyError(
+                f"package {package!r} has no resource {resource!r} in "
+                f"{self.filename!r}"
+            )
+        return reader.get_record(path)
 
     def load_text(
         self,
@@ -211,23 +332,36 @@ class PackageImporter(Importer):
         """Unpickles the resource from the package, loading any modules that are needed to construct the objects
         using :meth:`import_module`.
 
+        Tensors stored in the pickle are rebuilt from per-storage records. Their
+        payload is loaded on the device it was saved from unless ``map_location``
+        redirects it. See :func:`tensorplay.load` for the accepted forms of
+        ``map_location`` (a device string, a device, a mapping or a callable).
+
         Args:
             package (str): The name of module package (e.g. ``"my_package.my_subpackage"``).
             resource (str): The unique name for the resource.
-            map_location: Retained for interface compatibility; tensorplay embeds
-                tensor payloads directly in the pickle stream, so no remapping of
-                storage records takes place. Defaults to ``None``.
+            map_location: Optional destination used for every tensor payload.
 
         Returns:
             Any: The unpickled object.
+
+        Raises:
+            KeyError: The package or resource is not present in the archive.
         """
+        reader = self._require_reader()
         pickle_file = self._zipfile_path(package, resource)
+        if not reader.has_record(pickle_file):
+            raise KeyError(
+                f"package {package!r} has no resource {resource!r} in "
+                f"{self.filename!r}"
+            )
         loaded_reduces = {}
+        loaded_storages = {}
 
         def persistent_load(saved_id):
             if not isinstance(saved_id, tuple):
-                raise AssertionError(
-                    f"saved_id must be a tuple, got {type(saved_id).__name__}"
+                raise TypeError(
+                    f"persistent id must be a tuple, got {type(saved_id).__name__}"
                 )
             typename = _maybe_decode_ascii(saved_id[0])
             data = saved_id[1:]
@@ -243,11 +377,27 @@ class PackageImporter(Importer):
                     loaded_reduces[reduce_id] = func(self, *args)
                 return loaded_reduces[reduce_id]
             elif typename == "storage":
-                raise NotImplementedError(
-                    "This package archive contains raw storage records, which "
-                    "tensorplay.package does not produce or load. Tensors saved "
-                    "with save_pickle embed their payload in the pickle stream."
-                )
+                if len(data) != 4:
+                    raise ValueError(
+                        "storage reference must carry dtype, key, location and "
+                        f"element count, got {len(data)} fields"
+                    )
+                dtype_name, key, location, numel = data
+                key = _maybe_decode_ascii(key)
+                location = _maybe_decode_ascii(location)
+                storage = loaded_storages.get(key)
+                if storage is None:
+                    storage = PackedStorage(
+                        reader,
+                        key,
+                        dtype_name,
+                        location,
+                        numel,
+                        swap_bytes=self._swap_bytes,
+                        map_location=map_location,
+                    )
+                    loaded_storages[key] = storage
+                return storage
             else:
                 raise RuntimeError(
                     f"Unknown typename for persistent_load, expected 'storage' or "
@@ -255,7 +405,7 @@ class PackageImporter(Importer):
                 )
 
         # Load the data (which may in turn use `persistent_load`)
-        data_file = io.BytesIO(self.zip_reader.get_record(pickle_file))
+        data_file = io.BytesIO(reader.get_record(pickle_file))
         unpickler = self.Unpickler(data_file)
         unpickler.persistent_load = persistent_load  # type: ignore[assignment]
 
@@ -298,8 +448,9 @@ class PackageImporter(Importer):
         Returns:
             :class:`Directory`
         """
+        reader = self._require_reader()
         return _create_directory_from_file_list(
-            self.filename, self.zip_reader.get_all_records(), include, exclude
+            self.filename, reader.get_all_records(), include, exclude
         )
 
     def python_version(self):
@@ -311,19 +462,14 @@ class PackageImporter(Importer):
         Returns:
             :class:`str | None` a python version e.g. 3.8.9 or None if no version was stored with this package
         """
-        python_version_path = ".data/python_version"
-        return (
-            self.zip_reader.get_record(python_version_path).decode("utf-8").strip()
-            if self.zip_reader.has_record(python_version_path)
-            else None
-        )
+        reader = self._require_reader()
+        if not reader.has_record(PYTHON_VERSION_RECORD):
+            return None
+        return reader.get_record(PYTHON_VERSION_RECORD).decode("utf-8").strip()
 
     def _read_extern(self):
-        return (
-            self.zip_reader.get_record(".data/extern_modules")
-            .decode("utf-8")
-            .splitlines(keepends=False)
-        )
+        text = self.zip_reader.get_record(EXTERN_MODULES_RECORD).decode("utf-8")
+        return [line.strip() for line in text.splitlines() if line.strip()]
 
     def _make_module(
         self, name: str, filename: str | None, is_package: bool, parent: str
@@ -402,7 +548,8 @@ class PackageImporter(Importer):
         )
 
     def _compile_source(self, fullpath: str, mangled_filename: str):
-        source = self.zip_reader.get_record(fullpath)
+        reader = self._require_reader()
+        source = reader.get_record(fullpath)
         source = _normalize_line_endings(source)
         return compile(source, mangled_filename, "exec", dont_inherit=True)
 
@@ -411,7 +558,7 @@ class PackageImporter(Importer):
     def get_source(self, module_name) -> str:
         # linecache calls `get_source` with the `module.__name__` as the argument, so we must demangle it here.
         module = self.import_module(demangle(module_name))
-        return self.zip_reader.get_record(demangle(module.__file__)).decode("utf-8")
+        return self._require_reader().get_record(demangle(module.__file__)).decode("utf-8")
 
     # note: named `get_resource_reader` so that importlib.resources can find it.
     # This is otherwise considered an internal method.
@@ -606,10 +753,12 @@ class PackageImporter(Importer):
             )
         name = demangle(package.__name__)
         if resource is not None:
-            resource = _normalize_path(resource)
-            return f"{name.replace('.', '/')}/{resource}"
+            return package_record_name(name, resource)
         else:
-            return f"{name.replace('.', '/')}"
+            # The package name addresses a directory in the archive.
+            from ._archive import validate_package_name
+
+            return "/".join(validate_package_name(name).split("."))
 
     def _get_or_create_package(self, atoms: list[str]) -> "_PackageNode | _ExternNode":
         cur = self.root

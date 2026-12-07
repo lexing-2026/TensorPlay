@@ -1,11 +1,13 @@
 # mypy: allow-untyped-defs
 import collections
+import copyreg
 import importlib.machinery
 import io
 import linecache
 import os
 import pickletools
 import platform
+import sys
 import types
 from collections import defaultdict, OrderedDict
 from collections.abc import Callable, Sequence
@@ -19,9 +21,17 @@ import tensorplay
 from tensorplay.types import FileLike
 from tensorplay.utils.hooks import RemovableHandle
 
-from ._archive import PackageFileWriter
+from ._archive import (
+    VERSION_RECORD,
+    BYTEORDER_RECORD,
+    FORMAT_VERSION,
+    PackageFileWriter,
+    SERIALIZATION_ID_RECORD,
+    package_record_name,
+    validate_package_name,
+)
+from ._storage import StorageContext, _StorageHandle, rebuild_tensor
 from ._digraph import DiGraph
-from ._importlib import _normalize_path
 from ._mangling import demangle, is_mangled
 from ._package_pickler import create_pickler
 from ._stdlib import is_stdlib_module
@@ -229,7 +239,14 @@ class PackageExporter:
             self.buffer = f
 
         self.zip_file = PackageFileWriter(f)
+        self._closed = False
         self._written_files: set[str] = set()
+
+        # Tensors are pickled as one storage record plus view metadata. The
+        # context assigns record keys and writes payloads as they are seen.
+        self._storage_context = StorageContext(self._write_storage_record)
+        self._tensor_dispatch = copyreg.dispatch_table.copy()
+        self._tensor_dispatch[tensorplay.Tensor] = self._reduce_tensor
 
         self.serialized_reduces: dict[int, Any] = {}
 
@@ -384,6 +401,8 @@ class PackageExporter:
                 (e.g. ``my_package.my_subpackage.my_subsubpackage``), and resources can be saved inside them. Defaults to ``False``.
             dependencies (bool, optional): If ``True``, we scan the source for dependencies.
         """
+        self._ensure_open()
+        module_name = validate_package_name(module_name)
         self.dependency_graph.add_node(
             module_name,
             source=src,
@@ -517,11 +536,13 @@ class PackageExporter:
                 for this package.
             dependencies (bool, optional): If ``True``, we scan the source for dependencies.
         """
+        self._ensure_open()
         if not isinstance(module_name, str):
             raise TypeError(
                 "save_module() expects a string input, did you perhaps mean to pass `__name__`?"
             )
 
+        module_name = validate_package_name(module_name)
         self._intern_module(module_name, dependencies)
 
     def _intern_module(
@@ -598,14 +619,21 @@ class PackageExporter:
         have previously been packaged, the importer's ``import_module`` method will need to be present in the ``importer`` list
         for this to work.
 
-        Tensors inside ``obj`` are serialized by tensorplay's own pickling support.
+        Tensors inside ``obj`` are stored as one record per distinct backing
+        storage. Views and tied weights therefore share their payload, tensors
+        on an accelerator are written from a host-side copy, and the paired
+        :meth:`PackageImporter.load_pickle` call can remap the payload with
+        ``map_location``.
 
         Args:
             package (str): The name of module package this resource should go in (e.g. ``"my_package.my_subpackage"``).
             resource (str): A unique name for the resource, used to identify it to load.
             obj (Any): The object to save, must be picklable.
             dependencies (bool, optional): If ``True``, we scan the source for dependencies.
+            pickle_protocol (int, optional): Pickle protocol to use. Only protocols 3
+                and 4 are supported.
         """
+        self._ensure_open()
 
         if pickle_protocol not in (3, 4):
             raise AssertionError(
@@ -617,6 +645,7 @@ class PackageExporter:
         data_buf = io.BytesIO()
         pickler = create_pickler(data_buf, self.importer, protocol=pickle_protocol)
         pickler.persistent_id = self._persistent_id
+        pickler.dispatch_table = self._tensor_dispatch
         pickler.dump(obj)
         data_value = data_buf.getvalue()
         mocked_modules = defaultdict(list)
@@ -748,6 +777,7 @@ class PackageExporter:
             resource (str): A unique name for the resource, used to identify it to load.
             binary (str): The data to save.
         """
+        self._ensure_open()
         filename = self._filename(package, resource)
         self._write(filename, binary)
 
@@ -830,6 +860,7 @@ class PackageExporter:
                 before any modules match that pattern, an exception is thrown. If ``allow_empty=True``, no such exception is thrown.
 
         """
+        self._ensure_open()
         self.patterns[GlobGroup(include, exclude=exclude)] = _PatternInfo(
             _ModuleProviderAction.INTERN, allow_empty
         )
@@ -871,6 +902,7 @@ class PackageExporter:
                 If ``allow_empty=True``, no such exception is thrown.
 
         """
+        self._ensure_open()
         self.patterns[GlobGroup(include, exclude=exclude)] = _PatternInfo(
             _ModuleProviderAction.MOCK, allow_empty
         )
@@ -902,6 +934,7 @@ class PackageExporter:
                 no such exception is thrown.
 
         """
+        self._ensure_open()
         self.patterns[GlobGroup(include, exclude=exclude)] = _PatternInfo(
             _ModuleProviderAction.EXTERN, allow_empty
         )
@@ -916,19 +949,45 @@ class PackageExporter:
 
             exclude (list[str] | str): An optional pattern that excludes some patterns that match the include string.
         """
+        self._ensure_open()
         self.patterns[GlobGroup(include, exclude=exclude)] = _PatternInfo(
             _ModuleProviderAction.DENY, allow_empty=True
         )
 
+    def _reduce_tensor(self, tensor):
+        """Pickle ``tensor`` as a storage reference plus view metadata."""
+        handle = self._storage_context.add(tensor)
+        return (
+            rebuild_tensor,
+            (
+                handle,
+                int(tensor.storage_offset()),
+                [int(dim) for dim in tensor.shape],
+                [int(step) for step in tensor.stride()],
+                bool(getattr(tensor, "requires_grad", False)),
+                {},
+            ),
+        )
+
+    def _write_storage_record(self, name: str, payload: bytes) -> None:
+        self._ensure_open()
+        self.zip_file.write_record(name, payload, len(payload))
+
     def _persistent_id(self, obj):
+        if isinstance(obj, _StorageHandle):
+            return (
+                "storage",
+                obj.dtype_name,
+                obj.key,
+                obj.location,
+                obj.numel,
+            )
+
         if tensorplay.is_storage(obj):
-            # tensorplay tensors embedded in pickled objects are serialized by
-            # tensorplay's own pickling support. Writing raw storage records
-            # into the package archive is not supported.
             raise NotImplementedError(
-                "Serializing a bare storage object into a package is not supported. "
-                "Package tensors (or containers holding them) instead; their data "
-                "is embedded in the pickle stream by tensorplay's serialization."
+                "serializing a bare storage object into a package is not "
+                "supported because it carries no dtype or device information; "
+                "save the tensor that owns it instead"
             )
 
         if hasattr(obj, "__reduce_package__"):
@@ -947,17 +1006,33 @@ class PackageExporter:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        # If __exit__ was called because an exception was raised, we do not
-        # attempt to finalize the package. Instead, control is returned to the
-        # caller to continue raising the exception.
+        # If __exit__ was called because an exception was raised, do not
+        # finalize the package. The writer discards its temporary file so a
+        # failed export cannot leave a partial archive behind.
         if exc_type is not None:
-            # Do the bare minimum to leave the open buffer in a valid state.
-            self._finalize_zip()
+            self._finalize_zip(success=False)
             return
 
         self.close()
 
+    def __del__(self):
+        # A package that was never closed is incomplete by definition; drop it
+        # rather than leaving a truncated archive on disk.
+        try:
+            if not getattr(self, "_closed", True):
+                self._finalize_zip(success=False)
+        except Exception:
+            pass
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(
+                "this PackageExporter is already closed; create a new exporter "
+                "to write another package"
+            )
+
     def _write(self, filename, str_or_bytes):
+        self._ensure_open()
         if filename in self._written_files:
             raise AssertionError(
                 f"Tried to write file '{filename}', but it already exists in this archive. "
@@ -1049,8 +1124,13 @@ class PackageExporter:
         self._write(".data/extern_modules", extern_file_contents)
 
     def _write_python_version(self):
-        """Writes the python version that the package was created with to .data/python_version"""
+        """Writes the python version that the package was created with."""
         self._write(".data/python_version", platform.python_version())
+
+    def _write_format_records(self):
+        """Write the records that describe the archive layout."""
+        self._write(VERSION_RECORD, str(FORMAT_VERSION))
+        self._write(BYTEORDER_RECORD, sys.byteorder)
 
     def close(self):
         """Write the package to the filesystem. Any calls after :meth:`close` are now invalid.
@@ -1058,24 +1138,44 @@ class PackageExporter:
 
             with PackageExporter("file.zip") as e:
                 ...
+
+        ``close`` is idempotent. If building the package fails, no archive is
+        written and an existing file at the destination is left untouched.
         """
-        self._execute_dependency_graph()
-        self._write_python_version()
+        if self._closed:
+            return
+        try:
+            self._execute_dependency_graph()
+            self._write_python_version()
+            self._write_format_records()
+            digest = self.zip_file.content_digest()
+            self.zip_file.write_record(
+                SERIALIZATION_ID_RECORD, digest, len(digest)
+            )
+            self._finalize_zip(success=True)
+        except BaseException:
+            self._finalize_zip(success=False)
+            raise
+        finally:
+            self._closed = True
 
-        self._finalize_zip()
-
-    def _finalize_zip(self):
-        """Called at the very end of packaging to leave the zipfile in a closed but valid state."""
-        if getattr(self, "zip_file", None) is not None:
-            self.zip_file.close()
-            del self.zip_file
-        if self.buffer:
+    def _finalize_zip(self, *, success: bool = True):
+        """Close the archive, committing it only when ``success`` is true."""
+        writer = getattr(self, "zip_file", None)
+        if writer is not None:
+            try:
+                if success:
+                    writer.close()
+                else:
+                    writer.abort()
+            finally:
+                self.zip_file = None
+        if success and self.buffer is not None:
             self.buffer.flush()
+        self._closed = True
 
     def _filename(self, package, resource):
-        package_path = package.replace(".", "/")
-        resource = _normalize_path(resource)
-        return f"{package_path}/{resource}"
+        return package_record_name(package, resource)
 
     def _can_implicitly_extern(self, module_name: str):
         top_level_package_name = module_name.partition(".")[0]

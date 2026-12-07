@@ -1,13 +1,16 @@
 """Bundle Python code, pickled data, and resources into self-contained archives.
 
-The two central entry points are :class:`PackageExporter`, which writes a
-package, and :class:`PackageImporter`, which loads code and resources from a
-package in a hermetic way (resolved against the package itself rather than the
-surrounding interpreter).
+A package is a zip archive that carries Python source, pickled objects and
+arbitrary resources. :class:`PackageExporter` writes one; :class:`PackageImporter`
+loads code and data from it in a hermetic way, resolving imports against the
+package itself rather than the surrounding interpreter.
+
+Tensors inside pickled objects are stored as per-storage records, so shared
+storages are written once and :meth:`PackageImporter.load_pickle` can remap the
+payload with ``map_location``.
 """
 
-from types import ModuleType
-from typing import Any
+import types
 
 from .file_structure_representation import Directory
 from .glob_group import GlobGroup
@@ -45,13 +48,13 @@ __all__ = [
 ]
 
 
-def is_from_package(obj: Any) -> bool:
+def is_from_package(obj: object) -> bool:
     """
     Return whether an object was loaded from a package.
 
     Note: packaged objects from externed modules will return ``False``.
     """
-    if type(obj) is ModuleType:
+    if type(obj) is types.ModuleType:
         return is_mangled(obj.__name__)
     else:
         return is_mangled(type(obj).__module__)

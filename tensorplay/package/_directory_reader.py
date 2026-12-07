@@ -1,44 +1,74 @@
 # mypy: allow-untyped-defs
-import os.path
-from glob import glob
+"""Reader for packages that were extracted to a directory.
 
+A package does not have to stay zipped: the same record layout works when the
+archive is unzipped to a directory. :class:`~tensorplay.package.PackageImporter`
+uses this reader in that case. The methods mirror
+:class:`~tensorplay.package._archive.PackageFileReader`.
 
-__serialization_id_record_name__ = ".data/serialization_id"
+Directory reads are confined to the package root: record names that would
+resolve to a path outside the root are rejected instead of being followed.
+"""
+
+import os
+
+from ._archive import SERIALIZATION_ID_RECORD
 
 
 class DirectoryReader:
-    """
-    Class to allow PackageImporter to operate on unzipped packages. Methods
-    copy the behavior of the PackageFileReader class (which is used for
-    accessing packages in all other cases).
-    """
+    """Read records from an unzipped package directory."""
 
     def __init__(self, directory):
-        self.directory = directory
+        if not isinstance(directory, (str, os.PathLike)):
+            raise TypeError(
+                f"package directory must be a path, got {type(directory).__name__}"
+            )
+        self.directory = os.path.abspath(os.fspath(directory))
+        if not os.path.isdir(self.directory):
+            raise FileNotFoundError(
+                f"package directory {os.fspath(directory)!r} does not exist"
+            )
+
+    def _resolve(self, name: str) -> str:
+        if not isinstance(name, str) or not name or "\x00" in name:
+            raise KeyError(f"invalid record name {name!r}")
+        joined = os.path.abspath(os.path.join(self.directory, name))
+        if os.path.commonpath([self.directory, joined]) != self.directory:
+            raise KeyError(f"record {name!r} resolves outside the package directory")
+        return joined
 
     def get_record(self, name):
-        filename = f"{self.directory}/{name}"
-        with open(filename, "rb") as f:
-            return f.read()
+        path = self._resolve(name)
+        try:
+            with open(path, "rb") as handle:
+                return handle.read()
+        except (FileNotFoundError, IsADirectoryError):
+            raise KeyError(name) from None
 
     def has_record(self, path):
-        full_path = os.path.join(self.directory, path)
-        return os.path.isfile(full_path)
+        try:
+            return os.path.isfile(self._resolve(path))
+        except KeyError:
+            return False
 
-    def get_all_records(
-        self,
-    ):
-        files = [
-            filename[len(self.directory) + 1 :]
-            for filename in glob(f"{self.directory}/**", recursive=True)
-            if not os.path.isdir(filename)
-        ]
-        return files
+    def get_all_records(self):
+        records = []
+        for root, _dirs, files in os.walk(self.directory, followlinks=False):
+            for filename in files:
+                full = os.path.join(root, filename)
+                records.append(os.path.relpath(full, self.directory).replace(os.sep, "/"))
+        return records
 
-    def serialization_id(
-        self,
-    ):
-        if self.has_record(__serialization_id_record_name__):
-            return self.get_record(__serialization_id_record_name__)
-        else:
-            return ""
+    def serialization_id(self):
+        if self.has_record(SERIALIZATION_ID_RECORD):
+            return self.get_record(SERIALIZATION_ID_RECORD).decode("ascii", "replace")
+        return ""
+
+    def close(self):
+        """No resources are held for directory-backed packages."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
