@@ -206,9 +206,10 @@ class PackageExporter:
     (See: :meth:`extern`, :meth:`mock`, and :meth:`intern`).
 
     Only plain Python modules are supported: C extension modules and other
-    compiled or interpreter-specific artifacts cannot be interned. Objects
-    embedded with :meth:`save_pickle` serialize tensors through tensorplay's
-    own pickling support.
+    compiled or interpreter-specific artifacts cannot be interned. Tensors
+    embedded with :meth:`save_pickle` are written as separate storage records
+    so that views share one payload and the importer can remap devices with
+    ``map_location``.
     """
 
     """A importer that will be searched in order to find the modules referenced by other modules or by
