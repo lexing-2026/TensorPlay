@@ -720,7 +720,7 @@ def realize_inputs(*args: Any) -> Any:
     """
 
     if len(args) == 1:
-        realized = args[0]
+        realized = ir.ExternKernel.realize_input(args[0])
         if not realized.has_tensor_output():
             return realized
         return ir.ExternKernel.require_stride1(realized)

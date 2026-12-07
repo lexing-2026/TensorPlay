@@ -463,6 +463,25 @@ class _TileConfigHeuristic(TemplateConfigHeuristics):
 
         omni_attn_fwd_configs: list[OmniAttentionConfig] = []
 
+        if getattr(tp.version, "corex", None) or getattr(
+            tp.version, "corex_arch", None
+        ):
+            if config.max_autotune:
+                omni_attn_fwd_configs += [
+                    OmniAttentionConfig(64, 64, 1, 4),
+                    OmniAttentionConfig(64, 64, 1, 8),
+                    OmniAttentionConfig(128, 64, 1, 4),
+                    OmniAttentionConfig(128, 128, 1, 8),
+                ]
+            default_config = (
+                OmniAttentionConfig(64, 64, 1, 4)
+                if head_dim <= 64
+                else OmniAttentionConfig(64, 64, 1, 8)
+            )
+            if default_config not in omni_attn_fwd_configs:
+                omni_attn_fwd_configs.append(default_config)
+            return omni_attn_fwd_configs
+
         if config.max_autotune:
             if config.max_autotune_omni_search_space == "EXHAUSTIVE":
                 return self.exhaustive_omni_attn_fwd_configs

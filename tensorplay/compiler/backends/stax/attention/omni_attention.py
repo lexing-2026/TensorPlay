@@ -961,6 +961,26 @@ def lower_omni_attention(
     mask_parts = unpack_block_mask(block_mask)
     mask_graph = mask_parts["mask_graph"]
 
+    from .omni_flash_attention import maybe_realize
+
+    _mask_tensor_keys = (
+        "kv_num_blocks",
+        "kv_indices",
+        "full_kv_num_blocks",
+        "full_kv_indices",
+        "q_num_blocks",
+        "q_indices",
+        "full_q_num_blocks",
+        "full_q_indices",
+    )
+    realized_inputs = maybe_realize(
+        [query, key, value, *[mask_parts.get(k) for k in _mask_tensor_keys]]
+    )
+    query, key, value = realized_inputs[:3]
+    for _key, _val in zip(_mask_tensor_keys, realized_inputs[3:]):
+        if _key in mask_parts:
+            mask_parts[_key] = _val
+
     if backend == _BACKEND_FLASH:
         check_flash_supported_scalar_captures(
             score_mod_other_buffers, mask_mod_other_buffers
@@ -1374,6 +1394,35 @@ def lower_omni_attention_backward(*args: Any, **kwargs: Any) -> Any:
 
     mask_parts = unpack_block_mask(block_mask)
     mask_graph = mask_parts["mask_graph"]
+
+    _bwd_mask_keys = (
+        "kv_num_blocks",
+        "kv_indices",
+        "full_kv_num_blocks",
+        "full_kv_indices",
+        "q_num_blocks",
+        "q_indices",
+        "full_q_num_blocks",
+        "full_q_indices",
+        "dq_write_order",
+        "dq_write_order_full",
+        "dq_kv_order",
+    )
+    realized_bwd = maybe_realize(
+        [
+            query,
+            key,
+            value,
+            out,
+            logsumexp,
+            grad_out,
+            *[mask_parts.get(k) for k in _bwd_mask_keys],
+        ]
+    )
+    query, key, value, out, logsumexp, grad_out = realized_bwd[:6]
+    for _key, _val in zip(_bwd_mask_keys, realized_bwd[6:]):
+        if _key in mask_parts:
+            mask_parts[_key] = _val
 
     backend = kernel_options.get("BACKEND", _BACKEND_AUTO)
 

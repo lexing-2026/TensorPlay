@@ -464,28 +464,18 @@ def _ordered_to_dense(
     batch_dims = num_blocks_in_row.shape[:-1]
     device = num_blocks_in_row.device
 
-    def create_dense_one(kv_num_blocks, kv_indices):
-        dense_mask = kv_indices.new_zeros(num_rows, num_cols + 1, dtype=tensorplay.int32)
-
-        row_indices = tensorplay.arange(num_rows, dtype=tensorplay.int64, device=device).unsqueeze(
-            -1
-        )
-        col_range = tensorplay.arange(max_entries, dtype=tensorplay.int64, device=device)
-        index_mask = col_range < kv_num_blocks.unsqueeze(-1)
-
-        # We write to one spot "out of bounds"
-        valid_indices = tensorplay.where(index_mask, kv_indices, num_cols)
-
-        # set the values in 'a' to 1 where the indices are valid
-        dense_mask[row_indices, valid_indices] = dense_mask.new_ones(())
-        return dense_mask[:, :num_cols].contiguous()
-
-    create_dense_batched = create_dense_one
-    for _ in range(len(batch_dims)):
-        create_dense_batched = tensorplay.func.vmap(create_dense_batched, in_dims=(0, 0))
-
-    out = create_dense_batched(num_blocks_in_row, col_indices)
-    return out
+    # Vectorized scatter avoids vmap over graph Proxy inputs during compilation.
+    dense_mask = col_indices.new_zeros(
+        (*batch_dims, num_rows, num_cols + 1), dtype=tensorplay.int32
+    )
+    col_range = tensorplay.arange(max_entries, dtype=tensorplay.int64, device=device)
+    index_mask = col_range < num_blocks_in_row.unsqueeze(-1)
+    valid_indices = tensorplay.where(
+        index_mask, col_indices.to(tensorplay.int64), num_cols
+    )
+    ones = tensorplay.ones_like(valid_indices, dtype=tensorplay.int32)
+    dense_mask.scatter_(-1, valid_indices, ones)
+    return dense_mask[..., :num_cols].contiguous()
 
 
 def _dense_to_ordered(dense_mask: Tensor) -> tuple[Tensor, Tensor]:
