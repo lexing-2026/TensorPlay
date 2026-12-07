@@ -838,8 +838,8 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_forward_dispatch(
     const Tensor& input, int64_t num_groups,
     const std::optional<Tensor>& weight_opt,
     const std::optional<Tensor>& bias_opt, double eps) {
-    using ACC = typename std::conditional<std::is_same<T, float>::value,
-                                          float, double>::type;
+    using ACC = typename std::conditional<std::is_same<T, double>::value,
+                                          double, float>::type;
     const DType acc_dt =
         std::is_same<ACC, float>::value ? DType::Float32 : DType::Float64;
 
@@ -860,10 +860,23 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_forward_dispatch(
 
     if (N == 0) return {out, mean, rstd};
 
+    Tensor w_contig, b_contig;
     const T* w = nullptr;
     const T* b = nullptr;
-    if (weight_opt.has_value() && weight_opt->defined()) w = weight_opt->data_ptr<T>();
-    if (bias_opt.has_value() && bias_opt->defined()) b = bias_opt->data_ptr<T>();
+    if (weight_opt.has_value() && weight_opt->defined()) {
+        if (weight_opt->dtype() != input.dtype()) {
+            TP_THROW(RuntimeError, "group_norm weight dtype must match input");
+        }
+        w_contig = weight_opt->is_contiguous() ? *weight_opt : weight_opt->contiguous();
+        w = w_contig.data_ptr<T>();
+    }
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        if (bias_opt->dtype() != input.dtype()) {
+            TP_THROW(RuntimeError, "group_norm bias dtype must match input");
+        }
+        b_contig = bias_opt->is_contiguous() ? *bias_opt : bias_opt->contiguous();
+        b = b_contig.data_ptr<T>();
+    }
 
     const auto stream = getCurrentCUDAStream().stream();
     constexpr int kVec = sizeof(T) <= 4 ? 4 : 2;
@@ -964,6 +977,20 @@ std::tuple<Tensor, Tensor, Tensor> group_norm_forward_mixed_dispatch(
     return {out, mean, rstd};
 }
 
+inline bool is_mixed_group_norm_params(
+    const Tensor& x,
+    const std::optional<Tensor>& weight_opt,
+    const std::optional<Tensor>& bias_opt) {
+    if (x.dtype() != DType::Float16 && x.dtype() != DType::BFloat16) {
+        return false;
+    }
+    const bool w_f32 = weight_opt.has_value() && weight_opt->defined() &&
+                       weight_opt->dtype() == DType::Float32;
+    const bool b_f32 = bias_opt.has_value() && bias_opt->defined() &&
+                       bias_opt->dtype() == DType::Float32;
+    return w_f32 || b_f32;
+}
+
 } // namespace
 } // namespace
 
@@ -986,35 +1013,42 @@ Tensor group_norm_cuda(const Tensor& input, int64_t num_groups,
     }
     Tensor x = input.contiguous();
 
-    std::optional<Tensor> mixed_weight = weight_opt;
-    std::optional<Tensor> mixed_bias = bias_opt;
-    if (mixed_weight.has_value() && mixed_weight->defined() &&
-        !mixed_weight->is_contiguous()) {
-        mixed_weight = mixed_weight->contiguous();
+    std::optional<Tensor> weight = weight_opt;
+    std::optional<Tensor> bias = bias_opt;
+    if (weight.has_value() && weight->defined() && !weight->is_contiguous()) {
+        weight = weight->contiguous();
     }
-    if (mixed_bias.has_value() && mixed_bias->defined() &&
-        !mixed_bias->is_contiguous()) {
-        mixed_bias = mixed_bias->contiguous();
+    if (bias.has_value() && bias->defined() && !bias->is_contiguous()) {
+        bias = bias->contiguous();
+    }
+
+    if (is_mixed_group_norm_params(x, weight, bias)) {
+        if (x.dtype() == DType::Float16) {
+            return std::get<0>(group_norm_forward_mixed_dispatch<Half>(
+                x, num_groups, weight, bias, eps));
+        }
+        return std::get<0>(group_norm_forward_mixed_dispatch<BFloat16>(
+            x, num_groups, weight, bias, eps));
     }
 
     if (x.dtype() == DType::Float16) {
-        return std::get<0>(group_norm_forward_mixed_dispatch<Half>(
-            x, num_groups, mixed_weight, mixed_bias, eps));
+        return std::get<0>(group_norm_forward_dispatch<Half>(
+            x, num_groups, weight, bias, eps));
     }
     if (x.dtype() == DType::BFloat16) {
-        return std::get<0>(group_norm_forward_mixed_dispatch<BFloat16>(
-            x, num_groups, mixed_weight, mixed_bias, eps));
+        return std::get<0>(group_norm_forward_dispatch<BFloat16>(
+            x, num_groups, weight, bias, eps));
     }
-
     if (x.dtype() == DType::Float32) {
         return std::get<0>(group_norm_forward_dispatch<float>(
-            x, num_groups, weight_opt, bias_opt, eps));
+            x, num_groups, weight, bias, eps));
     }
     if (x.dtype() == DType::Float64) {
         return std::get<0>(group_norm_forward_dispatch<double>(
-            x, num_groups, weight_opt, bias_opt, eps));
+            x, num_groups, weight, bias, eps));
     }
-    TP_THROW(NotImplementedError, "group_norm only supports Float32/Float64 on CUDA");
+    TP_THROW(NotImplementedError,
+             "group_norm only supports Float16/BFloat16/Float32/Float64 on CUDA");
 }
 
 std::tuple<Tensor, Tensor, Tensor> native_group_norm_cuda(
@@ -1054,13 +1088,21 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_cuda(
     if (bias.has_value() && bias->defined() && !bias->is_contiguous()) {
         bias = bias->contiguous();
     }
-    if (x.dtype() == DType::Float16) {
-        return group_norm_forward_mixed_dispatch<Half>(
-            x, num_groups, weight, bias, eps);
-    }
-    if (x.dtype() == DType::BFloat16) {
+    if (is_mixed_group_norm_params(x, weight, bias)) {
+        if (x.dtype() == DType::Float16) {
+            return group_norm_forward_mixed_dispatch<Half>(
+                x, num_groups, weight, bias, eps);
+        }
         return group_norm_forward_mixed_dispatch<BFloat16>(
             x, num_groups, weight, bias, eps);
+    }
+    if (x.dtype() == DType::Float16) {
+        return group_norm_forward_dispatch<Half>(x, num_groups, weight, bias,
+                                                 eps);
+    }
+    if (x.dtype() == DType::BFloat16) {
+        return group_norm_forward_dispatch<BFloat16>(x, num_groups, weight,
+                                                     bias, eps);
     }
     if (x.dtype() == DType::Float32) {
         return group_norm_forward_dispatch<float>(x, num_groups, weight, bias,
@@ -1071,7 +1113,7 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_cuda(
                                                    eps);
     }
     TP_THROW(NotImplementedError,
-             "native_group_norm only supports Float32/Float64 on CUDA");
+             "native_group_norm only supports Float16/BFloat16/Float32/Float64 on CUDA");
 }
 
 template <typename T>

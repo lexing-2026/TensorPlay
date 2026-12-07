@@ -268,7 +268,8 @@ bool conv_channel_last_eligible(const Tensor& input, const Tensor& weight,
     //
     // The backend name reaches the host translation units as a define; the
     // device ones see only the compatibility headers, which mark themselves.
-#if !defined(USE_METAX) && !defined(ENABLE_CUDA_TO_MACA_ADAPTOR)
+#if !defined(USE_METAX) && !defined(ENABLE_CUDA_TO_MACA_ADAPTOR) && \
+    !defined(USE_COREX) && !defined(__ILUVATAR__)
     (void)input; (void)weight; (void)groups;
     return false;
 #else
@@ -292,7 +293,8 @@ std::unordered_map<std::string, std::pair<int, size_t>> g_cl_algo_cache;
 std::string cl_algo_key(const char* kind, const Tensor& a, const Tensor& b,
                         const Tensor& out, const std::vector<int64_t>& stride,
                         const std::vector<int64_t>& padding,
-                        const std::vector<int64_t>& dilation) {
+                        const std::vector<int64_t>& dilation,
+                        bool deterministic) {
     std::string key = kind;
     key += ":" + std::to_string(static_cast<int>(a.dtype()));
     key += ":" + std::to_string(a.device().index());
@@ -305,7 +307,89 @@ std::string cl_algo_key(const char* kind, const Tensor& a, const Tensor& b,
                       dilation[0], dilation[1]}) {
         key += ":" + std::to_string(v);
     }
+    if (deterministic) key += ":det";
     return key;
+}
+
+template <typename T>
+__global__ void add_nhwc_bias_kernel(T* __restrict__ out,
+                                     const T* __restrict__ bias,
+                                     int64_t total,
+                                     int64_t channels) {
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += stride) {
+        const int64_t c = idx % channels;
+        out[idx] = static_cast<T>(static_cast<float>(out[idx]) +
+                                  static_cast<float>(bias[c]));
+    }
+}
+
+template <typename T>
+__global__ void add_nhwc_bias_vec2_kernel(uint32_t* __restrict__ out,
+                                          const uint32_t* __restrict__ bias,
+                                          int64_t total_pairs,
+                                          int64_t channel_pairs) {
+    static_assert(sizeof(T) == 2, "vec2 kernel is for 16-bit types");
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total_pairs; idx += stride) {
+        const int64_t c = idx % channel_pairs;
+        uint32_t ov = out[idx];
+        uint32_t bv = bias[c];
+        T o_pair[2];
+        T b_pair[2];
+        memcpy(o_pair, &ov, sizeof(uint32_t));
+        memcpy(b_pair, &bv, sizeof(uint32_t));
+        o_pair[0] = static_cast<T>(static_cast<float>(o_pair[0]) +
+                                   static_cast<float>(b_pair[0]));
+        o_pair[1] = static_cast<T>(static_cast<float>(o_pair[1]) +
+                                   static_cast<float>(b_pair[1]));
+        uint32_t res;
+        memcpy(&res, o_pair, sizeof(uint32_t));
+        out[idx] = res;
+    }
+}
+
+void launch_add_nhwc_bias(Tensor& out, const Tensor& bias, int64_t total,
+                          int64_t channels) {
+    const auto stream = getCurrentCUDAStream().stream();
+    constexpr int kThreads = 256;
+    auto launch_grid = [&](int64_t n_work) -> unsigned {
+        int64_t blocks = (n_work + kThreads - 1) / kThreads;
+        return static_cast<unsigned>(blocks < 1 ? 1 : (blocks > 65535 ? 65535 : blocks));
+    };
+    if (out.dtype() == DType::Float16) {
+        if ((channels & 1) == 0 &&
+            (reinterpret_cast<uintptr_t>(out.data_ptr()) & 3) == 0 &&
+            (reinterpret_cast<uintptr_t>(bias.data_ptr()) & 3) == 0) {
+            const int64_t pairs = total / 2;
+            add_nhwc_bias_vec2_kernel<Half><<<launch_grid(pairs), kThreads, 0, stream>>>(
+                static_cast<uint32_t*>(out.data_ptr()),
+                static_cast<const uint32_t*>(bias.data_ptr()),
+                pairs, channels / 2);
+        } else {
+            add_nhwc_bias_kernel<Half><<<launch_grid(total), kThreads, 0, stream>>>(
+                out.data_ptr<Half>(), bias.data_ptr<Half>(), total, channels);
+        }
+    } else if (out.dtype() == DType::BFloat16) {
+        if ((channels & 1) == 0 &&
+            (reinterpret_cast<uintptr_t>(out.data_ptr()) & 3) == 0 &&
+            (reinterpret_cast<uintptr_t>(bias.data_ptr()) & 3) == 0) {
+            const int64_t pairs = total / 2;
+            add_nhwc_bias_vec2_kernel<BFloat16><<<launch_grid(pairs), kThreads, 0, stream>>>(
+                static_cast<uint32_t*>(out.data_ptr()),
+                static_cast<const uint32_t*>(bias.data_ptr()),
+                pairs, channels / 2);
+        } else {
+            add_nhwc_bias_kernel<BFloat16><<<launch_grid(total), kThreads, 0, stream>>>(
+                out.data_ptr<BFloat16>(), bias.data_ptr<BFloat16>(), total, channels);
+        }
+    } else if (out.dtype() == DType::Float32) {
+        add_nhwc_bias_kernel<float><<<launch_grid(total), kThreads, 0, stream>>>(
+            out.data_ptr<float>(), bias.data_ptr<float>(), total, channels);
+    }
+    TP_CONV_CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace
@@ -314,8 +398,10 @@ Tensor conv_forward_channel_last(const Tensor& input, const Tensor& weight,
                                  const std::vector<int64_t>& stride,
                                  const std::vector<int64_t>& padding,
                                  const std::vector<int64_t>& dilation,
-                                 bool fused_relu) {
+                                 bool fused_relu,
+                                 const Tensor& bias) {
     const int64_t n = input.size(0);
+    const int64_t c = input.size(1);
     const int64_t k = weight.size(0);
     const int64_t h = input.size(2);
     const int64_t w = input.size(3);
@@ -339,16 +425,35 @@ Tensor conv_forward_channel_last(const Tensor& input, const Tensor& weight,
         static_cast<int>(stride[0]), static_cast<int>(stride[1]),
         static_cast<int>(dilation[0]), static_cast<int>(dilation[1]), 1, input.dtype());
 
+    const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
     cudnnConvolutionFwdAlgo_t algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
     size_t workspace_size = 0;
+    bool found = false;
+    const std::string key = cl_algo_key("fwd", input, weight, out, stride, padding,
+                                        dilation, deterministic);
     {
-        const std::string key = cl_algo_key("fwd", input, weight, out, stride, padding, dilation);
         std::lock_guard<std::mutex> lock(g_cl_algo_mutex);
         auto it = g_cl_algo_cache.find(key);
         if (it != g_cl_algo_cache.end()) {
             algo = static_cast<cudnnConvolutionFwdAlgo_t>(it->second.first);
             workspace_size = it->second.second;
+            found = true;
+        }
+    }
+    if (!found) {
+        const double flops = 2.0 * static_cast<double>(n) * static_cast<double>(k) *
+                             static_cast<double>(oh) * static_cast<double>(ow) *
+                             static_cast<double>(c) * static_cast<double>(r) *
+                             static_cast<double>(s);
+        const bool time_candidates =
+            conv_autotune_enabled() || (!deterministic && flops >= 5e7);
+        if (time_candidates) {
+            ConvBwdAlgo tuned = autotune_conv_fwd(
+                handle, *x_desc, x.data_ptr(), *w_desc, flt.data_ptr(),
+                *conv_desc, *y_desc, out.data_ptr(), input.device());
+            algo = static_cast<cudnnConvolutionFwdAlgo_t>(tuned.algorithm);
+            workspace_size = tuned.workspace_size;
         } else {
             cudnnConvolutionFwdAlgoPerf_t perf_results[CUDNN_CONVOLUTION_FWD_ALGO_COUNT];
             int returned = 0;
@@ -357,7 +462,11 @@ Tensor conv_forward_channel_last(const Tensor& input, const Tensor& weight,
                 CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned, perf_results));
             int chosen = -1;
             for (int i = 0; i < returned; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS) { chosen = i; break; }
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
+                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                    chosen = i;
+                    break;
+                }
             }
             if (chosen < 0) {
                 TP_THROW(RuntimeError, "cuDNN: no channel-last forward convolution algorithm");
@@ -365,8 +474,9 @@ Tensor conv_forward_channel_last(const Tensor& input, const Tensor& weight,
             algo = perf_results[chosen].algo;
             CUDNN_CHECK(cudnnGetConvolutionForwardWorkspaceSize(
                 handle, *x_desc, *w_desc, *conv_desc, *y_desc, algo, &workspace_size));
-            g_cl_algo_cache.emplace(key, std::make_pair(static_cast<int>(algo), workspace_size));
         }
+        std::lock_guard<std::mutex> lock(g_cl_algo_mutex);
+        g_cl_algo_cache.emplace(key, std::make_pair(static_cast<int>(algo), workspace_size));
     }
 
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
@@ -375,6 +485,14 @@ Tensor conv_forward_channel_last(const Tensor& input, const Tensor& weight,
     CUDNN_CHECK(cudnnConvolutionForward(
         handle, &alpha, *x_desc, x.data_ptr(), *w_desc, flt.data_ptr(), *conv_desc,
         algo, workspace.get(), workspace_size, &beta, *y_desc, out.data_ptr()));
+
+    if (bias.defined() && bias.numel() != 0) {
+        Tensor bias_c = bias.is_contiguous() ? bias : bias.contiguous();
+        if (bias_c.dtype() != out.dtype()) {
+            bias_c = bias_c.to(out.dtype());
+        }
+        launch_add_nhwc_bias(out, bias_c, n * oh * ow * k, k);
+    }
 
     if (fused_relu) relu_inplace_kernel_cudnn(out);
     return out;
@@ -403,17 +521,38 @@ Tensor conv_grad_input_channel_last(const Tensor& grad_output, const Tensor& inp
         static_cast<int>(stride[0]), static_cast<int>(stride[1]),
         static_cast<int>(dilation[0]), static_cast<int>(dilation[1]), 1, input.dtype());
 
+    const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
     cudnnConvolutionBwdDataAlgo_t algo = CUDNN_CONVOLUTION_BWD_DATA_ALGO_1;
     size_t workspace_size = 0;
+    bool found = false;
+    const std::string key = cl_algo_key("dgrad", grad_output, weight, grad_input,
+                                        stride, padding, dilation, deterministic);
     {
-        const std::string key = cl_algo_key("dgrad", grad_output, weight, grad_input,
-                                            stride, padding, dilation);
         std::lock_guard<std::mutex> lock(g_cl_algo_mutex);
         auto it = g_cl_algo_cache.find(key);
         if (it != g_cl_algo_cache.end()) {
             algo = static_cast<cudnnConvolutionBwdDataAlgo_t>(it->second.first);
             workspace_size = it->second.second;
+            found = true;
+        }
+    }
+    if (!found) {
+        const double flops = 2.0 * static_cast<double>(n) *
+                             static_cast<double>(weight.size(0)) *
+                             static_cast<double>(grad_output.size(2)) *
+                             static_cast<double>(grad_output.size(3)) *
+                             static_cast<double>(c) *
+                             static_cast<double>(weight.size(2)) *
+                             static_cast<double>(weight.size(3));
+        const bool time_candidates =
+            conv_autotune_enabled() || (!deterministic && flops >= 5e7);
+        if (time_candidates) {
+            ConvBwdAlgo tuned = autotune_conv_bwd_data(
+                handle, *w_desc, flt.data_ptr(), *dy_desc, dy.data_ptr(),
+                *conv_desc, *dx_desc, grad_input.data_ptr(), input.device());
+            algo = static_cast<cudnnConvolutionBwdDataAlgo_t>(tuned.algorithm);
+            workspace_size = tuned.workspace_size;
         } else {
             cudnnConvolutionBwdDataAlgoPerf_t perf_results[CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT];
             int returned = 0;
@@ -422,7 +561,11 @@ Tensor conv_grad_input_channel_last(const Tensor& grad_output, const Tensor& inp
                 CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf_results));
             int chosen = -1;
             for (int i = 0; i < returned; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS) { chosen = i; break; }
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
+                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                    chosen = i;
+                    break;
+                }
             }
             if (chosen < 0) {
                 TP_THROW(RuntimeError, "cuDNN: no channel-last backward-data algorithm");
@@ -430,8 +573,9 @@ Tensor conv_grad_input_channel_last(const Tensor& grad_output, const Tensor& inp
             algo = perf_results[chosen].algo;
             CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
                 handle, *w_desc, *dy_desc, *conv_desc, *dx_desc, algo, &workspace_size));
-            g_cl_algo_cache.emplace(key, std::make_pair(static_cast<int>(algo), workspace_size));
         }
+        std::lock_guard<std::mutex> lock(g_cl_algo_mutex);
+        g_cl_algo_cache.emplace(key, std::make_pair(static_cast<int>(algo), workspace_size));
     }
 
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
@@ -466,17 +610,37 @@ Tensor conv_grad_weight_channel_last(const Tensor& grad_output, const Tensor& in
         static_cast<int>(stride[0]), static_cast<int>(stride[1]),
         static_cast<int>(dilation[0]), static_cast<int>(dilation[1]), 1, weight.dtype());
 
+    const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
     cudnnConvolutionBwdFilterAlgo_t algo = CUDNN_CONVOLUTION_BWD_FILTER_ALGO_1;
     size_t workspace_size = 0;
+    bool found = false;
+    const std::string key = cl_algo_key("wgrad", grad_output, input, grad_weight,
+                                        stride, padding, dilation, deterministic);
     {
-        const std::string key = cl_algo_key("wgrad", grad_output, input, grad_weight,
-                                            stride, padding, dilation);
         std::lock_guard<std::mutex> lock(g_cl_algo_mutex);
         auto it = g_cl_algo_cache.find(key);
         if (it != g_cl_algo_cache.end()) {
             algo = static_cast<cudnnConvolutionBwdFilterAlgo_t>(it->second.first);
             workspace_size = it->second.second;
+            found = true;
+        }
+    }
+    if (!found) {
+        const double flops = 2.0 * static_cast<double>(input.size(0)) *
+                             static_cast<double>(k) *
+                             static_cast<double>(grad_output.size(2)) *
+                             static_cast<double>(grad_output.size(3)) *
+                             static_cast<double>(c) * static_cast<double>(r) *
+                             static_cast<double>(s);
+        const bool time_candidates =
+            conv_autotune_enabled() || (!deterministic && flops >= 5e7);
+        if (time_candidates) {
+            ConvBwdAlgo tuned = autotune_conv_bwd_filter(
+                handle, *x_desc, x.data_ptr(), *dy_desc, dy.data_ptr(),
+                *conv_desc, *dw_desc, grad_weight.data_ptr(), weight.device());
+            algo = static_cast<cudnnConvolutionBwdFilterAlgo_t>(tuned.algorithm);
+            workspace_size = tuned.workspace_size;
         } else {
             cudnnConvolutionBwdFilterAlgoPerf_t perf_results[CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT];
             int returned = 0;
@@ -485,7 +649,11 @@ Tensor conv_grad_weight_channel_last(const Tensor& grad_output, const Tensor& in
                 CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT, &returned, perf_results));
             int chosen = -1;
             for (int i = 0; i < returned; ++i) {
-                if (perf_results[i].status == CUDNN_STATUS_SUCCESS) { chosen = i; break; }
+                if (perf_results[i].status == CUDNN_STATUS_SUCCESS &&
+                    (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)) {
+                    chosen = i;
+                    break;
+                }
             }
             if (chosen < 0) {
                 TP_THROW(RuntimeError, "cuDNN: no channel-last backward-filter algorithm");
@@ -493,8 +661,9 @@ Tensor conv_grad_weight_channel_last(const Tensor& grad_output, const Tensor& in
             algo = perf_results[chosen].algo;
             CUDNN_CHECK(cudnnGetConvolutionBackwardFilterWorkspaceSize(
                 handle, *x_desc, *dy_desc, *conv_desc, *dw_desc, algo, &workspace_size));
-            g_cl_algo_cache.emplace(key, std::make_pair(static_cast<int>(algo), workspace_size));
         }
+        std::lock_guard<std::mutex> lock(g_cl_algo_mutex);
+        g_cl_algo_cache.emplace(key, std::make_pair(static_cast<int>(algo), workspace_size));
     }
 
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(

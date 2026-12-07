@@ -1238,6 +1238,34 @@ from ._composite_funcs import quantile as quantile
 from ._composite_funcs import nanquantile as nanquantile
 from ._composite_funcs import histogram as histogram
 from ._finfo import finfo, iinfo
+
+
+def sparse_coo_tensor(
+    indices,
+    values,
+    size=None,
+    *,
+    dtype=None,
+    device=None,
+    pin_memory=False,
+    requires_grad=False,
+    check_invariants=None,
+    is_coalesced=False,
+):
+    """Construct a sparse COO tensor with optional dtype/device conversion."""
+    from .sparse import sparse_coo_tensor as _sparse_coo_tensor
+
+    return _sparse_coo_tensor(
+        indices,
+        values,
+        size,
+        dtype=dtype,
+        device=device,
+        pin_memory=pin_memory,
+        requires_grad=requires_grad,
+        check_invariants=check_invariants,
+        is_coalesced=is_coalesced,
+    )
 from ._tensor_str import (
     get_printoptions as get_printoptions,
     printoptions as printoptions,

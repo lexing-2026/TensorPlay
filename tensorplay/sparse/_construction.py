@@ -48,26 +48,49 @@ def _normalize_size(size, name="size"):
 
 
 def sparse_coo_tensor(
-    indices, values, size=None, *, is_coalesced=False, check_invariants=None
+    indices,
+    values,
+    size=None,
+    *,
+    dtype=None,
+    device=None,
+    pin_memory=False,
+    requires_grad=False,
+    check_invariants=None,
+    is_coalesced=False,
 ):
     """Builds a sparse COO tensor from explicit coordinates and values.
 
     Args:
-        indices: int64 tensor of shape ``(sparse_dim, nnz)``; column ``k``
-            holds the coordinate of ``values[k]``.
-        values: tensor of shape ``(nnz, *dense_shape)``.
+        indices: int64 tensor (or array-like) of shape ``(sparse_dim, nnz)``;
+            column ``k`` holds the coordinate of ``values[k]``.
+        values: tensor (or array-like) of shape ``(nnz, *dense_shape)``.
         size: full tensor shape; inferred from the coordinate maxima when omitted.
+        dtype (DType, optional): desired value dtype.
+        device (Device or str, optional): desired device for indices and values.
+        pin_memory (bool): pin CPU storage when set.
+        requires_grad (bool): enable autograd tracking on the returned tensor.
+        check_invariants (bool, optional): overrides the global flag from
+            :class:`check_sparse_tensor_invariants` for this call.
         is_coalesced (bool): declares the coordinates already sorted and
             duplicate-free, letting later ops skip a coalescing pass.  Passing
             ``True`` for coordinates that do not satisfy it yields a tensor
             whose reductions are wrong, so leave it ``False`` when unsure.
-        check_invariants (bool, optional): overrides the global flag from
-            :class:`check_sparse_tensor_invariants` for this call.
     """
-    if not isinstance(indices, tensorplay.Tensor) or not isinstance(
-        values, tensorplay.Tensor
-    ):
-        raise TypeError("indices and values must be Tensor objects")
+    if not isinstance(indices, tensorplay.Tensor):
+        indices = tensorplay.as_tensor(indices, dtype=tensorplay.int64, device=device)
+    elif device is not None and str(indices.device) != str(tensorplay.device(device)):
+        indices = indices.to(device=device)
+    if not isinstance(values, tensorplay.Tensor):
+        values = tensorplay.as_tensor(values, dtype=dtype, device=device)
+    else:
+        if dtype is not None and values.dtype != dtype:
+            values = values.to(dtype=dtype)
+        if device is not None and str(values.device) != str(tensorplay.device(device)):
+            values = values.to(device=device)
+    if pin_memory and indices.device.type == "cpu":
+        indices = indices.pin_memory()
+        values = values.pin_memory()
     if indices.dim() != 2:
         raise ValueError("indices must be a 2-D tensor")
     if values.dim() == 0:
@@ -86,9 +109,12 @@ def sparse_coo_tensor(
         size = _normalize_size(size)
     if check_invariants if check_invariants is not None else _is_enabled():
         _validate_coo(indices, values, size)
-    return _sparse_coo_tensor_native(
+    result = _sparse_coo_tensor_native(
         indices, values, size, is_coalesced=is_coalesced
     )
+    if requires_grad:
+        result.requires_grad_(True)
+    return result
 
 
 def _sparse_compressed_tensor(

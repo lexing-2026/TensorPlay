@@ -197,6 +197,30 @@ inline ConvBwdKey make_conv_bwd_key(
         groups};
 }
 
+template <class XDesc, class WDesc, class CDesc, class YDesc>
+inline ConvBwdAlgo autotune_conv_fwd(
+    cudnnHandle_t handle,
+    const XDesc& x_desc, const void* x_ptr,
+    const WDesc& w_desc, const void* w_ptr,
+    const CDesc& conv_desc,
+    const YDesc& y_desc, void* y_ptr,
+    const Device& device) {
+    auto workspace = getAllocator(DeviceType::CUDA)->allocate(
+        kConvAutotuneWorkspaceCap, device);
+    cudnnConvolutionFwdAlgoPerf_t perfs[CUDNN_CONVOLUTION_FWD_ALGO_COUNT];
+    int returned = 0;
+    CUDNN_CHECK(cudnnFindConvolutionForwardAlgorithmEx(
+        handle, x_desc, x_ptr, w_desc, w_ptr, conv_desc, y_desc, y_ptr,
+        CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned, perfs,
+        workspace.get(), kConvAutotuneWorkspaceCap));
+    for (int i = 0; i < returned; ++i) {
+        if (perfs[i].status == CUDNN_STATUS_SUCCESS) {
+            return ConvBwdAlgo{static_cast<int>(perfs[i].algo), perfs[i].memory};
+        }
+    }
+    TP_THROW(RuntimeError, "cuDNN: autotune found no forward convolution algorithm");
+}
+
 template <class WDesc, class DYDesc, class CDesc, class DXDesc>
 inline ConvBwdAlgo autotune_conv_bwd_data(
     cudnnHandle_t handle,
@@ -310,7 +334,8 @@ Tensor conv_forward_channel_last(const Tensor& input, const Tensor& weight,
                                  const std::vector<int64_t>& stride,
                                  const std::vector<int64_t>& padding,
                                  const std::vector<int64_t>& dilation,
-                                 bool fused_relu);
+                                 bool fused_relu,
+                                 const Tensor& bias = Tensor());
 Tensor conv_grad_input_channel_last(const Tensor& grad_output,
                                     const Tensor& input, const Tensor& weight,
                                     const std::vector<int64_t>& stride,

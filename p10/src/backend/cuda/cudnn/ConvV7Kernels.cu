@@ -140,30 +140,6 @@ std::string make_conv_fwd_cache_key(
 // decision; caching it here removes a cuDNN v7 heuristic query from every
 }  // namespace
 
-template <class XDesc, class WDesc, class CDesc, class YDesc>
-static ConvBwdAlgo autotune_conv_fwd(
-    cudnnHandle_t handle,
-    const XDesc& x_desc, const void* x_ptr,
-    const WDesc& w_desc, const void* w_ptr,
-    const CDesc& conv_desc,
-    const YDesc& y_desc, void* y_ptr,
-    const Device& device) {
-    auto workspace = getAllocator(DeviceType::CUDA)->allocate(
-        kConvAutotuneWorkspaceCap, device);
-    cudnnConvolutionFwdAlgoPerf_t perfs[CUDNN_CONVOLUTION_FWD_ALGO_COUNT];
-    int returned = 0;
-    CUDNN_CHECK(cudnnFindConvolutionForwardAlgorithmEx(
-        handle, x_desc, x_ptr, w_desc, w_ptr, conv_desc, y_desc, y_ptr,
-        CUDNN_CONVOLUTION_FWD_ALGO_COUNT, &returned, perfs,
-        workspace.get(), kConvAutotuneWorkspaceCap));
-    for (int i = 0; i < returned; ++i) {
-        if (perfs[i].status == CUDNN_STATUS_SUCCESS) {
-            return ConvBwdAlgo{static_cast<int>(perfs[i].algo), perfs[i].memory};
-        }
-    }
-    TP_THROW(RuntimeError, "cuDNN: autotune found no forward convolution algorithm");
-}
-
 #ifdef USE_CUDNN
 Tensor conv2d_relu_cudnn(
     const Tensor& input,
@@ -307,15 +283,18 @@ Tensor conv2d_cudnn_legacy(
         TP_THROW(RuntimeError, "conv2d: calculated output size is too small");
     }
 
-    // The channel-last descriptors reach a much faster convolution engine on
-    // this device; the operands are repacked into that order inside the helper
-    // and the result comes back row-major.  A bias rides on the plan below in
-    // the row-major route instead.
-    if (conv_channel_last_eligible(input_c, weight_c, groups) &&
-        !(bias.defined() && bias.numel() != 0)) {
+    // Channel-last operands run through NHWC descriptors and preserve NHWC
+    // layout on the output without intermediate layout copies.
+    if (conv_channel_last_eligible(input_c, weight_c, groups)) {
         return conv_forward_channel_last(input_c, weight_c, stride, padding,
-                                         dilation, fused_relu);
+                                         dilation, fused_relu, bias);
     }
+
+    // The legacy NCHW descriptor path always labels filters as NCHW, so any
+    // remaining channels-last operand (e.g., grouped or Float64) must be
+    // normalized back to contiguous NCHW before building descriptors.
+    if (is_channels_last_4d(input_c)) input_c = input_c.contiguous();
+    if (is_channels_last_4d(weight_c)) weight_c = weight_c.contiguous();
 
     if (fused_relu && bias.defined() &&
         (input_c.dtype() == DType::Float32 ||

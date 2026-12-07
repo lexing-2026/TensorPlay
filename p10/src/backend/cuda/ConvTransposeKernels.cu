@@ -22,6 +22,8 @@
 namespace tensorplay {
 namespace cuda {
 
+bool add_channel_broadcast_inplace_cuda(Tensor& self, const Tensor& other);
+
 #if defined(USE_CUDNN) && defined(TP_HAS_CUDNN_FRONTEND)
 bool conv3d_backward_data_v8(const Tensor& grad_input, const Tensor& weight,
                              const Tensor& grad_output, const std::vector<int64_t>& stride,
@@ -139,7 +141,7 @@ struct ConvDesc {
             CUDNN_CROSS_CORRELATION, to_cudnn_compute_type(dtype)));
         CUDNN_CHECK(cudnnSetConvolutionGroupCount(desc, groups));
         cudnnMathType_t math_type = CUDNN_DEFAULT_MATH;
-        if (dtype == DType::Float16 ||
+        if (dtype == DType::Float16 || dtype == DType::BFloat16 ||
             (dtype == DType::Float32 && tensorplay::globalContext().allowTF32CuDNN())) {
             math_type = CUDNN_TENSOR_OP_MATH;
         }
@@ -203,7 +205,7 @@ struct ConvDescNd {
             to_cudnn_compute_type(dtype)));
         CUDNN_CHECK(cudnnSetConvolutionGroupCount(desc, static_cast<int>(groups)));
         cudnnMathType_t math_type = CUDNN_DEFAULT_MATH;
-        if (dtype == DType::Float16 ||
+        if (dtype == DType::Float16 || dtype == DType::BFloat16 ||
             (dtype == DType::Float32 && tensorplay::globalContext().allowTF32CuDNN())) {
             math_type = CUDNN_TENSOR_OP_MATH;
         }
@@ -239,11 +241,12 @@ ConvBwdAlgo autotune_conv_bwd_data(
     const Device& device) {
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
         kConvAutotuneWorkspaceCap, device);
-    cudnnConvolutionBwdDataAlgoPerf_t perfs[16];
+    cudnnConvolutionBwdDataAlgoPerf_t perfs[CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT];
     int returned = 0;
     CUDNN_CHECK(cudnnFindConvolutionBackwardDataAlgorithmEx(
         handle, w_desc, w_ptr, dy_desc, dy_ptr, conv_desc, dx_desc, dx_ptr,
-        16, &returned, perfs, workspace.get(), kConvAutotuneWorkspaceCap));
+        CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perfs,
+        workspace.get(), kConvAutotuneWorkspaceCap));
     for (int i = 0; i < returned; ++i) {
         if (perfs[i].status == CUDNN_STATUS_SUCCESS) {
             return ConvBwdAlgo{static_cast<int>(perfs[i].algo), perfs[i].memory};
@@ -272,8 +275,21 @@ inline void* conv_alpha_ptr(DType dtype, float& alpha, double& alpha_d) {
     return &alpha;
 }
 
-inline void conv3d_add_bias(cudnnHandle_t handle, const Tensor& out, const Tensor& bias) {
+inline void conv3d_add_bias(cudnnHandle_t handle, Tensor& out, const Tensor& bias) {
     if (!bias.defined() || bias.numel() == 0) return;
+    if (out.dtype() == DType::BFloat16) {
+        Tensor bias_c = bias.is_contiguous() ? bias : bias.contiguous();
+        if (bias_c.dtype() != out.dtype()) bias_c = bias_c.to(out.dtype());
+        const int64_t n = out.size(0);
+        const int64_t c = out.size(1);
+        const int64_t spatial = out.size(2) * out.size(3) * out.size(4);
+        Tensor out_4d = out.reshape({n, c, spatial, 1});
+        Tensor bias_4d = bias_c.reshape({1, c, 1, 1});
+        if (!add_channel_broadcast_inplace_cuda(out_4d, bias_4d)) {
+            out.add_(bias_c.reshape({1, c, 1, 1, 1}));
+        }
+        return;
+    }
     TensorDescNd b_desc;
     b_desc.set(std::vector<int64_t>{1, bias.size(0), 1, 1, 1}, bias.dtype());
     TensorDescNd y_desc;
@@ -339,6 +355,7 @@ Tensor conv_transpose2d_cuda(const Tensor& input, const Tensor& weight, const Te
                   static_cast<int>(dilation[0]), static_cast<int>(dilation[1]),
                   static_cast<int>(groups), input_c.dtype());
 
+    const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
     std::string algo_key = "ct2fwd:" + std::to_string(static_cast<int>(input_c.dtype())) +
                            ":" + std::to_string(static_cast<int>(input_c.device().index()));
     key_append(algo_key, input_c.shape());
@@ -347,9 +364,16 @@ Tensor conv_transpose2d_cuda(const Tensor& input, const Tensor& weight, const Te
     key_append(algo_key, stride);
     key_append(algo_key, dilation);
     algo_key += ":" + std::to_string(groups);
+    if (deterministic) algo_key += ":det";
+
+    const double flops = 2.0 * static_cast<double>(input_c.size(0)) *
+                         static_cast<double>(input_c.size(1)) *
+                         static_cast<double>(H_in) * static_cast<double>(W_in) *
+                         static_cast<double>(weight_c.size(1)) *
+                         static_cast<double>(kH) * static_cast<double>(kW);
 
     ConvBwdAlgo algo_entry = cached_conv_algo(algo_key, [&]() -> ConvBwdAlgo {
-        if (conv_autotune_enabled()) {
+        if (conv_autotune_enabled() || (!deterministic && flops >= 5e7)) {
             return autotune_conv_bwd_data(handle, w_desc, weight_c.data_ptr(),
                                            dy_desc, input_c.data_ptr(), conv_desc,
                                            dx_desc, out.data_ptr(), input_c.device());
@@ -361,7 +385,11 @@ Tensor conv_transpose2d_cuda(const Tensor& input, const Tensor& weight, const Te
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf));
         int chosen = -1;
         for (int i = 0; i < returned; ++i) {
-            if (perf[i].status == CUDNN_STATUS_SUCCESS) { chosen = i; break; }
+            if (perf[i].status == CUDNN_STATUS_SUCCESS &&
+                (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)) {
+                chosen = i;
+                break;
+            }
         }
         if (chosen < 0) TP_THROW(RuntimeError, "cuDNN: no backward-data convolution algorithm");
         size_t workspace_size = 0;
@@ -384,17 +412,26 @@ Tensor conv_transpose2d_cuda(const Tensor& input, const Tensor& weight, const Te
                                              workspace.get(), algo_entry.workspace_size, beta_p,
                                              dx_desc, out.data_ptr()));
     if (bias.defined() && bias.numel() > 0) {
-        Tensor bias_view = bias.reshape({1, C_out, 1, 1});
-        TensorDesc b_desc;
-        b_desc.set(bias_view);
-        float beta_one = 1.0f;
-        double beta_one_d = 1.0;
-        void* balpha_p = conv_alpha_ptr(input_c.dtype(), alpha, alpha_d);
-        void* bbeta_p = input_c.dtype() == DType::Float64
-                            ? static_cast<void*>(&beta_one_d)
-                            : static_cast<void*>(&beta_one);
-        CUDNN_CHECK(cudnnAddTensor(handle, balpha_p, b_desc, bias.data_ptr(),
-                                   bbeta_p, dx_desc, out.data_ptr()));
+        Tensor bias_c = bias.is_contiguous() ? bias : bias.contiguous();
+        if (out.dtype() == DType::BFloat16) {
+            if (bias_c.dtype() != out.dtype()) bias_c = bias_c.to(out.dtype());
+            Tensor bias_4d = bias_c.reshape({1, C_out, 1, 1});
+            if (!add_channel_broadcast_inplace_cuda(out, bias_4d)) {
+                out.add_(bias_4d);
+            }
+        } else {
+            Tensor bias_view = bias_c.reshape({1, C_out, 1, 1});
+            TensorDesc b_desc;
+            b_desc.set(bias_view);
+            float beta_one = 1.0f;
+            double beta_one_d = 1.0;
+            void* balpha_p = conv_alpha_ptr(input_c.dtype(), alpha, alpha_d);
+            void* bbeta_p = input_c.dtype() == DType::Float64
+                                ? static_cast<void*>(&beta_one_d)
+                                : static_cast<void*>(&beta_one);
+            CUDNN_CHECK(cudnnAddTensor(handle, balpha_p, b_desc, bias_c.data_ptr(),
+                                       bbeta_p, dx_desc, out.data_ptr()));
+        }
     }
     return out;
 #else
@@ -444,6 +481,7 @@ Tensor conv_transpose3d_cuda(const Tensor& input, const Tensor& weight, const Te
     ConvDescNd conv_desc;
     conv_desc.set(padding, stride, dilation, groups, input_c.dtype());
 
+    const bool deterministic = tensorplay::globalContext().deterministicAlgorithms();
     std::string algo_key = "ct3fwd:" + std::to_string(static_cast<int>(input_c.dtype())) +
                            ":" + std::to_string(static_cast<int>(input_c.device().index()));
     key_append(algo_key, input_c.shape());
@@ -453,9 +491,18 @@ Tensor conv_transpose3d_cuda(const Tensor& input, const Tensor& weight, const Te
     key_append(algo_key, stride);
     key_append(algo_key, dilation);
     algo_key += ":" + std::to_string(groups);
+    if (deterministic) algo_key += ":det";
+
+    const double flops = 2.0 * static_cast<double>(input_c.size(0)) *
+                         static_cast<double>(input_c.size(1)) *
+                         static_cast<double>(D_in) * static_cast<double>(H_in) *
+                         static_cast<double>(W_in) *
+                         static_cast<double>(weight_c.size(1)) *
+                         static_cast<double>(kD) * static_cast<double>(kH) *
+                         static_cast<double>(kW);
 
     ConvBwdAlgo algo_entry = cached_conv_algo(algo_key, [&]() -> ConvBwdAlgo {
-        if (conv_autotune_enabled()) {
+        if (conv_autotune_enabled() || (!deterministic && flops >= 5e7)) {
             return autotune_conv_bwd_data(handle, w_desc, weight_c.data_ptr(),
                                            dy_desc, input_c.data_ptr(), conv_desc,
                                            dx_desc, out.data_ptr(), input_c.device());
@@ -467,7 +514,11 @@ Tensor conv_transpose3d_cuda(const Tensor& input, const Tensor& weight, const Te
             CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf));
         int chosen = -1;
         for (int i = 0; i < returned; ++i) {
-            if (perf[i].status == CUDNN_STATUS_SUCCESS) { chosen = i; break; }
+            if (perf[i].status == CUDNN_STATUS_SUCCESS &&
+                (!deterministic || perf[i].determinism == CUDNN_DETERMINISTIC)) {
+                chosen = i;
+                break;
+            }
         }
         if (chosen < 0) TP_THROW(RuntimeError, "cuDNN: no backward-data convolution algorithm");
         size_t workspace_size = 0;
