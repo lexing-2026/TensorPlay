@@ -34,22 +34,13 @@ Other labels you will see: `needs triage` (not checked by a maintainer yet),
 
 ## Curated tasks
 
+The rows below are the curated backlog: the issue, the area it touches, the
+level label the tracker carries, and what you will learn by finishing it. Rows
+are curated by hand, and a row leaves the table once its issue closes.
+
 | Issue | Area | Level | What you will learn |
 | --- | --- | --- | --- |
-| [#117](https://github.com/lexing-2026/TensorPlay/issues/117) | build, CPU kernels | `good first issue` | how the ISA tiers (`DEFAULT` / `AVX2` / `AVX512`) are compiled and selected, and why a Windows wheel can silently ship without any of them |
-| [#124](https://github.com/lexing-2026/TensorPlay/issues/124) | loss kernels, CPU | `good first issue` | how a C++ kernel validates rank and dtype before it indexes memory, and why a missing int64 check turns a wrong tensor into an access violation |
-| [#125](https://github.com/lexing-2026/TensorPlay/issues/125) | arithmetic, CPU | `good first issue` | how an in-place fast path can silently skip the write, and how a timing that looks too good exposes it |
-| [#122](https://github.com/lexing-2026/TensorPlay/issues/122) | loss kernels, CPU | `good first issue` | how a row-wise loss is assembled from norms, and why a hand-written loop can lose 20x to the same math expressed with ordinary ops |
-| [#120](https://github.com/lexing-2026/TensorPlay/issues/120) | vector math, CPU | `help wanted` | how the vector math layer gates its SIMD bodies behind compiler macros, and what a Windows build loses when it falls through |
-| [#121](https://github.com/lexing-2026/TensorPlay/issues/121) | arithmetic / pointwise, CPU | `help wanted` | how 200 vector fast paths sit behind an arch macro, and what a Windows build loses when MSVC never matches it |
-
-| [#137](https://github.com/lexing-2026/TensorPlay/issues/137) | bindings, CPU | `good first issue` | how a packet binding is registered next to its public op, and what "too many positional arguments" from a zero-arg stub tells you |
-| [#138](https://github.com/lexing-2026/TensorPlay/issues/138) | loss kernels, CPU | `good first issue` | how a probability-domain loss validates its input, and why a bounds check that rejects `0.5` is reading the wrong buffer |
-| [#139](https://github.com/lexing-2026/TensorPlay/issues/139) | loss kernels, CPU | `good first issue` | how CTC reads `input_lengths` against the time axis, and why the packet and the public op disagree |
-| [#140](https://github.com/lexing-2026/TensorPlay/issues/140) | sampling, CPU | `performance` | how a categorical sampler turns a row into a cumulative walk, and what a per-sample allocation costs at 256x256 |
-| [#135](https://github.com/lexing-2026/TensorPlay/issues/135) | loss kernels, CPU | `good first issue` | how an op's Python return type is decided, and why returning `(loss, total_weight)` breaks every caller that expects a tensor |
-The list is mirrored in the pinned **Newcomer tasks** issue and grows as
-maintainers triage new reports.
+| [#175](https://github.com/lexing-2026/TensorPlay/issues/175) | build, XPU backend | `help wanted` | how a backend is registered — device, allocator, base kernels, dispatch key — what a `USE_XPU` switch has to turn on, and why a silent host-memory fallback hides a missing device |
 
 ## What a good starter issue contains
 
