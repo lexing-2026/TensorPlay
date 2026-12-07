@@ -390,12 +390,16 @@ def _allocation_traceback(data_ptr: int):
 
 
 def _annotate_tensor(tensor, metadata: str):
-    r"""Attach ``metadata`` to the allocation backing ``tensor``."""
+    r"""Attach ``metadata`` to the allocation backing ``tensor``.
+
+    The annotation is recorded as its own trace event keyed to the base address
+    of the storage, so views and tensors with a nonzero storage offset annotate
+    the same allocation.
+    """
     if not tensor.is_cuda:
         raise ValueError(f"expected a CUDA tensor, got device {tensor.device}")
-    device = tensor.device.index if tensor.device.index is not None else 0
     _lcuda.annotate_memory(
-        int(tensor.untyped_storage().data_ptr()), str(metadata), int(device)
+        int(tensor.untyped_storage().data_ptr()), str(metadata)
     )
 
 

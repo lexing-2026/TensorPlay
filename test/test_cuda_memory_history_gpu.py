@@ -85,6 +85,48 @@ def test_snapshot_text_views_accept_history():
         cuda_memory._record_memory_history(None)
 
 
+def test_annotate_records_call_site():
+    device = _cuda_device()
+    tp.cuda.init()
+    tp.cuda.empty_cache()
+    cuda_memory._set_memory_metadata("thread-label")
+    cuda_memory._record_memory_history(
+        "all", context="all", max_entries=100000, clear_history=True
+    )
+    try:
+        x = tp.randn((16, 16), device=device)
+        ptr = int(x.untyped_storage().data_ptr())
+        cuda_memory._annotate_tensor(x, "packed-into-graph")
+
+        snapshot = cuda_memory._snapshot()
+        annotations = [
+            entry
+            for trace in snapshot["device_traces"]
+            for entry in trace
+            if entry["action"] == "annotate"
+        ]
+        assert annotations, "no annotate event recorded"
+        annotation = annotations[-1]
+        assert annotation["addr"] == ptr
+        assert annotation["user_metadata"] == "packed-into-graph"
+        # The event is keyed to the live slice, so it carries its real size.
+        assert annotation["size"] == x.numel() * x.itemsize()
+        assert annotation["frames"], "annotation lost its call site"
+
+        # Thread metadata still labels ordinary events, and it does not
+        # overwrite the annotation string.
+        allocs = [
+            entry
+            for trace in snapshot["device_traces"]
+            for entry in trace
+            if entry["action"] == "alloc"
+        ]
+        assert allocs[-1]["user_metadata"] == "thread-label"
+    finally:
+        cuda_memory._set_memory_metadata("")
+        cuda_memory._record_memory_history(None)
+
+
 def test_snapshot_flamegraph_views():
     device = _cuda_device()
     tp.cuda.init()

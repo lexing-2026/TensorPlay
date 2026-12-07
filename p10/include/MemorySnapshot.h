@@ -61,5 +61,10 @@ P10_API std::vector<MemorySegmentSnapshot> memory_snapshot(int device = -1);
 // capture was off.
 P10_API std::vector<MemoryFrame> memory_allocation_frames(void* address);
 
+// Records an annotation event for the live allocation starting at ``address``.
+// Does nothing when the address is not a live allocation or history recording
+// is off.
+P10_API void annotate_allocation(void* address, const std::string& metadata);
+
 } // namespace cuda
 } // namespace tensorplay

@@ -43,6 +43,7 @@ __all__ = [
     "trace",
     "trace_plot",
     "segment_plot",
+    "profile_plot",
 ]
 
 

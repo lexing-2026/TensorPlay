@@ -79,7 +79,9 @@ void append(Recorder& rec, TraceEntry entry) {
     entry.time_us =
         std::chrono::duration<double, std::micro>(Clock::now() - rec.epoch)
             .count();
-    entry.user_metadata = t_metadata;
+    // An annotate event carries its own string; every other event is stamped
+    // with the thread's current metadata label.
+    if (entry.action != Action::Annotate) entry.user_metadata = t_metadata;
     rec.events.push_back(std::move(entry));
     if (rec.settings.max_entries != static_cast<size_t>(-1) &&
         rec.events.size() > rec.settings.max_entries) {
@@ -223,9 +225,11 @@ void record_snapshot() {
     record(Action::Snapshot, nullptr, 0, -1, 0, 0, 0, 0);
 }
 
-void record_annotate(void* addr, size_t size, int device,
-                     const std::string& metadata, uint32_t stack) {
-    record(Action::Annotate, addr, size, device, 0, 0, 0, stack, metadata);
+void record_annotate(void* addr, size_t size, int device, int64_t stream,
+                     uint64_t pool_id, const std::string& metadata,
+                     uint32_t stack) {
+    record(Action::Annotate, addr, size, device, stream, pool_id, 0, stack,
+           metadata);
 }
 
 std::vector<TraceEntry> trace(bool cuda) {

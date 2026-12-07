@@ -106,6 +106,13 @@ void init_distributed_autograd(py::module_& m);
 namespace tensorplay {
 class Exception;
 
+// Captures the calling thread's Python frames for allocation-history context.
+// Must be called with the interpreter lock held; the allocator consumes the
+// captured frames from its own thread of control.
+namespace python {
+void tpx_memory_history_capture_site();
+}  // namespace python
+
 // Single source of truth for C++ -> Python exception translation, shared by
 // the pybind11 translator and the METH_FASTCALL bridge (defined in
 // CPythonBridge.cpp): maps p10 exception kinds to their Python types (incl.

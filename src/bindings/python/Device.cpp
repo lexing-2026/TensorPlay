@@ -695,12 +695,19 @@ void init_device(py::module_& m) {
     }, "data_ptr"_a,
        "Allocation frames for a live pointer, or None");
 
-    cuda.def("annotate_memory", [](uint64_t data_ptr, const std::string& metadata,
-                                   int device) {
-        tensorplay::cuda::memhist::record_annotate(
-            reinterpret_cast<void*>(data_ptr), 0, device, metadata, 0);
-    }, "data_ptr"_a, "metadata"_a, "device"_a = -1,
-       "Record an annotation event against an allocation");
+    cuda.def("annotate_memory", [](uint64_t data_ptr, const std::string& metadata) {
+#ifdef USE_CUDA
+        // Capture the annotation's own call site while the interpreter lock is
+        // held; the allocator interns those frames under its own lock.
+        tensorplay::python::tpx_memory_history_capture_site();
+        tensorplay::cuda::annotate_allocation(
+            reinterpret_cast<void*>(data_ptr), metadata);
+#else
+        (void)data_ptr;
+        (void)metadata;
+#endif
+    }, "data_ptr"_a, "metadata"_a,
+       "Record an annotation event against a live allocation");
 
     cuda.def("set_memory_metadata", [](const std::string& metadata) {
         tensorplay::cuda::memhist::set_thread_metadata(metadata);

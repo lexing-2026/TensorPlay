@@ -122,6 +122,7 @@ TENSORPLAY_API void record_oom(size_t requested, size_t device_free,
                                int device);
 TENSORPLAY_API void record_snapshot();
 TENSORPLAY_API void record_annotate(void* addr, size_t size, int device,
+                                    int64_t stream, uint64_t pool_id,
                                     const std::string& metadata,
                                     uint32_t stack);
 

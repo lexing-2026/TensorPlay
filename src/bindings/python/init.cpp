@@ -108,6 +108,18 @@ void tpx_prof_capture_site() {
     }
 }
 
+void tpx_memory_history_capture_site() {
+    if (!tensorplay::cuda::memhist::context_enabled()) return;
+    std::vector<tensorplay::prof::ProfFrame> frames = current_python_frames();
+    if (frames.empty()) return;
+    std::vector<tensorplay::cuda::memhist::Frame> mem_frames;
+    mem_frames.reserve(frames.size());
+    for (const auto& frame : frames) {
+        mem_frames.push_back({frame.file, frame.func, frame.line});
+    }
+    tensorplay::cuda::memhist::set_pending_stack(std::move(mem_frames));
+}
+
 } // namespace python
 } // namespace tensorplay
 

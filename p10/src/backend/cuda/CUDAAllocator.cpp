@@ -1061,6 +1061,8 @@ private:
         memory_snapshot(int device);
     friend std::vector<MemoryFrame> tensorplay::cuda::
         memory_allocation_frames(void* address);
+    friend void tensorplay::cuda::annotate_allocation(
+        void* address, const std::string& metadata);
 
     std::unordered_map<std::string, uint64_t> memoryStatsSnapshot(int device) {
         device = normalizeDevice(device);
@@ -1083,6 +1085,21 @@ private:
         auto it = live_blocks_.find(address);
         if (it == live_blocks_.end()) return {};
         return resolveFrames(it->second->context_stack);
+    }
+
+    // Records an annotation against a live allocation.  The event carries the
+    // slice's real size, stream and pool so the timeline can place it exactly
+    // where the allocation lives, and the annotation call site as context.
+    void annotateBlock(void* address, const std::string& metadata) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = live_blocks_.find(address);
+        if (it == live_blocks_.end()) return;
+        Block* block = it->second.get();
+        const uint32_t stack = memhist::capture_stack();
+        memhist::record_annotate(
+            address, block->requested_size, block->device,
+            reinterpret_cast<int64_t>(block->allocation_stream), block->pool_id,
+            metadata, stack);
     }
 
     void emptyCacheDevice(int device) {
@@ -1403,6 +1420,10 @@ std::vector<MemorySegmentSnapshot> memory_snapshot(int device) {
 
 std::vector<MemoryFrame> memory_allocation_frames(void* address) {
     return AllocatorState::instance().allocationFrames(address);
+}
+
+void annotate_allocation(void* address, const std::string& metadata) {
+    AllocatorState::instance().annotateBlock(address, metadata);
 }
 
 } // namespace tensorplay::cuda
