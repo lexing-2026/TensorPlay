@@ -520,7 +520,9 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/BincountKernels.cu
         src/backend/cuda/SearchsortedKernels.cu
         src/backend/cuda/ScanKernels.cu
-        src/backend/cuda/ReduceSumProdKernels.cu
+        src/backend/cuda/ReduceSumKernels.cu
+        src/backend/cuda/ReduceNanSumKernels.cu
+        src/backend/cuda/ReduceProdKernels.cu
         src/backend/cuda/ReduceMaxValuesKernels.cu
         src/backend/cuda/ReduceMinValuesKernels.cu
         src/backend/cuda/ReduceAMinMaxKernels.cu
