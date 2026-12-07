@@ -156,7 +156,11 @@ __global__ void sr_mean_divide_kernel(int64_t n, T* data,
 // stream-wide wait on every call.  The device assertion stays active in
 // release builds.
 __device__ __forceinline__ void sr_check_index(int64_t idx, int64_t size) {
+#if defined(__ILUVATAR__)
+    if (idx < 0 || idx >= size) __trap();
+#else
     assert(idx >= 0 && idx < size);
+#endif
 }
 
 template <typename T>

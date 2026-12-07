@@ -8,12 +8,15 @@
 
 #include <cuda_runtime.h>
 
+#if !defined(__ILUVATAR__)
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#endif
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 #include "Atomic.cuh"
@@ -21,6 +24,16 @@
 namespace tensorplay {
 namespace cuda {
 namespace {
+
+__device__ __forceinline__ void bag_check_condition(bool cond) {
+#if defined(__ILUVATAR__)
+  if (!cond) {
+    __trap();
+  }
+#else
+  assert(cond);
+#endif
+}
 
 #define CUDA_CHECK(condition)                                                  \
   do {                                                                         \
@@ -104,8 +117,7 @@ __global__ void bag_layout_size_kernel(const IndexT* __restrict__ offsets,
   for (int step = kWarp / 2; step > 0; step >>= 1) {
     count += __shfl_down_sync(kWaveMask, count, step, kWarp);
   }
-  assert(__ballot_sync(kWaveMask, invalid) == 0 &&
-         "embedding_bag: index out of range in the embedding table");
+  bag_check_condition(__ballot_sync(kWaveMask, invalid) == 0);
   if (threadIdx.x == 0) {
     starts[bag] = start;
     ends[bag] = end;
@@ -172,6 +184,81 @@ __global__ void bag_forward_split_kernel(const T* __restrict__ weight,
   }
 }
 
+// Packed 2-element (32-bit word) forward kernel for 16-bit storage types:
+// 64-lane wavefronts issue 256-byte coalesced transactions (4 bytes per lane),
+// halving both global load instructions and block count relative to scalar.
+template <typename T, typename IndexT>
+__global__ void bag_forward_split_vec2_kernel(
+    const uint32_t* __restrict__ weight_u32,
+    int64_t D_pairs,
+    const IndexT* __restrict__ indices,
+    const T* __restrict__ per_sample_weights,
+    const int64_t* __restrict__ starts,
+    const int64_t* __restrict__ ends,
+    const int64_t* __restrict__ bag_size,
+    int64_t num_bags, int64_t mode,
+    int64_t padding_idx,
+    uint32_t* __restrict__ output_u32,
+    int64_t d_tiles) {
+  static_assert(sizeof(T) == 2, "vec2 kernel requires 16-bit storage type");
+  __shared__ float partial0[kBagSplitRows * kWarp];
+  __shared__ float partial1[kBagSplitRows * kWarp];
+
+  const int64_t line = static_cast<int64_t>(blockIdx.x);
+  const int64_t bag = line / d_tiles;
+  if (bag >= num_bags) return;
+  const int64_t dp = (line % d_tiles) * kWarp + threadIdx.x;
+  const int64_t row = threadIdx.y;
+
+  const int64_t s = starts[bag];
+  const int64_t e = ends[bag];
+
+  const int64_t rows = blockDim.y;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  if (dp < D_pairs) {
+    for (int64_t i = s + row; i < e; i += rows) {
+      const int64_t r = static_cast<int64_t>(indices[i]);
+      const uint32_t word = weight_u32[r * D_pairs + dp];
+      T pair[2];
+      memcpy(pair, &word, sizeof(uint32_t));
+      float v0 = static_cast<float>(pair[0]);
+      float v1 = static_cast<float>(pair[1]);
+      if (per_sample_weights != nullptr) {
+        const float w = static_cast<float>(per_sample_weights[i]);
+        v0 *= w;
+        v1 *= w;
+      }
+      if (r != padding_idx) {
+        acc0 += v0;
+        acc1 += v1;
+      }
+    }
+  }
+  partial0[row * kWarp + threadIdx.x] = acc0;
+  partial1[row * kWarp + threadIdx.x] = acc1;
+  __syncthreads();
+
+  if (row == 0 && dp < D_pairs) {
+    for (int64_t r = 1; r < rows; ++r) {
+      acc0 += partial0[r * kWarp + threadIdx.x];
+      acc1 += partial1[r * kWarp + threadIdx.x];
+    }
+    if (mode == kBagMean) {
+      const int64_t count = bag_size[bag];
+      if (count > 0) {
+        const float inv = 1.0f / static_cast<float>(count);
+        acc0 *= inv;
+        acc1 *= inv;
+      }
+    }
+    T out_pair[2] = {static_cast<T>(acc0), static_cast<T>(acc1)};
+    uint32_t out_word;
+    memcpy(&out_word, out_pair, sizeof(uint32_t));
+    output_u32[bag * D_pairs + dp] = out_word;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Forward, max: one thread owns one (bag, feature) pair.  Feature-major
 // threading keeps the weight and output accesses coalesced, and the index
@@ -229,7 +316,7 @@ __global__ void bag_counts_kernel(const IndexT* __restrict__ indices,
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= numel) return;
   const int64_t r = static_cast<int64_t>(indices[i]);
-  assert(r >= 0 && r < num_weights);
+  bag_check_condition(r >= 0 && r < num_weights);
   if (r == padding_idx) return;
   tp_atomic_add64(reinterpret_cast<unsigned long long*>(counts + r), 1ULL);
   (void)num_weights;
@@ -459,13 +546,27 @@ void launch_bag_forward(const Tensor& weight, const Tensor& indices,
     return;
   }
 
-  const int64_t d_tiles = (D + kWarp - 1) / kWarp;
-  const int64_t lines = num_bags * d_tiles;
-  // Splitting a bag over several warps pays off only when a bag is long
-  // enough to keep every warp busy; with many short bags the extra rows would
-  // just multiply the thread count past the work.
   const int64_t per_bag = indices.numel() / std::max<int64_t>(num_bags, 1);
   const int rows = per_bag >= 128 ? 8 : per_bag >= 32 ? 4 : per_bag >= 8 ? 2 : 1;
+  if constexpr (sizeof(T) == 2) {
+    if ((D & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(weight_ptr) & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(output.data_ptr()) & 3) == 0) {
+      const int64_t d_pairs = D / 2;
+      const int64_t d_tiles = (d_pairs + kWarp - 1) / kWarp;
+      const int64_t lines = num_bags * d_tiles;
+      const dim3 block(kWarp, static_cast<unsigned>(rows));
+      bag_forward_split_vec2_kernel<T, IndexT>
+          <<<static_cast<unsigned>(lines), block, 0, stream>>>(
+              reinterpret_cast<const uint32_t*>(weight_ptr), d_pairs, index_ptr,
+              psw_ptr, layout.starts, layout.ends,
+              layout.bag_size.data_ptr<int64_t>(), num_bags, mode, padding_idx,
+              static_cast<uint32_t*>(output.data_ptr()), d_tiles);
+      return;
+    }
+  }
+  const int64_t d_tiles = (D + kWarp - 1) / kWarp;
+  const int64_t lines = num_bags * d_tiles;
   const dim3 block(kWarp, static_cast<unsigned>(rows));
   bag_forward_split_kernel<T, acc_t, IndexT>
       <<<static_cast<unsigned>(lines), block, 0, stream>>>(

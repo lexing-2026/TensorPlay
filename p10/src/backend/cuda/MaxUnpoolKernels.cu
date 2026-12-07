@@ -14,10 +14,12 @@
 #include <vector>
 #include <string>
 
+#if !defined(__ILUVATAR__)
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#endif
 #include "OutWrite.h"
 
 namespace tensorplay {
@@ -36,7 +38,11 @@ __global__ void max_unpool_fwd_kernel(const int64_t numel, const T* __restrict__
     if (i >= numel) return;
     const int64_t plane = i / input_image;
     const int64_t maxp = indices[i];
+#if defined(__ILUVATAR__)
+    if (maxp < 0 || maxp >= output_image) __trap();
+#else
     assert(maxp >= 0 && maxp < output_image);
+#endif
     output[plane * output_image + maxp] = input[i];
 }
 
@@ -49,7 +55,11 @@ __global__ void max_unpool_bwd_kernel(const int64_t numel, const T* __restrict__
     if (i >= numel) return;
     const int64_t plane = i / input_image;
     const int64_t maxp = indices[i];
+#if defined(__ILUVATAR__)
+    if (maxp < 0 || maxp >= output_image) __trap();
+#else
     assert(maxp >= 0 && maxp < output_image);
+#endif
     grad_input[i] = grad_output[plane * output_image + maxp];
 }
 

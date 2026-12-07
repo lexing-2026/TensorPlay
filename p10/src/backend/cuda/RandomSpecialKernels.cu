@@ -17,11 +17,13 @@
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 
-// The rejection asserts below must survive an optimized build.
+// The rejection checks below must survive an optimized build.
+#if !defined(__ILUVATAR__)
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -72,7 +74,11 @@ __global__ void poisson_fill_impl(int64_t numel, PhiloxCudaState philox_args,
     const double lambda = static_cast<double>(in_data[idx]);
     // Checked in the sampling pass: probing the rates from the host would cost
     // a reduction and a synchronization for every call that is valid.
+#if defined(__ILUVATAR__)
+    if (!(lambda >= 0)) __trap();
+#else
     assert(lambda >= 0 && "invalid Poisson rate, expected rate to be non-negative");
+#endif
     out_data[idx] = static_cast<scalar_t>(curand_poisson(&state, lambda));
 }
 

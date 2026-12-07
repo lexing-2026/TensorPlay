@@ -10,12 +10,15 @@
 #include "AdvancedIndex.h"
 #include "Context.h"
 #include "OpMathType.h"
+#include "Atomic.cuh"
 #include "tensorplay/ops/TPXOpsGenerated.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#if !defined(__ILUVATAR__)
 #include <cassert>
+#endif
 #include <cstdint>
 #include <optional>
 #include <type_traits>
@@ -23,6 +26,16 @@
 
 namespace tensorplay {
 namespace cuda {
+
+__device__ __forceinline__ void index_put_check_bounds(int64_t index, int64_t size) {
+#if defined(__ILUVATAR__)
+    if (index < -size || index >= size) {
+        __trap();
+    }
+#else
+    assert(index >= -size && index < size && "index out of bounds");
+#endif
+}
 
 #define CUDA_CHECK(condition) \
   do { \
@@ -82,8 +95,7 @@ __global__ void index_put_direct_kernel(int64_t numel,
         for (int k = 0; k < g.num_indices; ++k) {
             int64_t index = *reinterpret_cast<const int64_t*>(
                 g.index_ptrs[k] + index_offsets[k]);
-            assert(index >= -g.indexed_sizes[k] && index < g.indexed_sizes[k] &&
-                   "index out of bounds");
+            index_put_check_bounds(index, g.indexed_sizes[k]);
             if (index < 0) index += g.indexed_sizes[k];
             dst_offset += index * g.indexed_strides[k];
         }
@@ -160,6 +172,90 @@ bool try_index_put_rows(Tensor& self, const std::vector<std::optional<Tensor>>& 
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+// Fast non-deterministic row-wise atomic accumulate for 1D index on dim 0:
+// avoids host-device syncs (min/max) and sorting when determinism is not requested.
+template <typename scalar_t, typename index_t>
+__global__ void index_put_accumulate_rows_atomic_kernel(
+    int64_t num_rows, int64_t row_elems, int64_t indexed_size,
+    scalar_t* __restrict__ dst, const scalar_t* __restrict__ src,
+    const index_t* __restrict__ ip, bool check_bounds) {
+    const int64_t row = static_cast<int64_t>(blockIdx.y);
+    if (row >= num_rows) return;
+    int64_t index = static_cast<int64_t>(ip[row]);
+    if (check_bounds) {
+        index_put_check_bounds(index, indexed_size);
+    }
+    if (index < 0) index += indexed_size;
+    scalar_t* out = dst + index * row_elems;
+    const scalar_t* in = src + row * row_elems;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         c < row_elems; c += step) {
+        atomicAdd(out + c, in[c]);
+    }
+}
+
+bool try_index_put_accumulate_rows_atomic(
+    Tensor& self, const std::vector<std::optional<Tensor>>& indices,
+    const Tensor& value, bool unsafe) {
+    if (indices.size() != 1 || !indices[0].has_value()) return false;
+    const Tensor& index = *indices[0];
+    if (index.dim() != 1 || !self.is_contiguous() || !index.is_contiguous()) {
+        return false;
+    }
+    if (index.dtype() != DType::Int64 && index.dtype() != DType::Int32) {
+        return false;
+    }
+    const int64_t num_rows = index.size(0);
+    if (num_rows == 0) return true;
+    if (num_rows > 65535) return false;
+    if (self.size(0) <= 0) return false;
+    // Value must match (num_rows, self.size(1), ...) and be contiguous.
+    if (value.dim() != self.dim() || !value.is_contiguous() ||
+        value.size(0) != num_rows) {
+        return false;
+    }
+    for (int64_t d = 1; d < self.dim(); ++d) {
+        if (value.size(d) != self.size(d)) return false;
+    }
+    const int64_t row_elems = self.numel() / self.size(0);
+    if (row_elems <= 0) return true;
+    const int threads =
+        row_elems >= 256 ? 256 : (row_elems >= 128 ? 128 : 64);
+    const unsigned x_blocks = static_cast<unsigned>(
+        std::min<int64_t>((row_elems + threads - 1) / threads, 65535));
+    const dim3 grid(x_blocks, static_cast<unsigned>(num_rows));
+    auto stream = getCurrentCUDAStream().stream();
+
+#define TP_LAUNCH_ACCUM_ROWS(ctype, idx_t)                                     \
+    index_put_accumulate_rows_atomic_kernel<ctype, idx_t>                      \
+        <<<grid, threads, 0, stream>>>(                                        \
+            num_rows, row_elems, self.size(0), self.data_ptr<ctype>(),         \
+            value.data_ptr<ctype>(), index.data_ptr<idx_t>(), !unsafe)
+
+    auto dispatch_index = [&](auto tag) -> bool {
+        using ctype = decltype(tag);
+        if (index.dtype() == DType::Int32) {
+            TP_LAUNCH_ACCUM_ROWS(ctype, int32_t);
+        } else {
+            TP_LAUNCH_ACCUM_ROWS(ctype, int64_t);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    };
+#undef TP_LAUNCH_ACCUM_ROWS
+
+    switch (self.dtype()) {
+        case DType::Float32: return dispatch_index(float{});
+        case DType::Float64: return dispatch_index(double{});
+        case DType::Float16: return dispatch_index(tensorplay::Half{});
+        case DType::BFloat16: return dispatch_index(tensorplay::BFloat16{});
+        case DType::Int32: return dispatch_index(int32_t{});
+        case DType::Int64: return dispatch_index(int64_t{});
+        default: return false;
+    }
 }
 
 void index_put_direct(const indexing::native::AdvancedIndex& info,
@@ -404,6 +500,11 @@ Tensor& index_put_impl_cuda(Tensor& self,
              "Index put requires the source and destination dtypes match, got ",
              toString(self.dtype()), " for the destination and ",
              toString(value.dtype()), " for the source.");
+    if (accumulate && !globalContext().deterministicAlgorithms()) {
+        if (try_index_put_accumulate_rows_atomic(self, indices, value, unsafe)) {
+            return self;
+        }
+    }
     if (accumulate ||
         (globalContext().deterministicAlgorithms() && value.numel() > 1)) {
         index_put_with_sort(self, indices, value, accumulate, unsafe);

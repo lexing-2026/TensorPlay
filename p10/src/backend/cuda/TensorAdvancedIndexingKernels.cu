@@ -61,7 +61,11 @@ __global__ void index_fast1_kernel(
         const auto byte_offsets = offsets.get(static_cast<uint32_t>(i));
         int64_t index = *reinterpret_cast<const int64_t*>(
             index_ptr + byte_offsets[1]);
+#if defined(__ILUVATAR__)
+        if (index < -indexed_size || index >= indexed_size) __trap();
+#else
         assert(index >= -indexed_size && index < indexed_size);
+#endif
         if (index < 0) index += indexed_size;
         const int64_t source_offset =
             static_cast<int64_t>(byte_offsets[0]) + index * indexed_stride;
@@ -103,7 +107,11 @@ __global__ void index_general_kernel(
         for (int k = 0; k < g.num_indices; ++k) {
             int64_t index = *reinterpret_cast<const int64_t*>(
                 g.index_ptrs[k] + index_offsets[k]);
+#if defined(__ILUVATAR__)
+            if (index < -g.indexed_sizes[k] || index >= g.indexed_sizes[k]) __trap();
+#else
             assert(index >= -g.indexed_sizes[k] && index < g.indexed_sizes[k]);
+#endif
             if (index < 0) index += g.indexed_sizes[k];
             source_offset += index * g.indexed_strides[k];
         }

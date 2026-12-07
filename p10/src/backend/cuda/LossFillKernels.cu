@@ -21,11 +21,13 @@
 
 #include <cuda_runtime.h>
 
-// The rejection asserts below must survive an optimized build.
+// The rejection checks below must survive an optimized build.
+#if !defined(__ILUVATAR__)
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -311,10 +313,15 @@ __global__ void bce_elem_kernel_t(int64_t n, const T* x, const T* t,
     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     int64_t st = static_cast<int64_t>(blockDim.x) * gridDim.x;
     for (; i < n; i += st) {
+#if defined(__ILUVATAR__)
+        if (!(x[i] >= T(0) && x[i] <= T(1))) __trap();
+        if (!(t[i] >= T(0) && t[i] <= T(1))) __trap();
+#else
         assert(x[i] >= T(0) && x[i] <= T(1) &&
                "all elements of input should be between 0 and 1");
         assert(t[i] >= T(0) && t[i] <= T(1) &&
                "all elements of target should be between 0 and 1");
+#endif
         // (t-1) log(1-x) - t log(x), floored at -100 like the elementwise cap
         const T lx = ::fmax(::log(x[i]), T(-100.0));
         const T l1x = ::fmax(::log(T(1.0) - x[i]), T(-100.0));

@@ -42,8 +42,16 @@
 namespace tensorplay {
 namespace cuda {
 
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+// 64-lane wavefront architecture: 256 threads (4 waves) per block and 4 bytes
+// per lane (256-byte coalesced wave transaction) maximize HBM throughput while
+// avoiding wide-packet register pressure and redundant vector instantiations.
+constexpr uint32_t kLoopNumThreads = 256;
+constexpr int kLoopThreadWorkSize = 4;
+#else
 constexpr uint32_t kLoopNumThreads = 128;
 constexpr int kLoopThreadWorkSize = 4;
+#endif
 constexpr int kLoopBlockWorkSize =
     kLoopThreadWorkSize * static_cast<int>(kLoopNumThreads);
 
@@ -59,13 +67,17 @@ constexpr int loop_block_work_size() {
 // Widest vector, counted in scalars, that the vectorized path instantiates.
 constexpr int kLoopMaxVecSize = 4;
 
-// A warp feeds 16-byte transactions, so four scalars fill one when the result
-// is four bytes wide and eight do when it is two.  A two-byte result keeps
-// the wider vector; every other width stays at the cap above.
+// A warp feeds 16-byte transactions on 32-lane GPUs (four 4-byte or eight
+// 2-byte scalars per lane) and 4-byte-per-lane transactions on 64-lane
+// wavefront GPUs (one 4-byte, two 2-byte, or four 1-byte scalars per lane).
 template <typename func_t>
 constexpr int max_vec_size() {
     using return_t = typename tensorplay::function_traits<func_t>::result_type;
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+    return sizeof(return_t) == 1 ? 4 : (sizeof(return_t) == 2 ? 2 : 1);
+#else
     return sizeof(return_t) == 2 ? 8 : kLoopMaxVecSize;
+#endif
 }
 
 // Bytes the vectorized path moves per element slot: every operand the functor
@@ -94,11 +106,15 @@ constexpr size_t calc_io_size() {
 // at all can afford four transactions.
 template <size_t io_size>
 constexpr int vectorized_thread_work_size() {
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+    return 4;
+#else
     if constexpr (io_size == 1) {
         return 16;
     } else {
         return 8;
     }
+#endif
 }
 
 #define TP_LOOP_LAUNCH_BOUNDS(n) __launch_bounds__(n)
@@ -865,42 +881,45 @@ inline void launch_vectorized_kernel(int64_t N, const func_t& f,
             return;
         }
     }
-    switch (vec_size) {
-        case 4:
+    if constexpr (max_vec_size<func_t>() >= 4) {
+        if (vec_size == 4) {
             vectorized_elementwise_kernel<4, func_t, array_t>
                 <<<static_cast<unsigned>(grid), kLoopNumThreads, 0, stream>>>(
                     static_cast<int>(N), f, data, streaming);
             loop_launch_check("vectorized_elementwise_kernel<4>");
-            break;
-        case 2:
+            return;
+        }
+    }
+    if constexpr (max_vec_size<func_t>() >= 2) {
+        if (vec_size == 2) {
             vectorized_elementwise_kernel<2, func_t, array_t>
                 <<<static_cast<unsigned>(grid), kLoopNumThreads, 0, stream>>>(
                     static_cast<int>(N), f, data, streaming);
             loop_launch_check("vectorized_elementwise_kernel<2>");
-            break;
-        case 1: {
-            constexpr int input_arity =
-                tensorplay::function_traits<func_t>::arity;
-            auto input_calc = TrivialOffsetCalculator<input_arity>();
-            auto output_calc = TrivialOffsetCalculator<1>();
-            auto loader = memory::LoadWithoutCast();
-            auto storer = memory::StoreWithoutCast();
-            int64_t grid_unrolled = (N + kLoopBlockWorkSize - 1) /
-                                    kLoopBlockWorkSize;
-            unrolled_elementwise_kernel<kLoopThreadWorkSize, func_t, array_t,
-                                        decltype(input_calc),
-                                        decltype(output_calc),
-                                        memory::LoadWithoutCast,
-                                        memory::StoreWithoutCast>
-                <<<static_cast<unsigned>(grid_unrolled), kLoopNumThreads, 0,
-                   stream>>>(static_cast<int>(N), f, data, input_calc,
-                             output_calc, loader, storer);
-            loop_launch_check("unrolled_elementwise_kernel");
-            break;
+            return;
         }
-        default:
-            TP_CHECK(false, "Unexpected vectorization size");
     }
+    if (vec_size == 1) {
+        constexpr int input_arity =
+            tensorplay::function_traits<func_t>::arity;
+        auto input_calc = TrivialOffsetCalculator<input_arity>();
+        auto output_calc = TrivialOffsetCalculator<1>();
+        auto loader = memory::LoadWithoutCast();
+        auto storer = memory::StoreWithoutCast();
+        int64_t grid_unrolled = (N + kLoopBlockWorkSize - 1) /
+                                kLoopBlockWorkSize;
+        unrolled_elementwise_kernel<kLoopThreadWorkSize, func_t, array_t,
+                                    decltype(input_calc),
+                                    decltype(output_calc),
+                                    memory::LoadWithoutCast,
+                                    memory::StoreWithoutCast>
+            <<<static_cast<unsigned>(grid_unrolled), kLoopNumThreads, 0,
+               stream>>>(static_cast<int>(N), f, data, input_calc,
+                         output_calc, loader, storer);
+        loop_launch_check("unrolled_elementwise_kernel");
+        return;
+    }
+    TP_CHECK(false, "Unexpected vectorization size");
 }
 
 template <int elems_per_thread, typename func_t, typename array_t,

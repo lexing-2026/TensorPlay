@@ -616,6 +616,19 @@ inline bool launch_binary_vec(
     // indices, where the extra instructions are lost in the address arithmetic.
     if (count > std::numeric_limits<int>::max()) return false;
     const int n = static_cast<int>(count);
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+    // 64-lane wavefront architecture: 4 bytes per lane (256-byte wave
+    // transaction) with 256 threads per block saturates HBM bandwidth.
+    constexpr int kVec = sizeof(T) >= 4 ? 1 : static_cast<int>(4 / sizeof(T));
+    const T* pa = a.data_ptr<T>();
+    const T* pb = b.data_ptr<T>();
+    T* py = y.data_ptr<T>();
+    const uintptr_t align_mask = sizeof(T) * kVec - 1;
+    if ((reinterpret_cast<uintptr_t>(pa) | reinterpret_cast<uintptr_t>(pb) |
+         reinterpret_cast<uintptr_t>(py)) & align_mask) return false;
+
+    dim3 block(256);
+#else
     // One 16-byte pack per thread: the widest single load/store transaction, so
     // the address stream is one pack per operand regardless of element type.
     constexpr int kVec = 16 / sizeof(T);
@@ -629,6 +642,7 @@ inline bool launch_binary_vec(
     // 128 threads per block: at equal total threads the narrower block keeps
     // more blocks resident, and the block count carries the grid width.
     dim3 block(128);
+#endif
     const int vec_n = n / kVec;
     const int want = (vec_n + static_cast<int>(block.x) - 1) / static_cast<int>(block.x);
     dim3 grid(static_cast<unsigned>(want < 1 ? 1 : want));

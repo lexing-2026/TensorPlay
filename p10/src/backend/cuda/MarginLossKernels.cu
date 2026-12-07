@@ -21,11 +21,23 @@
 #include <tuple>
 #include <optional>
 
+#if !defined(__ILUVATAR__)
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#endif
 #include "Atomic.cuh"
+
+namespace {
+__device__ __forceinline__ void margin_check(bool cond) {
+#if defined(__ILUVATAR__)
+    if (!cond) __trap();
+#else
+    assert(cond);
+#endif
+}
+} // namespace
 #include "OutWrite.h"
 
 namespace tensorplay {
@@ -118,7 +130,7 @@ __global__ void multi_margin_fwd_kernel(T* __restrict__ output, const T* __restr
     const T* input_k = input + static_cast<size_t>(k) * dim;
     T* output_k = output + k;
     const int target_k = static_cast<int>(target[k]);
-    assert(target_k >= 0 && target_k < dim);
+    margin_check(target_k >= 0 && target_k < dim);
     const T input_target_k = input_k[target_k];
 
     buffer[threadIdx.x] = T(0);
@@ -151,7 +163,7 @@ __global__ void multi_margin_bwd_kernel(double* __restrict__ gradInput, const do
     const double* input_k = input + static_cast<size_t>(k) * dim;
     double* gradInput_k = gradInput + static_cast<size_t>(k) * dim;
     const int target_k = static_cast<int>(target[k]);
-    assert(target_k >= 0 && target_k < dim);
+    margin_check(target_k >= 0 && target_k < dim);
     const double input_target_k = input_k[target_k];
 
     const double* gradOutput_k = gradOutput + (reduce ? 0 : k);
@@ -200,7 +212,7 @@ __global__ void multilabel_fwd_kernel(T* __restrict__ output, const T* __restric
         for (int dt = 0; dt < dim; ++dt) {
             const int64_t idx = target_k[dt];
             if (idx < 0) break;
-            assert(idx < dim);
+            margin_check(idx < dim);
             is_target_k[idx] = T(1);
         }
     }
@@ -249,7 +261,7 @@ __global__ void multilabel_bwd_kernel(double* __restrict__ gradInput, const doub
     for (int dt = 0; dt < dim; ++dt) {
         const int64_t idx = target_k[dt];
         if (idx < 0) break;
-        assert(idx < dim);
+        margin_check(idx < dim);
         const double input_target = input_k[idx];
         double sum = 0;
         for (int d = threadIdx.x; d < dim; d += blockDim.x) {

@@ -11,10 +11,12 @@
 
 #include <cuda_runtime.h>
 
+#if !defined(__ILUVATAR__)
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <cassert>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -110,7 +112,11 @@ __global__ void unpack_small_lu(
             for (int i = 0; i < m; ++i) permutation[i] = i;
             for (int i = 0; i < k; ++i) {
                 const int target = pivots[batch * k + i];
+#if defined(__ILUVATAR__)
+                if (target < 1 || target > m) __trap();
+#else
                 assert(target >= 1 && target <= m);
+#endif
                 const int row = permutation[i];
                 permutation[i] = permutation[target - 1];
                 permutation[target - 1] = row;

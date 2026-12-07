@@ -200,7 +200,11 @@ __global__ void masked_scatter_size_check(
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int64_t selected =
             source_offsets[last] + (mask[last] ? int64_t(1) : int64_t(0));
+#if defined(__ILUVATAR__)
+        if (selected > source_size) __trap();
+#else
         assert(selected <= source_size);
+#endif
         (void)selected;
     }
 }

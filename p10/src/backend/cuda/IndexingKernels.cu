@@ -358,7 +358,28 @@ __global__ void index_fill_slice_kernel(int64_t n_idx, int64_t outer,
 // source row, so all of its requests land in one contiguous segment.  The
 // output is stored with a streaming hint because this kernel writes it and
 // never reads it back.
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+constexpr int kCellThreads = 64;
+
+template <typename IndexT>
+__global__ void index_select_u32_row_kernel(int64_t words_per_row, int64_t n_idx,
+                                            int64_t row,
+                                            const uint32_t* __restrict__ s,
+                                            const IndexT* __restrict__ ip,
+                                            uint32_t* __restrict__ d) {
+    const int64_t o = blockIdx.y;
+    const int64_t k = blockIdx.x;
+    int64_t iv = static_cast<int64_t>(ip[k]);
+    TP_INDEX_RANGE_GUARD(iv, row);
+    const uint32_t* source = s + (o * row + iv) * words_per_row;
+    uint32_t* destination = d + (o * n_idx + k) * words_per_row;
+    for (int64_t c = threadIdx.x; c < words_per_row; c += blockDim.x) {
+        destination[c] = source[c];
+    }
+}
+#else
 constexpr int kCellThreads = 32;
+#endif
 
 template <typename IndexT>
 __global__ void index_select_cell_kernel(int64_t cells, int64_t n_idx,
@@ -442,6 +463,23 @@ bool launch_index_select_slice_vec(int64_t n_idx, int64_t inner, int64_t row,
     if (n_idx > 2147483647 || outer > 65535) return false;
     const int64_t row_bytes =
         inner * static_cast<int64_t>(self.itemsize());
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+    if (row_bytes > 0 && row_bytes % 4 == 0 &&
+        (reinterpret_cast<uintptr_t>(self.data_ptr()) & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(result.data_ptr()) & 3) == 0) {
+        const int64_t words = row_bytes / 4;
+        const int threads =
+            words >= 256 ? 256 : (words >= 128 ? 128 : 64);
+        index_select_u32_row_kernel<IndexT><<<
+            dim3(static_cast<unsigned>(n_idx), static_cast<unsigned>(outer)),
+            threads, 0, stream>>>(
+            words, n_idx, row,
+            static_cast<const uint32_t*>(self.data_ptr()),
+            index.data_ptr<IndexT>(),
+            static_cast<uint32_t*>(result.data_ptr()));
+        return true;
+    }
+#endif
     if (row_bytes % 16 != 0) return false;
     if (!vec_slice_ok(self.data_ptr(), result.data_ptr())) return false;
     const int64_t cells = row_bytes / 16;
