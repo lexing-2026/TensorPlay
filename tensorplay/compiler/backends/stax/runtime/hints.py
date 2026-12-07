@@ -165,6 +165,13 @@ class TritonMeta(typing.TypedDict, total=False):
 # 只碰 4G 以内。区别只在它们放在参数列表里的哪一层。装着的发射器认哪一种，
 # 决定了这里该返回哪一种；返回另一种，参数的性质就会被读成没有。
 
+def _is_corex() -> bool:
+    return bool(
+        getattr(tensorplay.version, "corex", None)
+        or getattr(tensorplay.version, "corex_arch", None)
+    )
+
+
 try:
     import triton
     import triton.backends.compiler
@@ -177,9 +184,20 @@ try:
             divisible_by_16=None,
             equal_to_1=None,
             pointer_range_32=None,
+            corex_stride=None,
         ):
             """每一层的性质，逐个参数写出来。"""
 
+            if hasattr(AttrsDescriptor, "from_dict"):
+                arg_properties = {
+                    "tt.divisibility": divisible_by_16,
+                    "tt.equal_to": equal_to_1,
+                }
+                if corex_stride:
+                    arg_properties["tt.corex_stride"] = corex_stride
+                return AttrsDescriptor.from_dict(
+                    {"arg_properties": arg_properties, "cls": AttrsDescriptor.__name__}
+                )
             d = AttrsDescriptor()
             if divisible_by_16 is not None:
                 d.divisibility_16 = divisible_by_16
@@ -196,6 +214,7 @@ try:
             divisible_by_16=None,
             equal_to_1=None,
             pointer_range_32=None,
+            corex_stride=None,
         ):
             """同一件事，写成每个参数下标的集合。
 
@@ -215,20 +234,33 @@ try:
             divisible_by_16=None,
             equal_to_1=None,
             pointer_range_32=None,
+            corex_stride=None,
         ):
             """同一件事，写成按参数下标归拢的属性表。
 
-            一个参数可以同时有两种性质，所以两种是分开归拢再并到一起的，
+            一个参数可以同时有多种性质，所以各类性质分开归拢再并到一起，
             而不是各写一张表。
             """
 
-            result = {(x,): [["tt.divisibility", 16]] for x in (divisible_by_16 or ())}
+            divisibility = 4 if _is_corex() else 16
+            result = {
+                (x,): [["tt.divisibility", divisibility]]
+                for x in (divisible_by_16 or ())
+            }
             for x in pointer_range_32 or ():
                 key = (x,)
                 if key in result:
                     result[key].append(["tt.pointer_range", 32])
                 else:
                     result[key] = [["tt.pointer_range", 32]]
+            if corex_stride:
+                for x, stride in corex_stride.items():
+                    key = (x,)
+                    entry = ["tt.corex_stride", int(stride)]
+                    if key in result:
+                        result[key].append(entry)
+                    else:
+                        result[key] = [entry]
             return result
 
 except ImportError:
@@ -245,10 +277,12 @@ except ImportError:
             divisible_by_16=None,
             equal_to_1=None,
             pointer_range_32=None,
+            corex_stride=None,
         ):
             self.divisible_by_16 = divisible_by_16
             self.equal_to_1 = equal_to_1
             self.pointer_range_32 = pointer_range_32
+            self.corex_stride = corex_stride
 
 
 TRITON_MAX_BLOCK = {

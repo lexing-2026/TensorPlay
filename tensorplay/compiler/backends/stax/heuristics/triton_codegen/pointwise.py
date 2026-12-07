@@ -69,6 +69,17 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             or tp_meta.get("max_autotune_pointwise")
         ):
             return [triton_config_fn(size_hints, bs)]
+        if getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None):
+            # CoreX uses 64-lane warps and prefers 4-byte loads per thread
+            # (XBLOCK / num_warps >= 128 for fp16/bf16).
+            bs_corex = max(512, bs)
+            x0 = min(bs_corex, size_hints["x"])
+            x1 = min(bs_corex // 2, size_hints["x"])
+            return [
+                triton_config_fn(size_hints, x0, num_elements_per_warp=128),
+                triton_config_fn(size_hints, x1, num_elements_per_warp=128),
+                *hinted_configs,
+            ]
         return [
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),

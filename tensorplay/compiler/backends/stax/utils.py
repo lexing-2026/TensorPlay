@@ -2106,10 +2106,19 @@ def expr_fits_within_32bit(e: sympy.Expr) -> bool:
     return has_guarding_hint(e) and guarding_hint_or_throw(e) <= int_max
 
 
+def is_corex() -> bool:
+    """Return True when running on a CoreX build."""
+    return bool(
+        getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
+    )
+
+
 def device_supports_fp64(device: tp.device | None) -> bool:
     """Check if the given device supports float64."""
     if device is not None and device.type == "xpu":
         return tp.cuda.get_device_properties(device).has_fp64
+    if device is not None and device.type == "cuda" and is_corex():
+        return False
     return True
 
 
@@ -3375,6 +3384,8 @@ def triton_type(dtype: tp.dtype) -> str:
     """The name a kernel's language spells this type by."""
 
     triton_type_name = _triton_type_re.sub("tl.", str(dtype))
+    if triton_type_name == "tl.float64" and is_corex():
+        return "tl.float32"
     return _triton_type_mapping.get(triton_type_name, triton_type_name)
 
 

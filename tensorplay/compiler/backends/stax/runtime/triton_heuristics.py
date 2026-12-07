@@ -2986,6 +2986,16 @@ class CachingAutotuner(KernelInterface):
                     "launch_pdl": compile_meta.get("launch_pdl", False),
                 }
             )
+            if getattr(tp.version, "corex", None) or getattr(
+                tp.version, "corex_arch", None
+            ):
+                if "use_sme" in compile_meta:
+                    options["use_sme"] = int(compile_meta["use_sme"])
+                else:
+                    visitor_sme = getattr(
+                        getattr(self.fn, "visitor", None), "use_sme", None
+                    )
+                    options["use_sme"] = 1 if visitor_sme else 0
             if compile_meta.get("disable_ftz", False):
                 options["enable_reflect_ftz"] = False
             for k in tlx_only_cuda_options():
@@ -3015,11 +3025,14 @@ class CachingAutotuner(KernelInterface):
         # Where the signature names a type, and where it names a constant
         # instead, are the two halves of what the runtime is told: a type says
         # how to read an argument, a constant says the argument is not read.
+        configs_meta = compile_meta.get("configs")
+        attrs = configs_meta[0] if configs_meta else None
         compile_args = (
             ASTSource(
                 self.fn,
                 compile_meta["signature"],
                 compile_meta["constants"],
+                attrs,
             ),
         )
 
@@ -3863,15 +3876,26 @@ def check_max_block(cfg: dict[str, int]):
                 )
 
 
+def _default_warp_size() -> int:
+    if tp.version.hip or getattr(tp.version, "corex", None) or getattr(
+        tp.version, "corex_arch", None
+    ):
+        return 64
+    return 32
+
+
 def _num_warps(
     num_warps,
     max_num_warps=8,
     min_num_warps=2,
     register_intensive=False,
     *,
-    warp_size: int = 32,
+    warp_size: int | None = None,
 ):
-    if warp_size == 64:
+    if warp_size is None:
+        warp_size = _default_warp_size()
+    # Only ROCm/HIP halves warp counts for 64-lane waves; CoreX keeps the full warp budget.
+    if warp_size == 64 and tp.version.hip:
         max_num_warps = (max_num_warps + 1) // 2
         min_num_warps = (min_num_warps + 1) // 2
     if register_intensive:
@@ -3879,11 +3903,16 @@ def _num_warps(
     return next_power_of_2(min(max(num_warps, min_num_warps), max_num_warps))
 
 
-def _check_max_grid_x(size_hints, x, num_warps, *, warp_size: int = 32):
+def _check_max_grid_x(size_hints, x, num_warps, *, warp_size: int | None = None):
+    if warp_size is None:
+        warp_size = _default_warp_size()
     max_grid_x = 2147483647
     max_block_x = TRITON_MAX_BLOCK["X"]
     num_blocks = (size_hints["x"] + x - 1) // x
-    if tp.version.hip:
+    is_corex_build = bool(
+        getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
+    )
+    if tp.version.hip or is_corex_build:
         while (
             num_blocks * num_warps * warp_size > max_grid_x
             and x < size_hints["x"]
@@ -3913,8 +3942,10 @@ def triton_config(
     waves_per_eu=None,
     kpack=None,
     *,
-    warp_size: int = 32,
+    warp_size: int | None = None,
 ) -> Config:
+    if warp_size is None:
+        warp_size = _default_warp_size()
     target = conditional_product(x, y, z)
     if conditional_product(*size_hints.values()) < target:
         target //= 8
@@ -4145,9 +4176,12 @@ def triton_config_reduction(
     reduction_hint=None,
     min_num_warps=None,
     *,
-    warp_size: int = 32,
+    warp_size: int | None = None,
 ) -> Config:
     from .hints import ReductionHint
+
+    if warp_size is None:
+        warp_size = _default_warp_size()
 
     rnumels = _get_nd_reduction_numels(r, size_hints)
     x = min(x, size_hints["x"])
@@ -4211,8 +4245,10 @@ def triton_config_tiled_reduction(
     register_intensive=False,
     waves_per_eu=None,
     *,
-    warp_size: int = 32,
+    warp_size: int | None = None,
 ):
+    if warp_size is None:
+        warp_size = _default_warp_size()
     rnumels = _get_nd_reduction_numels(r, size_hints)
     x = min(x, size_hints["x"])
     y = min(y, size_hints["y"])

@@ -1329,6 +1329,27 @@ class TritonTemplateKernel(TritonKernel):
         # Tracking for intermediate variables
         self.tmp_var_ctr = itertools.count()
 
+        if getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None):
+            sme_check_sizes = [
+                list(map(int, V.graph.sizevars.optimization_hints(n.get_size())))
+                for n in self.input_nodes
+            ]
+            self.use_sme = self.get_corex_sme(sme_check_sizes)
+        else:
+            self.use_sme = 0
+
+    @staticmethod
+    def get_corex_sme(args: list[list[int]]) -> int:
+        can_use_sme = 0
+        for i, vals in enumerate(args):
+            if len(vals) < 2:
+                continue
+            dim_m = vals[0]
+            dim_k = vals[1]
+            if dim_m % 32 == 0 and dim_k % 32 == 0:
+                can_use_sme |= 1 << i
+        return can_use_sme
+
     @property
     def index_dtype(self) -> str:
         """How wide this kernel indexes, which the caller may have said.
@@ -1583,7 +1604,9 @@ class TritonTemplateKernel(TritonKernel):
             "device": DeviceProperties.create(self.output_node.get_device()),
             "constants": {},
         }
-        triton_meta["configs"] = [config_of(signature)]
+        if self.use_sme:
+            cast(dict[str, Any], triton_meta)["use_sme"] = self.use_sme
+        triton_meta["configs"] = [config_of(signature, has_dot=bool(self.use_sme))]
         for arg_num in equal_1_arg_indices(signature):  # type: ignore[index]
             triton_meta["constants"][signature[arg_num].name] = 1  # type: ignore[index,union-attr]
         matrix_instr_nonkdim = self.meta.get("matrix_instr_nonkdim", None)

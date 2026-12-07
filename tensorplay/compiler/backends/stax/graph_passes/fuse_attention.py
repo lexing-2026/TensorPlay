@@ -963,10 +963,13 @@ def _sfdp_replacement_30(query, key, value, inv_scale):
 
 @functools.lru_cache(None)
 def _warn_tf32_disabled() -> None:
+    is_corex = bool(
+        getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
+    )
     if (
         tp.cuda.is_available()
         and not tp.backends.cuda.matmul.allow_tf32
-        and tp.cuda.get_device_capability() >= (8, 0)
+        and (tp.cuda.get_device_capability() >= (8, 0) or is_corex)
     ):
         perf_hint_log.info(
             "TensorFloat32 tensor cores for float32 matrix multiplication available but not enabled. "

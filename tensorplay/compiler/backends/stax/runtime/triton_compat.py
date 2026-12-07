@@ -98,7 +98,10 @@ if triton is not None:
         libdevice = tl.extra.libdevice  # noqa: F811
         math = tl.math
     except ImportError:
-        if hasattr(tl.extra, "cuda") and hasattr(tl.extra.cuda, "libdevice"):
+        if hasattr(tl.extra, "corex") and hasattr(tl.extra.corex, "libdevice"):
+            libdevice = tl.extra.corex.libdevice
+            math = tl.math
+        elif hasattr(tl.extra, "cuda") and hasattr(tl.extra.cuda, "libdevice"):
             libdevice = tl.extra.cuda.libdevice
             math = tl.math
         elif hasattr(tl.extra, "intel") and hasattr(tl.extra.intel, "libdevice"):

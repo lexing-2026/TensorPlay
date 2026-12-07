@@ -82,7 +82,34 @@ def _set_triton_libdevice_path_impl() -> None:
     except ImportError:
         return
 
+    is_corex = bool(
+        getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
+    )
+
     env_path = os.environ.get("TP_TRITON_LIBDEVICE_PATH")
+    if is_corex:
+        iluvatar_knobs = getattr(knobs, "iluvatar", None)
+        if env_path is not None:
+            if iluvatar_knobs is not None:
+                iluvatar_knobs.libdevice_path = env_path
+            return
+        if iluvatar_knobs is not None and iluvatar_knobs.libdevice_path is not None:
+            return
+        corex_home = (
+            os.environ.get("COREX_PATH")
+            or os.environ.get("COREX_HOME")
+            or os.environ.get("COREX_ROOT")
+            or "/usr/local/corex"
+        )
+        libdevice = (
+            Path(corex_home) / "nvvm" / "libdevice" / "libdevice.compute_bi.10.bc"
+        )
+        if libdevice.is_file():
+            if iluvatar_knobs is not None:
+                iluvatar_knobs.libdevice_path = str(libdevice)
+            os.environ["TP_TRITON_LIBDEVICE_PATH"] = str(libdevice)
+        return
+
     if env_path is not None:
         knobs.nvidia.libdevice_path = env_path
         return

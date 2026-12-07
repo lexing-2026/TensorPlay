@@ -15,6 +15,7 @@ from ..utils import (
     _type_of,
     device_supports_fp64,
     expr_fits_within_32bit,
+    is_corex,
     triton_version_uses_attrs_dict,
 )
 from ..loops import V
@@ -321,12 +322,64 @@ def _is_tensor_within_2gb(arg: TensorArg) -> bool:
         return False
 
 
+_COREX_SME_DTYPES = {tp.float16, tp.float32, tp.bfloat16, tp.int8}
+
+
+def _compute_corex_stride(
+    args: list[KernelArgType],
+    indices: list[int],
+    has_dot: bool = False,
+) -> dict[int, int] | None:
+    """Compute tt.corex_stride metadata for matrix-multiply kernels on CoreX.
+
+    Only populated when the kernel contains a dot/matmul operation (has_dot=True)
+    so that scalar arguments in pure pointwise/reduction kernels do not fragment
+    kernel cache keys.
+    """
+    if not has_dot:
+        return None
+    result: dict[int, int] = {}
+    for i, arg in zip(indices, args):
+        if isinstance(arg, TensorArg):
+            if arg.dtype not in _COREX_SME_DTYPES:
+                continue
+            alignment = arg.dtype.itemsize
+            if not V.graph.sizevars.statically_known_multiple_of(
+                arg.offset * alignment, 64
+            ):
+                continue
+            try:
+                buf = V.graph.get_buffer(arg.buffer)
+                if buf is None:
+                    continue
+                size = buf.get_size()
+                if len(size) >= 2:
+                    hint = V.graph.sizevars.optimization_hint(size[-1], fallback=0)
+                    if hint > 0:
+                        result[i] = int(hint)
+                elif len(size) == 1:
+                    result[i] = 1
+            except Exception:
+                continue
+        elif isinstance(arg, SizeArg):
+            if arg.expr is None or isinstance(arg.expr, (float, bool)):
+                continue
+            try:
+                hint = V.graph.sizevars.optimization_hint(arg.expr, fallback=0)
+                if hint > 0:
+                    result[i] = int(hint)
+            except Exception:
+                continue
+    return result if result else None
+
+
 def config_of(
     args: list[KernelArgType],
     *,
     indices: list[int] | None = None,
     pointer_range_override: tuple[int, ...] | None = None,
     skip_cpp_wrapper_input_tensor_alignment: bool = False,
+    has_dot: bool = False,
 ) -> Any:
     if indices is None:
         indices = list(range(len(args)))
@@ -378,20 +431,72 @@ def config_of(
             return True
         return input_idx not in (V.graph.inputs_to_check or ())
 
+    corex_build = is_corex()
+
+    def has_corex_sizearg_divisibility_guard(
+        arg: KernelArgType, alignment: int
+    ) -> bool:
+        if not corex_build or not isinstance(arg, SizeArg):
+            return False
+        if arg.expr is None or isinstance(arg.expr, (float, bool)):
+            return False
+        if arg.name.startswith("load_seed_offset"):
+            return False
+        if V.graph.sizevars.statically_known_multiple_of(arg.expr, alignment):  # type: ignore[arg-type]
+            return False
+        guarded = getattr(V.graph, "_corex_sizearg_divisibility_guards", {})
+        guarded_exprs = guarded.get(alignment, ())
+        arg_expr = V.graph.sizevars.simplify(arg.expr)
+        return any(
+            arg_expr == guarded_expr
+            or V.graph.sizevars.statically_known_equals(arg_expr, guarded_expr)
+            for guarded_expr in guarded_exprs
+        )
+
     if config.triton.divisible_by_16:
+        # CoreX hardware uses a 4-byte alignment unit; other CUDA targets use 16 bytes.
+        alignment = 4 if corex_build else 16
         divisible_by_16 = tuple(
             i
             for i, arg in zip(indices, args)
             if is_aligned(
                 arg,
-                alignment=16,
+                alignment=alignment,
                 include_tensor=include_tensor_alignment(arg),
             )
         )
+        if corex_build:
+            extra_dynamic_sizeargs = tuple(
+                i
+                for i, arg in zip(indices, args)
+                if i not in divisible_by_16
+                and has_corex_sizearg_divisibility_guard(arg, alignment)
+            )
+            if extra_dynamic_sizeargs:
+                divisible_by_16 = divisible_by_16 + extra_dynamic_sizeargs
     else:
         divisible_by_16 = ()
 
     equal_to_1 = equal_1_arg_indices(args, indices=indices)
+    corex_stride = (
+        _compute_corex_stride(args, indices, has_dot=has_dot) if corex_build else None
+    )
+    if corex_stride and config.triton.divisible_by_16:
+        extra_divisible = tuple(
+            i
+            for i, arg in zip(indices, args)
+            if i not in divisible_by_16
+            and i in corex_stride
+            and isinstance(arg, SizeArg)
+            and corex_stride[i] % 4 == 0
+            and not (
+                hasattr(arg.expr, "is_number")
+                and not arg.expr.is_number
+                and str(arg.expr).startswith("u")
+            )
+        )
+        if extra_divisible:
+            divisible_by_16 = divisible_by_16 + extra_divisible
 
     # On AMD/HIP, tag tensor args whose storage fits in 2GB so Triton
     # can use 32-bit pointer offsets and emit buffer load/store ops.
@@ -407,4 +512,9 @@ def config_of(
         pointer_range_32 = ()
 
     # pyrefly: ignore [bad-argument-count, bad-argument-type]
-    return AttrsDescriptorWrapper(divisible_by_16, equal_to_1, pointer_range_32)
+    return AttrsDescriptorWrapper(
+        divisible_by_16,
+        equal_to_1,
+        pointer_range_32,
+        corex_stride=corex_stride,
+    )

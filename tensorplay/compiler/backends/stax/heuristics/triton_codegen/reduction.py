@@ -101,7 +101,7 @@ def _adapt_config_for_tiling(
     persistent_reduction=False,
     waves_per_eu=None,
     *,
-    warp_size: int = 32,
+    warp_size: int | None = None,
 ) -> Config:
     """
     Create an adapted configuration based on tiling scores,
@@ -360,6 +360,14 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                         )
                     )
 
+        is_corex_build = bool(
+            getattr(tp.version, "corex", None)
+            or getattr(tp.version, "corex_arch", None)
+        )
+        cont_configs = [contiguous_config]
+        if is_corex_build and rnumel >= MAX_R0_BLOCK:
+            cont_configs.append(make_config(1, 256, num_warps=2, num_stages=1))
+
         # For 3d tiling, default to more autotuning initially
         if "y" in size_hints:
             pass
@@ -368,8 +376,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         elif reduction_hint == ReductionHint.INNER:
             if sm103_config is not None:
                 # Adding B300/GB300 config as autotuning option
-                return configs + [contiguous_config, sm103_config]
-            return configs + [contiguous_config]
+                return configs + cont_configs + [sm103_config]
+            return configs + cont_configs
         elif reduction_hint == ReductionHint.OUTER:
             return configs + [outer_config]
         elif reduction_hint == ReductionHint.OUTER_TINY:
@@ -383,6 +391,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             make_config(8, 512),
             make_config(64, 4, num_warps=8),
         ]
+        if is_corex_build:
+            result_configs.append(make_config(1, 1024, num_warps=2))
 
         return self._finalize_configs(
             result_configs, make_config, size_hints, tp_meta
@@ -570,7 +580,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         xnumel,
         tp_meta,
         reduction_hint,
-        warp_size: int = 32,
+        warp_size: int | None = None,
     ) -> list[Config]:
         """Config for INNER hint in persistent reduction."""
         from ...runtime.triton_heuristics import triton_config_reduction
@@ -795,7 +805,7 @@ class XPUReductionHeuristic(ReductionHeuristic):
         xnumel,
         tp_meta,
         reduction_hint,
-        warp_size: int = 32,
+        warp_size: int | None = None,
     ) -> list[Config]:
         from ...runtime.triton_heuristics import triton_config_reduction
 

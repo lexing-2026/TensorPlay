@@ -61,12 +61,60 @@ KIND_INT = 1
 #: was not needed when the package was built.
 KIND_NULL = 2
 
-#: The warp size every NVIDIA device has used.  A package is written for the
-#: device it was built on, and this is the width its launches are given.
+#: Default warp size when device metadata is unavailable.
 _WARP_SIZE = 32
 
 _CUDA_INCLUDE = "/usr/local/cuda/include"
 _CUDA_LIB_DIR = "/usr/lib/x86_64-linux-gnu"
+
+
+def _corex_home() -> str | None:
+    for env_name in ("COREX_PATH", "COREX_HOME", "COREX_ROOT"):
+        val = os.environ.get(env_name)
+        if val and os.path.isdir(val):
+            return val
+    if os.path.exists("/usr/local/corex/include/cuda.h"):
+        return "/usr/local/corex"
+    return None
+
+
+def _is_corex_build() -> bool:
+    return bool(
+        getattr(tp.version, "corex", None) or getattr(tp.version, "corex_arch", None)
+    )
+
+
+def _gpu_warp_size() -> int:
+    if _is_corex_build():
+        return 64
+    try:
+        if tp.cuda.is_available():
+            ws = getattr(tp.cuda.get_device_properties(0), "warp_size", None)
+            if ws:
+                return int(ws)
+    except Exception:
+        pass
+    return _WARP_SIZE
+
+
+def _gpu_cuda_include() -> str:
+    if _is_corex_build():
+        home = _corex_home()
+        if home:
+            return os.path.join(home, "include")
+    return _CUDA_INCLUDE
+
+
+def _gpu_cuda_lib_dir() -> str:
+    if _is_corex_build():
+        home = _corex_home()
+        if home:
+            for sub in ("lib64", "lib"):
+                candidate = os.path.join(home, sub)
+                if os.path.isdir(candidate):
+                    return candidate
+            return os.path.join(home, "lib64")
+    return _CUDA_LIB_DIR
 
 
 class GpuPackageError(PackageError):
@@ -433,7 +481,7 @@ def _emit_gpu_header(spec: GpuPackageSpec) -> str:
 
 
 def _emit_gpu_entry_source() -> str:
-    return _ENTRY_TEMPLATE.format(warp_size=_WARP_SIZE)
+    return _ENTRY_TEMPLATE.format(warp_size=_gpu_warp_size())
 
 
 _ROLE_CODES = {
@@ -619,7 +667,74 @@ def _slot_of(index: int, name: str, role: str, value: Any) -> PackageSlot:
     )
 
 
-def _ptx_params(asm: dict) -> list[str]:
+def _llir_params(asm: dict, symbol: str | None = None) -> list[str]:
+    """Parse kernel parameter kinds from LLVM IR when PTX is absent (e.g. CoreX)."""
+
+    llir = asm.get("llir") or ""
+    if not llir:
+        return []
+    target_line = None
+    for line in llir.splitlines():
+        if "define " not in line or "(" not in line:
+            continue
+        if symbol and f"@{symbol}(" in line:
+            target_line = line
+            break
+        if "kernel" in line and target_line is None:
+            target_line = line
+    if target_line is None:
+        return []
+    start = target_line.find("(")
+    if start < 0:
+        return []
+    # Match the closing parenthesis of the parameter list, skipping nested parens
+    # such as `addrspace(1)` or `captures(none)`.
+    depth = 0
+    end = -1
+    for idx in range(start, len(target_line)):
+        ch = target_line[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end = idx
+                break
+    if end < 0:
+        return []
+    param_str = target_line[start + 1 : end].strip()
+    if not param_str:
+        return []
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in param_str:
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    kinds: list[str] = []
+    for part in parts:
+        first_tok = part.split()[0] if part else ""
+        if first_tok == "ptr" or "*" in first_tok:
+            kinds.append("ptr")
+        elif first_tok in ("i32", "i16", "i8", "i1"):
+            kinds.append("i32")
+        else:
+            kinds.append("i64")
+    return kinds
+
+
+def _ptx_params(asm: dict, symbol: str | None = None) -> list[str]:
     """What each parameter of the kernel's entry point is, from its own code.
 
     A kernel's Python spelling names the buffers it reads and the numbers it
@@ -646,6 +761,8 @@ def _ptx_params(asm: dict) -> list[str]:
                 kinds.append("i64")
         elif ")" in line:
             break
+    if not kinds:
+        return _llir_params(asm, symbol=symbol)
     return kinds
 
 
@@ -681,7 +798,7 @@ def _kernel_specs(
         params: list[int] = []
         ptr_slots: list[int] = []
         scalars: list[int] = []
-        declared = _ptx_params(asm)
+        declared = _ptx_params(asm, symbol=str(meta.name))
         for value in args:
             if hasattr(value, "data_ptr"):
                 params.append(KIND_POINTER)
@@ -844,9 +961,9 @@ def build_gpu_package(
     options_cpp.include_dirs = [
         *options_cpp.include_dirs,
         path,
-        _CUDA_INCLUDE,
+        _gpu_cuda_include(),
     ]
-    options_cpp.library_dirs = [*options_cpp.library_dirs, _CUDA_LIB_DIR]
+    options_cpp.library_dirs = [*options_cpp.library_dirs, _gpu_cuda_lib_dir()]
     options_cpp.libraries = [*options_cpp.libraries, "cuda"]
     builder = CppBuilder(
         name=MODEL_LIBRARY,
