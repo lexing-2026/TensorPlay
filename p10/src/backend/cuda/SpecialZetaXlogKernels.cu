@@ -1,3 +1,4 @@
+// Special binary CUDA kernels: the Hurwitz zeta and the x*log helpers.
 #include "SpecialKernelUtils.cuh"
 
 #include <SpecialMath.h>
@@ -42,66 +43,6 @@ struct ZetaFn {
     __host__ __device__ float runf(float a, float b) const { return zeta_scalar(a, b); }
 };
 
-Tensor chebyshev_polynomial_t_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return chebyshev_polynomial_t_forward(a, b);
-    }, "chebyshev_polynomial_t");
-}
-Tensor chebyshev_polynomial_u_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return chebyshev_polynomial_u_forward(a, b);
-    }, "chebyshev_polynomial_u");
-}
-Tensor chebyshev_polynomial_v_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return chebyshev_polynomial_v_forward(a, b);
-    }, "chebyshev_polynomial_v");
-}
-Tensor chebyshev_polynomial_w_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return chebyshev_polynomial_w_forward(a, b);
-    }, "chebyshev_polynomial_w");
-}
-Tensor shifted_chebyshev_polynomial_t_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return shifted_chebyshev_polynomial_t_forward(a, b);
-    }, "shifted_chebyshev_polynomial_t");
-}
-Tensor shifted_chebyshev_polynomial_u_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return shifted_chebyshev_polynomial_u_forward(a, b);
-    }, "shifted_chebyshev_polynomial_u");
-}
-Tensor shifted_chebyshev_polynomial_v_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return shifted_chebyshev_polynomial_v_forward(a, b);
-    }, "shifted_chebyshev_polynomial_v");
-}
-Tensor shifted_chebyshev_polynomial_w_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return shifted_chebyshev_polynomial_w_forward(a, b);
-    }, "shifted_chebyshev_polynomial_w");
-}
-Tensor hermite_polynomial_h_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return hermite_polynomial_h_forward(a, b);
-    }, "hermite_polynomial_h");
-}
-Tensor hermite_polynomial_he_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return hermite_polynomial_he_forward(a, b);
-    }, "hermite_polynomial_he");
-}
-Tensor laguerre_polynomial_l_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return laguerre_polynomial_l_forward(a, b);
-    }, "laguerre_polynomial_l");
-}
-Tensor legendre_polynomial_p_cuda(const Tensor& x, const Tensor& n) {
-    return binary_float_cuda(x, n, [] __host__ __device__ (double a, double b) {
-        return legendre_polynomial_p_forward(a, b);
-    }, "legendre_polynomial_p");
-}
 Tensor zeta_cuda(const Tensor& s, const Tensor& q) {
     return binary_float_cuda(s, q, ZetaFn{}, "zeta");
 }
@@ -149,22 +90,9 @@ Tensor& xlog1py_out_cuda(const Tensor& x, const Tensor& y, Tensor& out) {
 Tensor& xlogy_out_cuda(const Tensor& x, const Tensor& y, Tensor& out) {
     return typed_binary_out_cuda(x, y, out, XLogyFn{});
 }
-
 }  // namespace
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, SpecialBinaryKernels) {
-    m.impl("chebyshev_polynomial_t", chebyshev_polynomial_t_cuda);
-    m.impl("chebyshev_polynomial_u", chebyshev_polynomial_u_cuda);
-    m.impl("chebyshev_polynomial_v", chebyshev_polynomial_v_cuda);
-    m.impl("chebyshev_polynomial_w", chebyshev_polynomial_w_cuda);
-    m.impl("shifted_chebyshev_polynomial_t", shifted_chebyshev_polynomial_t_cuda);
-    m.impl("shifted_chebyshev_polynomial_u", shifted_chebyshev_polynomial_u_cuda);
-    m.impl("shifted_chebyshev_polynomial_v", shifted_chebyshev_polynomial_v_cuda);
-    m.impl("shifted_chebyshev_polynomial_w", shifted_chebyshev_polynomial_w_cuda);
-    m.impl("hermite_polynomial_h", hermite_polynomial_h_cuda);
-    m.impl("hermite_polynomial_he", hermite_polynomial_he_cuda);
-    m.impl("laguerre_polynomial_l", laguerre_polynomial_l_cuda);
-    m.impl("legendre_polynomial_p", legendre_polynomial_p_cuda);
     m.impl("zeta", zeta_cuda);
     m.impl("xlog1py", xlog1py_cuda);
     m.impl("xlogy", xlogy_cuda);

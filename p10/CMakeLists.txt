@@ -545,7 +545,9 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/ComplexFactories.cu
         src/backend/cuda/LossKernels.cu
         src/backend/cuda/SpecialUnaryKernels.cu
-        src/backend/cuda/SpecialBinaryKernels.cu
+        src/backend/cuda/SpecialChebyshevKernels.cu
+        src/backend/cuda/SpecialOrthogonalKernels.cu
+        src/backend/cuda/SpecialZetaXlogKernels.cu
         src/backend/cuda/IncompleteGammaKernels.cu
         src/backend/cuda/SpectralKernels.cu
         src/backend/cuda/Spectral2DKernels.cu
