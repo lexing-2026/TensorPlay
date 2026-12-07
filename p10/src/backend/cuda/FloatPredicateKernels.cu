@@ -7,6 +7,7 @@
 #include "CUDALoops.cuh"
 
 #include <cuda_runtime.h>
+#include <cmath>
 #include <limits>
 
 namespace tensorplay {
@@ -30,7 +31,7 @@ struct FloatPredFunctor {
         const double inf = std::numeric_limits<double>::infinity();
         switch (op) {
             case FloatPredOp::SIGNBIT:
-                return d < 0.0 || (d == 0.0 && 1.0 / d < 0.0);
+                return ::signbit(d) != 0;
             case FloatPredOp::ISFINITE:
                 return d == d && d != inf && d != -inf;
             case FloatPredOp::ISINF:

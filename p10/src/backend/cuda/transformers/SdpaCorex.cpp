@@ -200,6 +200,7 @@ bool run_ixattn_forward(const Tensor& query_in, const Tensor& key_in,
   cfg.softmax_scale = static_cast<float>(
       scale.has_value() ? *scale : (1.0 / std::sqrt(static_cast<double>(D))));
   cfg.dropout_prob = static_cast<float>(dropout_p);
+  Tensor rng_scratch;
   if (philox_override != nullptr) {
     cfg.philox_args = *philox_override;
     cfg.seed = seed_writeback;
@@ -216,6 +217,13 @@ bool run_ixattn_forward(const Tensor& query_in, const Tensor& key_in,
     } else {
       cfg.philox_args = ixAttnBkdPhiloxState(st.seed, st.offset);
     }
+  }
+  if (dropout_p > 0.0 && (cfg.seed == nullptr || cfg.extragraph_offset == nullptr)) {
+    // Backend writes back seed and offset through device pointers whenever dropout is active.
+    rng_scratch = Tensor::empty({2}, DType::Int64, q.device());
+    int64_t* p = rng_scratch.data_ptr<int64_t>();
+    if (cfg.seed == nullptr) cfg.seed = p;
+    if (cfg.extragraph_offset == nullptr) cfg.extragraph_offset = p + 1;
   }
   cfg.is_causal = is_causal;
   cfg.causal_mode = causal_mode;

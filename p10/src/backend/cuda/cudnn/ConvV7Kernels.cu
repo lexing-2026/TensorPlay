@@ -390,14 +390,20 @@ Tensor conv2d_cudnn_legacy(
     if (bias.defined() && bias.numel() != 0) {
         Tensor bias_c = bias.is_contiguous() ? bias : bias.contiguous();
         Tensor bias_4d = bias_c.reshape({1, k, 1, 1});
-        TensorDesc bias_desc; bias_desc.set(bias_4d);
-        float beta_one = 1.0f;
-        double beta_one_d = 1.0;
-        void* beta_one_p = &beta_one;
-        if (input_c.dtype() == DType::Float64) beta_one_p = &beta_one_d;
-        CUDNN_CHECK(cudnnAddTensor(
-            handle, alpha_p, bias_desc, bias_4d.data_ptr(), beta_one_p,
-            y_desc, out.data_ptr()));
+        bool added = false;
+        if (input_c.dtype() == DType::Float16 || input_c.dtype() == DType::BFloat16) {
+            added = add_channel_broadcast_inplace_cuda(out, bias_4d);
+        }
+        if (!added) {
+            TensorDesc bias_desc; bias_desc.set(bias_4d);
+            float beta_one = 1.0f;
+            double beta_one_d = 1.0;
+            void* beta_one_p = &beta_one;
+            if (input_c.dtype() == DType::Float64) beta_one_p = &beta_one_d;
+            CUDNN_CHECK(cudnnAddTensor(
+                handle, alpha_p, bias_desc, bias_4d.data_ptr(), beta_one_p,
+                y_desc, out.data_ptr()));
+        }
     }
     if (fused_relu) relu_inplace_kernel_cudnn(out);
     return out;
