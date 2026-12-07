@@ -3,6 +3,8 @@
 #include "CUDARuntime.h"
 #include "Device.h"
 #include "Exception.h"
+#include "MemoryHistory.h"
+#include "MemorySnapshot.h"
 #include "Profiler.h"
 
 #include <cuda_runtime.h>
@@ -40,6 +42,9 @@ struct Segment {
     void* ptr = nullptr;
     size_t size = 0;
     int device = -1;
+    // Stream whose cache first carved this segment.  Reported by the memory
+    // snapshot so a segment can be traced back to the reuse lane it serves.
+    int64_t stream = 0;
     // Number of live, cached, or event-pending block metadata objects that
     // still refer to this cudaMalloc allocation.  A segment is returned to
     // CUDA only after this reaches zero; a live split block therefore keeps
@@ -69,7 +74,33 @@ struct Block {
     // address may be baked into a captured graph, so it is never recycled
     // outside that pool (see CUDAGraph.h).
     uint64_t pool_id = 0;
+    // Interned call-site chain for the most recent activation of this block.
+    // Zero when history context capture was off at activation time.
+    uint32_t context_stack = 0;
 };
+
+// Appends the completion half of an alloc/free pair.  The request half is
+// recorded by release() when the owning tensor dies; completion is recorded
+// only once the bytes are actually reusable (immediately, or after every
+// cross-stream fence drains).
+void recordFreeCompleted(const std::shared_ptr<Block>& block) {
+    if (!block) return;
+    memhist::record_free_completed(
+        block->ptr, block->requested_size, block->device,
+        reinterpret_cast<int64_t>(block->allocation_stream), block->pool_id, 0);
+}
+
+// Resolves an interned call-site chain into plain frames.  Called with the
+// allocator lock held; the history table has no path back into the allocator,
+// so the lock order is safe.
+std::vector<MemoryFrame> resolveFrames(uint32_t stack) {
+    std::vector<MemoryFrame> out;
+    if (stack == 0) return out;
+    for (const auto& frame : memhist::frames(stack)) {
+        out.push_back(MemoryFrame{frame.file, frame.func, frame.line});
+    }
+    return out;
+}
 
 struct DeviceStats {
     size_t allocated = 0;
@@ -228,6 +259,7 @@ public:
             size_t free_bytes = 0;
             size_t total_bytes = 0;
             (void)cudaMemGetInfo(&free_bytes, &total_bytes);
+            memhist::record_oom(rounded, free_bytes, device);
             size_t live_bytes = 0;
             size_t reserved_bytes = 0;
             {
@@ -254,9 +286,17 @@ public:
             segment->ptr = ptr;
             segment->size = rounded;
             segment->device = device;
+            segment->stream = reinterpret_cast<int64_t>(allocation_stream);
             segment->block_count = 1;
             Segment* segment_ptr = segment.get();
             segments_[ptr] = std::move(segment);
+
+            // A fresh backing allocation is a segment event; the slice handed
+            // out below is the separate alloc event recorded by
+            // activateLocked().
+            memhist::record_segment_alloc(
+                ptr, rounded, device,
+                reinterpret_cast<int64_t>(allocation_stream), pool_target, 0);
 
             auto block = std::make_shared<Block>();
             block->ptr = ptr;
@@ -316,6 +356,11 @@ public:
                                       /*cuda=*/true,
                                       static_cast<int32_t>(block->device),
                                       reinterpret_cast<int64_t>(allocation_stream));
+                const uint32_t free_stack = memhist::capture_stack();
+                memhist::record_free_requested(
+                    block->ptr, block->requested_size, block->device,
+                    reinterpret_cast<int64_t>(allocation_stream), block->pool_id,
+                    free_stack);
             }
 
             // The allocation stream is ordered with all work that used the
@@ -335,6 +380,7 @@ public:
                 auto pit = pools_.find(block->pool_id);
                 if (pit == pools_.end()) return;
                 insertGraphCachedLocked(pit->second, block);
+                recordFreeCompleted(block);
                 if (pit->second.pending_release) {
                     // Last static tensor of a reset graph just died.
                     tryReleasePendingPoolLocked(block->pool_id);
@@ -344,6 +390,7 @@ public:
 
             if (streams.empty()) {
                 std::lock_guard<std::mutex> lock(mutex_);
+                recordFreeCompleted(block);
                 insertCachedLocked(caches_[block->device], block);
                 return;
             }
@@ -374,6 +421,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             auto& cache = caches_[block->device];
             if (block->events.empty()) {
+                recordFreeCompleted(block);
                 insertCachedLocked(cache, block);
             } else {
                 cache.pending.push_back(block);
@@ -786,10 +834,14 @@ private:
         block->streams.clear();
         block->allocation_stream = allocation_stream;
         block->requested_size = requested_size;
+        block->context_stack = memhist::capture_stack();
         block->streams.insert(allocation_stream);
         live_blocks_[block->ptr] = block;
         cache.stats.allocated += requested_size;
         cache.stats.max_allocated = std::max(cache.stats.max_allocated, cache.stats.allocated);
+        memhist::record_alloc(block->ptr, requested_size, block->device,
+                              reinterpret_cast<int64_t>(allocation_stream),
+                              block->pool_id, block->context_stack);
     }
 
     void reclaimCompletedLocked(int device) {
@@ -814,6 +866,7 @@ private:
             if (ready) {
                 for (cudaEvent_t event : block->events) checkCuda(cudaEventDestroy(event), "cudaEventDestroy");
                 block->events.clear();
+                recordFreeCompleted(block);
                 insertCachedLocked(cache, block);
             } else {
                 cache.pending[output++] = block;
@@ -842,7 +895,10 @@ private:
             drained.push_back(std::move(block));
         }
         cache.pending.clear();
-        for (auto& block : drained) insertCachedLocked(cache, block);
+        for (auto& block : drained) {
+            recordFreeCompleted(block);
+            insertCachedLocked(cache, block);
+        }
     }
 
     // Diagnostic snapshot for memory_stats(): free-block/segment accounting
@@ -893,8 +949,118 @@ private:
         return out;
     }
 
+    // Segment/slice layout for the memory snapshot.  Every live, event-pending
+    // and cached slice is grouped by its segment, then each segment emits the
+    // slices in address order.  A segment cannot be missing from the grouping:
+    // it is released only once its block count drops to zero, so every segment
+    // still present owns at least one slice.
+    std::vector<MemorySegmentSnapshot> collectSnapshotLocked(int device_filter) {
+        struct SliceRef {
+            const Block* block;
+            bool allocated;
+            bool active;
+        };
+        std::unordered_map<Segment*, std::vector<SliceRef>> slices;
+        std::unordered_map<Segment*, uint64_t> segment_pool;
+
+        auto add = [&](const std::shared_ptr<Block>& block, bool allocated,
+                       bool active, uint64_t pool_id) {
+            if (!block || !block->segment) return;
+            if (device_filter >= 0 && block->device != device_filter) return;
+            slices[block->segment].push_back(SliceRef{block.get(), allocated, active});
+            if (pool_id != 0) segment_pool[block->segment] = pool_id;
+        };
+
+        for (const auto& entry : live_blocks_) {
+            const std::shared_ptr<Block>& block = entry.second;
+            add(block, /*allocated=*/true, /*active=*/true, block->pool_id);
+        }
+        const int cache_count = static_cast<int>(caches_.size());
+        for (int device = 0; device < cache_count; ++device) {
+            if (device_filter >= 0 && device != device_filter) continue;
+            auto& cache = caches_[device];
+            for (const auto* free_list : {&cache.small, &cache.large}) {
+                for (const auto& bucket : *free_list) {
+                    for (const auto& block : bucket.second) {
+                        add(block, /*allocated=*/false, /*active=*/false,
+                            block->pool_id);
+                    }
+                }
+            }
+            for (const auto& block : cache.pending) {
+                add(block, /*allocated=*/false, /*active=*/true, block->pool_id);
+            }
+        }
+        for (const auto& entry : pools_) {
+            const uint64_t pool_id = entry.first;
+            for (const auto* free_list : {&entry.second.small, &entry.second.large}) {
+                for (const auto& bucket : *free_list) {
+                    for (const auto& block : bucket.second) {
+                        add(block, /*allocated=*/false, /*active=*/false, pool_id);
+                    }
+                }
+            }
+        }
+
+        std::vector<MemorySegmentSnapshot> out;
+        out.reserve(segments_.size());
+        for (const auto& entry : segments_) {
+            const std::unique_ptr<Segment>& segment = entry.second;
+            if (device_filter >= 0 && segment->device != device_filter) continue;
+            MemorySegmentSnapshot snapshot;
+            snapshot.device = segment->device;
+            snapshot.address = segment->ptr;
+            snapshot.total_size = segment->size;
+            snapshot.stream = segment->stream;
+            snapshot.is_large = !isSmall(segment->size);
+            auto pooled = segment_pool.find(segment.get());
+            if (pooled != segment_pool.end()) snapshot.pool_id = pooled->second;
+
+            auto found = slices.find(segment.get());
+            if (found != slices.end()) {
+                auto ordered = found->second;
+                std::sort(ordered.begin(), ordered.end(),
+                          [](const SliceRef& a, const SliceRef& b) {
+                              return reinterpret_cast<uintptr_t>(a.block->ptr) <
+                                     reinterpret_cast<uintptr_t>(b.block->ptr);
+                          });
+                snapshot.blocks.reserve(ordered.size());
+                for (const SliceRef& slice : ordered) {
+                    MemoryBlockSnapshot block;
+                    block.address = slice.block->ptr;
+                    block.size = slice.block->size;
+                    block.requested_size =
+                        slice.allocated ? slice.block->requested_size : 0;
+                    block.allocated = slice.allocated;
+                    block.active = slice.active;
+                    if (slice.allocated) {
+                        block.frames = resolveFrames(slice.block->context_stack);
+                        snapshot.allocated_size += block.size;
+                        snapshot.requested_size += block.requested_size;
+                    }
+                    if (slice.active) snapshot.active_size += block.size;
+                    snapshot.blocks.push_back(block);
+                }
+            }
+            out.push_back(std::move(snapshot));
+        }
+
+        std::sort(out.begin(), out.end(),
+                  [](const MemorySegmentSnapshot& a,
+                     const MemorySegmentSnapshot& b) {
+                      if (a.device != b.device) return a.device < b.device;
+                      return reinterpret_cast<uintptr_t>(a.address) <
+                             reinterpret_cast<uintptr_t>(b.address);
+                  });
+        return out;
+    }
+
     friend std::unordered_map<std::string, uint64_t> tensorplay::cuda::
         memory_stats(int device);
+    friend std::vector<MemorySegmentSnapshot> tensorplay::cuda::
+        memory_snapshot(int device);
+    friend std::vector<MemoryFrame> tensorplay::cuda::
+        memory_allocation_frames(void* address);
 
     std::unordered_map<std::string, uint64_t> memoryStatsSnapshot(int device) {
         device = normalizeDevice(device);
@@ -904,6 +1070,19 @@ private:
         out["capturing"] = active_captures_.empty() ? 0 : 1;
         out["active_captures"] = active_captures_.size();
         return out;
+    }
+
+    std::vector<MemorySegmentSnapshot> memorySnapshot(int device) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        memhist::record_snapshot();
+        return collectSnapshotLocked(device);
+    }
+
+    std::vector<MemoryFrame> allocationFrames(void* address) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = live_blocks_.find(address);
+        if (it == live_blocks_.end()) return {};
+        return resolveFrames(it->second->context_stack);
     }
 
     void emptyCacheDevice(int device) {
@@ -950,6 +1129,8 @@ private:
                 if (segment->block_count != 0) continue;
                 auto it = segments_.find(segment->ptr);
                 if (it == segments_.end()) continue;
+                memhist::record_segment_free(segment->ptr, segment->size,
+                                             segment->device, 0);
                 segments_to_free.emplace_back(segment->ptr, segment->size, segment->device);
                 cache.stats.reserved -= std::min(cache.stats.reserved, segment->size);
                 segments_.erase(it);
@@ -1214,6 +1395,14 @@ void releasePool(uint64_t pool_id) {
 
 std::unordered_map<std::string, uint64_t> memory_stats(int device) {
     return AllocatorState::instance().memoryStatsSnapshot(device);
+}
+
+std::vector<MemorySegmentSnapshot> memory_snapshot(int device) {
+    return AllocatorState::instance().memorySnapshot(device);
+}
+
+std::vector<MemoryFrame> memory_allocation_frames(void* address) {
+    return AllocatorState::instance().allocationFrames(address);
 }
 
 } // namespace tensorplay::cuda

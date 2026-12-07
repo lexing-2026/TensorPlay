@@ -2,6 +2,8 @@
 #include "tensorplay/ops/Config.h"
 #include "Context.h"
 #include "Device.h" // For Device class and cuda namespace declarations
+#include "MemoryHistory.h"
+#include "MemorySnapshot.h"
 #include "PrivateUse1Hooks.h"
 #include "cpu/vec/intrinsics.h"
 
@@ -108,6 +110,78 @@ namespace {
 bool privateuse1_is_accelerator() {
     return tensorplay::is_privateuse1_backend_registered() &&
            tensorplay::is_privateuse1_hooks_registered();
+}
+
+// Plain frames for a snapshot entry.  Both the allocator snapshot and the
+// history recorder expose the same {file, func, line} shape.
+template <typename FrameT>
+py::list memory_frames_to_list(const std::vector<FrameT>& frames) {
+    py::list out;
+    for (const auto& frame : frames) {
+        py::dict f;
+        f["filename"] = frame.file;
+        f["line"] = frame.line;
+        f["name"] = frame.func;
+        out.append(f);
+    }
+    return out;
+}
+
+py::dict memory_segment_to_dict(
+    const tensorplay::cuda::MemorySegmentSnapshot& segment,
+    bool include_frames) {
+    py::dict out;
+    out["device"] = segment.device;
+    out["address"] =
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(segment.address));
+    out["total_size"] = segment.total_size;
+    out["allocated_size"] = segment.allocated_size;
+    out["active_size"] = segment.active_size;
+    out["requested_size"] = segment.requested_size;
+    out["stream"] = segment.stream;
+    out["segment_type"] = segment.is_large ? "large" : "small";
+    out["segment_pool_id"] = py::make_tuple(segment.pool_id, segment.device);
+    out["is_expandable"] = segment.is_expandable;
+    out["frames"] = py::list();
+    py::list blocks;
+    for (const auto& block : segment.blocks) {
+        py::dict b;
+        b["address"] =
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(block.address));
+        b["size"] = block.size;
+        b["requested_size"] = block.requested_size;
+        b["state"] = block.allocated
+                         ? "active_allocated"
+                         : (block.active ? "active_pending_free" : "inactive");
+        b["frames"] = include_frames ? memory_frames_to_list(block.frames)
+                                     : py::list();
+        blocks.append(b);
+    }
+    out["blocks"] = blocks;
+    return out;
+}
+
+py::dict memory_trace_to_dict(
+    const tensorplay::cuda::memhist::TraceEntry& entry) {
+    py::dict out;
+    out["action"] = tensorplay::cuda::memhist::action_name(entry.action);
+    if (entry.action == tensorplay::cuda::memhist::Action::Oom) {
+        out["device_free"] = static_cast<int64_t>(entry.device_free);
+    } else {
+        out["addr"] =
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(entry.addr));
+    }
+    out["size"] = static_cast<int64_t>(entry.size);
+    out["stream"] = entry.stream;
+    out["device"] = entry.device;
+    out["time_us"] = entry.time_us;
+    out["frames"] = memory_frames_to_list(
+        tensorplay::cuda::memhist::frames(entry.stack));
+    out["user_metadata"] = entry.user_metadata;
+    out["pool_id"] = py::make_tuple(static_cast<int64_t>(entry.pool_id),
+                                    entry.device);
+    out["compile_context"] = py::list();
+    return out;
 }
 
 } // namespace
@@ -501,6 +575,147 @@ void init_device(py::module_& m) {
        "Fragmentation-aware allocator accounting (allocated/reserved/peaks, "
        "segment and free-block counts, largest free block, pending bytes, "
        "graph pools)");
+
+    cuda.def("memory_snapshot", [](int device) -> py::list {
+        py::list segments;
+#ifdef USE_CUDA
+        for (const auto& segment : tensorplay::cuda::memory_snapshot(device)) {
+            segments.append(memory_segment_to_dict(segment, /*include_frames=*/true));
+        }
+#else
+        (void)device;
+#endif
+        return segments;
+    }, "device"_a = -1,
+       "Allocator segment/slice layout (negative device reports every device)");
+
+    // Full snapshot dictionary: layout, recorded history, configuration and
+    // host placeholders.  This is the shape the visualization tools consume.
+    cuda.def("memory_snapshot_dict", [](int device, bool include_traces) -> py::dict {
+        py::dict out;
+        py::list segments;
+#ifdef USE_CUDA
+        for (const auto& segment : tensorplay::cuda::memory_snapshot(device)) {
+            segments.append(memory_segment_to_dict(segment, include_traces));
+        }
+        const auto entries = tensorplay::cuda::memhist::trace(/*cuda=*/true);
+        int device_span = tensorplay::cuda::deviceCount();
+        if (device_span < 1) device_span = 1;
+        for (const auto& entry : entries) {
+            if (entry.device + 1 > device_span) device_span = entry.device + 1;
+        }
+        for (const auto& segment : tensorplay::cuda::memory_snapshot(-1)) {
+            if (segment.device + 1 > device_span) device_span = segment.device + 1;
+        }
+        std::vector<py::list> per_device(static_cast<size_t>(device_span));
+        if (include_traces) {
+            for (const auto& entry : entries) {
+                const int index = entry.device >= 0 ? entry.device : 0;
+                if (index >= 0 && index < device_span) {
+                    per_device[static_cast<size_t>(index)].append(
+                        memory_trace_to_dict(entry));
+                }
+            }
+        }
+        py::list device_traces;
+        for (auto& list : per_device) device_traces.append(std::move(list));
+        out["device_traces"] = std::move(device_traces);
+#else
+        (void)device;
+        (void)include_traces;
+        py::list device_traces;
+        device_traces.append(py::list());
+        out["device_traces"] = std::move(device_traces);
+#endif
+        out["segments"] = std::move(segments);
+
+        py::dict settings;
+        settings["allocator_conf"] = "";
+        settings["max_split_size"] = static_cast<int64_t>(0);
+        settings["garbage_collection_threshold"] = 0.0;
+        settings["expandable_segments"] = false;
+        settings["pinned_num_register_threads"] = static_cast<int64_t>(0);
+        settings["release_lock_on_cudamalloc"] = false;
+        settings["pinned_use_cuda_host_register"] = false;
+        settings["graph_capture_record_stream_reuse"] = false;
+        settings["max_round_threshold"] = static_cast<int64_t>(0);
+        settings["max_cached_size"] = static_cast<int64_t>(0);
+        settings["roundup_power2_divisions"] = py::dict();
+        out["allocator_settings"] = std::move(settings);
+        out["external_annotations"] = py::list();
+        out["host_segments"] = py::list();
+        out["host_traces"] = py::list();
+        return out;
+    }, "device"_a = -1, "include_traces"_a = true,
+       "Complete allocator snapshot dictionary");
+
+    cuda.def("record_memory_history", [](
+        bool enabled, std::optional<std::string> context,
+        const std::string& stacks, int64_t max_entries, bool clear_history,
+        bool compile_context, bool global_record_annotations,
+        const std::vector<std::string>& skip_actions,
+        bool record_pinned_host_memory, bool record_cuda, bool record_all) {
+        namespace memhist = tensorplay::cuda::memhist;
+        memhist::Settings settings;
+        settings.enabled = enabled;
+        settings.record_all = record_all;
+        const std::string ctx = context.value_or(std::string());
+        settings.context_state = ctx == "state" || ctx == "all";
+        settings.context_alloc = ctx == "alloc" || ctx == "all";
+        settings.context_free = ctx == "alloc" || ctx == "all";
+        settings.cpp_stacks = stacks == "all";
+        settings.compile_context = compile_context;
+        settings.global_annotations = global_record_annotations;
+        settings.record_cuda = record_cuda;
+        settings.record_pinned_host = record_pinned_host_memory;
+        settings.max_entries = max_entries > 0
+                                   ? static_cast<size_t>(max_entries)
+                                   : static_cast<size_t>(-1);
+        settings.skip_actions = skip_actions;
+        memhist::configure(settings, clear_history);
+        // Disabling the recorder also drops the per-thread frames so a later
+        // re-enable cannot attribute stale call sites.
+        if (!enabled) memhist::set_pending_stack({});
+    }, "enabled"_a, "context"_a, "stacks"_a, "max_entries"_a,
+       "clear_history"_a, "compile_context"_a, "global_record_annotations"_a,
+       "skip_actions"_a, "record_pinned_host_memory"_a, "record_cuda"_a,
+       "record_all"_a = false,
+       "Enable, disable, or clear allocation history recording");
+
+    cuda.def("allocation_traceback", [](uint64_t data_ptr) -> py::object {
+#ifdef USE_CUDA
+        auto frames = tensorplay::cuda::memory_allocation_frames(
+            reinterpret_cast<void*>(data_ptr));
+        if (frames.empty()) return py::none();
+        return memory_frames_to_list(frames);
+#else
+        (void)data_ptr;
+        return py::none();
+#endif
+    }, "data_ptr"_a,
+       "Allocation frames for a live pointer, or None");
+
+    cuda.def("annotate_memory", [](uint64_t data_ptr, const std::string& metadata,
+                                   int device) {
+        tensorplay::cuda::memhist::record_annotate(
+            reinterpret_cast<void*>(data_ptr), 0, device, metadata, 0);
+    }, "data_ptr"_a, "metadata"_a, "device"_a = -1,
+       "Record an annotation event against an allocation");
+
+    cuda.def("set_memory_metadata", [](const std::string& metadata) {
+        tensorplay::cuda::memhist::set_thread_metadata(metadata);
+    }, "metadata"_a, "Set this thread's metadata for subsequent trace events");
+
+    cuda.def("get_memory_metadata", []() {
+        return tensorplay::cuda::memhist::thread_metadata();
+    }, "Return this thread's metadata string");
+
+    cuda.def("memory_metadata_supported", []() { return true; },
+       "Whether trace metadata is recorded");
+
+    cuda.def("clear_memory_history", []() {
+        tensorplay::cuda::memhist::clear();
+    }, "Drop recorded history while keeping the configuration");
 
     cuda.def("reset_peak_memory_stats", [](int device) {
 #ifdef USE_CUDA

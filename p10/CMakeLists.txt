@@ -209,6 +209,7 @@ set(P10_SOURCES
     src/vulkan/Context.cpp
     src/Einsum.cpp
     src/Profiler.cpp
+    src/MemoryHistory.cpp
     src/ProfilerGpu.cpp
     src/ProfilerDevice.cpp
     src/ProfilerCupti.cpp

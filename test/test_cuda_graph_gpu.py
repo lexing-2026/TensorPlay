@@ -374,6 +374,52 @@ def test_memory_stats_fragmentation_fields():
     assert nested["allocator"]["graph_pools"] == alloc["graph_pools"]
 
 
+def test_memory_snapshot_segment_layout():
+    device = _cuda_device()
+    tp.cuda.init()
+    x = tp.randn((64, 64), device=device)
+    handle = tp.cuda.graph_pool_handle()
+    g = tp.cuda.CUDAGraph()
+    static_x = x.clone()
+    with tp.cuda.graph(g, pool=handle):
+        static_y = static_x.relu()
+
+    segments = tp.cuda.memory_snapshot()
+    assert isinstance(segments, list) and segments, "snapshot returned no segments"
+
+    segment_keys = {
+        "device", "address", "total_size", "allocated_size", "active_size",
+        "requested_size", "stream", "segment_type", "segment_pool_id",
+        "is_expandable", "frames", "blocks",
+    }
+    live_bytes = 0
+    saw_pool = False
+    for segment in segments:
+        assert segment_keys.issubset(segment)
+        assert segment["segment_type"] in ("small", "large")
+        assert segment["total_size"] == sum(b["size"] for b in segment["blocks"])
+        assert segment["allocated_size"] <= segment["active_size"]
+        assert segment["active_size"] <= segment["total_size"]
+        if segment["segment_pool_id"][0] != 0:
+            saw_pool = True
+        for block in segment["blocks"]:
+            assert block["state"] in (
+                "active_allocated", "active_pending_free", "inactive",
+            )
+            if block["state"] == "active_allocated":
+                live_bytes += block["size"]
+
+    # The live tensors above must be represented in the layout.
+    assert live_bytes >= x.numel() * x.itemsize()
+    assert saw_pool, "graph-pool segment missing from snapshot"
+
+    # A pool id narrows the snapshot to segments carved by that pool.
+    pool_id = tp.cuda.memory_stats(0)  # keep the allocator warm
+    assert pool_id["allocator"]["graph_pools"] >= 1
+    pooled = tp.cuda.memory_snapshot((handle, 0))
+    assert pooled and all(s["segment_pool_id"][0] != 0 for s in pooled)
+
+
 def _conditional_nodes_supported():
     from tensorplay import _C
 

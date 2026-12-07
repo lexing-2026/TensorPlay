@@ -1,20 +1,24 @@
 # mypy: allow-untyped-defs
 r"""CUDA memory allocation and accounting helpers.
 
-The native runtime currently exposes the ``allocated``/``reserved``,
-current/peak counters and their peak resets. The remaining statistics of the
-allocator backends are unavailable. Snapshot/history
-APIs require allocator instrumentation this build does not expose.
+The native runtime exposes the ``allocated``/``reserved`` current and peak
+counters, their resets, a fragmentation-aware statistics matrix, and a
+segment/slice layout snapshot of the allocator. Optional allocation history
+recording attaches call-site frames to live blocks and to alloc/free events;
+see :func:`_record_memory_history` and :func:`_snapshot`.
 """
 
 import collections
 import contextlib
+import pickle
+import sys
 from typing import Any
 
 import tensorplay
 from tensorplay._C import _cuda as _lcuda
 
 from . import _get_device_index, is_initialized
+from ._memory_viz import memory as _memory, segments as _segments
 
 
 __all__ = [
@@ -264,12 +268,164 @@ def max_memory_reserved(device: Any = None) -> int:
 def memory_snapshot(mempool_id=None, include_traces=True):
     r"""Return a snapshot of the CUDA memory allocator state across all devices.
 
-    Interpreting the output of this function requires familiarity with the
-    memory allocator internals. Not exposed by this TensorPlay build.
+    The result is a list of segment dictionaries. Each segment describes one
+    backing allocation and carries its address-ordered block slices, where a
+    slice is either live (``active_allocated``), free but still fenced by a
+    recorded stream event (``active_pending_free``), or cached and immediately
+    reusable (``inactive``). Interpreting the output requires familiarity with
+    the allocator internals.
+
+    Args:
+        mempool_id: Optional graph memory pool id. When given, only segments
+            carved by that pool are returned. A pool id of ``0`` selects the
+            process-wide pool.
+        include_traces: When ``False``, per-block ``frames`` lists are emptied
+            and only the layout is returned. When ``True`` (default) the
+            recorded allocation call sites are attached when history context
+            capture was enabled.
+
+    .. note::
+        See :ref:`cuda-memory-management` for more details about GPU memory
+        management.
     """
-    raise RuntimeError(
-        "memory snapshots are not supported by this TensorPlay build"
+    segments = list(_lcuda.memory_snapshot(-1))
+    if not include_traces:
+        for segment in segments:
+            segment["frames"] = []
+            for block in segment["blocks"]:
+                block["frames"] = []
+    if mempool_id is None:
+        return segments
+    pool_id = mempool_id[0] if isinstance(mempool_id, (tuple, list)) else mempool_id
+    return [s for s in segments if s["segment_pool_id"][0] == pool_id]
+
+
+def _record_memory_history(
+    enabled: Any = "all",
+    context: Any = "all",
+    stacks: str = "all",
+    max_entries: int = sys.maxsize,
+    device: Any = None,
+    clear_history: bool = False,
+    compile_context: bool = False,
+    global_record_annotations: bool = False,
+    skip_actions=None,
+    record_pinned_host_memory: bool = False,
+    record_cuda: bool = True,
+):
+    r"""Enable, disable, or clear recording of allocation history.
+
+    While enabled, every allocation and free is appended to a ring buffer of
+    at most ``max_entries`` events. When ``context`` selects stack capture,
+    the calling thread's Python frames are attached to live allocations and to
+    the recorded events, so :func:`_snapshot` can attribute memory to the code
+    that allocated it.
+
+    Args:
+        enabled: ``None`` disables recording; ``"state"`` keeps context for
+            currently live allocations; ``"all"`` also keeps the full
+            alloc/free event history.
+        context: ``None``, ``"state"``, ``"alloc"``, or ``"all"``: which
+            events carry a stack.
+        stacks: ``"python"`` records interpreter frames; ``"all"`` is accepted
+            as a synonym (native frames are not collected by this build).
+        max_entries: ring-buffer capacity; older events are overwritten.
+        device: accepted for compatibility; recording is process wide.
+        clear_history: drop previously recorded events first.
+        compile_context: accepted for compatibility.
+        global_record_annotations: accepted for compatibility.
+        skip_actions: action names to omit (``"alloc"``, ``"free_requested"``,
+            ``"free_completed"``, ``"segment_alloc"``, ``"segment_free"``,
+            ``"oom"``, ``"snapshot"``, ``"annotate"``).
+        record_pinned_host_memory: also record pinned host allocations.
+        record_cuda: record device allocations.
+    """
+    if enabled is not None and enabled not in ("state", "all"):
+        raise ValueError("enabled must be None, 'state', or 'all'")
+    if context is not None and context not in ("state", "alloc", "all"):
+        raise ValueError("context must be None, 'state', 'alloc', or 'all'")
+    if stacks not in ("python", "all"):
+        raise ValueError("stacks must be 'python' or 'all'")
+    _lcuda.record_memory_history(
+        enabled is not None,
+        context,
+        stacks,
+        int(max_entries),
+        bool(clear_history),
+        bool(compile_context),
+        bool(global_record_annotations),
+        list(skip_actions or []),
+        bool(record_pinned_host_memory),
+        bool(record_cuda),
+        record_all=enabled == "all",
     )
+
+
+def _snapshot(device: Any = None, augment_with_fx_traces=False):
+    r"""Return the allocator state, recorded history, and configuration.
+
+    The dictionary contains ``segments`` (segment/block layout with optional
+    ``frames``), ``device_traces`` (one event list per device),
+    ``allocator_settings``, ``external_annotations``, ``host_segments``, and
+    ``host_traces``.
+    """
+    snapshot = _lcuda.memory_snapshot_dict()
+    if augment_with_fx_traces:
+        # FX stack augmentation needs a graph trace table, which this build
+        # does not produce; the raw frames are still returned.
+        pass
+    return snapshot
+
+
+def _dump_snapshot(filename="dump_snapshot.pickle", augment_with_fx_traces=False):
+    r"""Pickle :func:`_snapshot` to ``filename`` for offline analysis."""
+    snapshot = _snapshot(augment_with_fx_traces=augment_with_fx_traces)
+    with open(filename, "wb") as handle:
+        pickle.dump(snapshot, handle)
+
+
+def _allocation_traceback(data_ptr: int):
+    r"""Return the allocation frames for a live pointer, or ``None``."""
+    return _lcuda.allocation_traceback(int(data_ptr))
+
+
+def _annotate_tensor(tensor, metadata: str):
+    r"""Attach ``metadata`` to the allocation backing ``tensor``."""
+    if not tensor.is_cuda:
+        raise ValueError(f"expected a CUDA tensor, got device {tensor.device}")
+    device = tensor.device.index if tensor.device.index is not None else 0
+    _lcuda.annotate_memory(
+        int(tensor.untyped_storage().data_ptr()), str(metadata), int(device)
+    )
+
+
+def _set_memory_metadata(metadata: str):
+    r"""Set the calling thread's metadata string for subsequent trace events."""
+    _lcuda.set_memory_metadata(str(metadata))
+
+
+def _get_memory_metadata() -> str:
+    r"""Return the calling thread's metadata string."""
+    return _lcuda.get_memory_metadata()
+
+
+def _memory_metadata_supported() -> bool:
+    r"""Whether trace metadata is recorded by this allocator."""
+    return bool(_lcuda.memory_metadata_supported())
+
+
+def _save_segment_usage(filename="output.svg", snapshot=None):
+    if snapshot is None:
+        snapshot = _snapshot()
+    with open(filename, "w") as handle:
+        handle.write(_segments(snapshot))
+
+
+def _save_memory_usage(filename="output.svg", snapshot=None):
+    if snapshot is None:
+        snapshot = _snapshot()
+    with open(filename, "w") as handle:
+        handle.write(_memory(snapshot))
 
 
 def memory_summary(device: Any = None, abbreviated: bool = False) -> str:

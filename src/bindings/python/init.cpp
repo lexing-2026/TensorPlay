@@ -14,6 +14,7 @@
 #include "Utils.h"
 #include "OneDNNContext.h"
 #include "Profiler.h"
+#include "MemoryHistory.h"
 #include "Graph.h"
 #include "GraphRuntimeScope.h"
 #ifdef USE_CUDA
@@ -83,13 +84,28 @@ std::vector<tensorplay::prof::ProfFrame> current_python_frames() {
 }
 
 void tpx_prof_capture_site() {
-    if (!tensorplay::prof::g_active.load(std::memory_order_acquire)) return;
-    if (!tensorplay::prof::g_capture_sites.load(std::memory_order_acquire)) {
-        return;
-    }
+    const bool prof_active =
+        tensorplay::prof::g_active.load(std::memory_order_acquire) &&
+        tensorplay::prof::g_capture_sites.load(std::memory_order_acquire);
+    const bool memhist_active = tensorplay::cuda::memhist::context_enabled();
+    if (!prof_active && !memhist_active) return;
     std::vector<tensorplay::prof::ProfFrame> frames = current_python_frames();
     if (frames.empty()) return;
-    tensorplay::prof::set_python_stack(std::move(frames));
+    if (prof_active) {
+        std::vector<tensorplay::prof::ProfFrame> copy = frames;
+        tensorplay::prof::set_python_stack(std::move(copy));
+    }
+    if (memhist_active) {
+        // The allocator runs deeper in the call stack, after this binding has
+        // released the interpreter lock, so the frames are handed over as
+        // plain data instead of being walked there.
+        std::vector<tensorplay::cuda::memhist::Frame> mem_frames;
+        mem_frames.reserve(frames.size());
+        for (const auto& frame : frames) {
+            mem_frames.push_back({frame.file, frame.func, frame.line});
+        }
+        tensorplay::cuda::memhist::set_pending_stack(std::move(mem_frames));
+    }
 }
 
 } // namespace python
@@ -165,6 +181,11 @@ PyObject* factory_trampoline_impl(FactoryHook* h, PyObject* const* args,
     long depth;
     if (!factory_trace_depth(&depth) || depth > 0)
         return PyObject_Vectorcall(h->wrapper, args, (size_t)nargs, kwnames);
+
+    // Factory entries are their own call site: capture the caller's frames
+    // for the profiler and for allocation-history context before the wrapper
+    // can hand control to a GIL-releasing invoke.
+    tensorplay::python::tpx_prof_capture_site();
 
     Py_ssize_t nkw = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
 
