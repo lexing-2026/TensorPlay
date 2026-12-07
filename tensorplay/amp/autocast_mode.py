@@ -99,8 +99,7 @@ def _is_cuda_bf16_supported() -> bool:
 
         if not cuda.is_available():
             return False
-        major, _minor = cuda.get_device_capability()
-        return major >= 8
+        return bool(cuda.is_bf16_supported())
     except Exception:
         return False
 

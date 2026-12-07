@@ -190,6 +190,10 @@ if __name__ == "__main__":
                         nargs='?', const='', default=None)
     parser.add_argument("--rocm-version", "--rocm_version", type=str,
                         nargs='?', const='', default=None)
+    parser.add_argument("--corex-version", "--corex_version", type=str,
+                        nargs='?', const='', default=None)
+    parser.add_argument("--corex-arch", "--corex_arch", type=str,
+                        nargs='?', const='', default=None)
 
     args = parser.parse_args()
 
@@ -198,6 +202,8 @@ if __name__ == "__main__":
     args.cuda_version = None if args.cuda_version == "" else args.cuda_version
     args.hip_version = None if args.hip_version == "" else args.hip_version
     args.rocm_version = None if args.rocm_version == "" else args.rocm_version
+    args.corex_version = None if args.corex_version == "" else args.corex_version
+    args.corex_arch = None if args.corex_arch == "" else args.corex_arch
 
     tensorplay_root = Path(__file__).parent.parent
     version_path = tensorplay_root / "tensorplay" / "version.py"
@@ -222,7 +228,10 @@ if __name__ == "__main__":
 
     with open(version_path, "w") as f:
         f.write("from typing import Optional\n\n")
-        f.write("__all__ = ['__version__', 'debug', 'cuda', 'git_version', 'hip', 'rocm', 'xpu']\n")
+        f.write(
+            "__all__ = ['__version__', 'debug', 'cuda', 'git_version', "
+            "'hip', 'rocm', 'xpu', 'corex', 'corex_arch']\n"
+        )
         f.write(f"__version__ = '{version}'\n")
         # NB: This is not 100% accurate, because you could have built the
         # library code with DEBUG, but csrc without DEBUG (in which case
@@ -236,3 +245,5 @@ if __name__ == "__main__":
         f.write(f"hip: Optional[str] = {repr(args.hip_version)}\n")
         f.write(f"rocm: Optional[str] = {repr(args.rocm_version)}\n")
         f.write("xpu: Optional[str] = None\n")
+        f.write(f"corex: Optional[str] = {repr(args.corex_version)}\n")
+        f.write(f"corex_arch: Optional[str] = {repr(args.corex_arch)}\n")

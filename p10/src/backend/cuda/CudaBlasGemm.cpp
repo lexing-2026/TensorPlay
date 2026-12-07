@@ -271,7 +271,8 @@ void* to_scalar_ptr(double v, DType t, int slot) {
 }
 
 std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64_t K,
-                                        bool has_bias, bool other_transposed) {
+                                        bool has_bias, bool other_transposed,
+                                        const void* bias_ptr = nullptr) {
     const int device = currentDevice();
     const bool tf32 = dtype == DType::Float32 && globalContext().allowTF32CuBLAS();
     const bool fp16acc = dtype == DType::Float16 && fp16_accumulation_enabled();
@@ -304,6 +305,19 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
     CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)));
     CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->matmul_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+    if (has_bias) {
+        // Set bias data type and a valid bias pointer before querying the
+        // heuristic so cuBLASLt implementations that validate epilogue
+        // attributes during algorithm lookup do not reject the descriptor.
+        CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(
+            plan->matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+            &cuda_type, sizeof(cuda_type)));
+        if (bias_ptr != nullptr) {
+            CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(
+                plan->matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                &bias_ptr, sizeof(void*)));
+        }
+    }
 
     if (other_transposed) {
         CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->a_desc, cuda_type, K, N, K));
@@ -323,11 +337,17 @@ std::shared_ptr<GemmPlan> get_gemm_plan(DType dtype, int64_t M, int64_t N, int64
     constexpr int kMaxCandidates = 8;
     plan->candidates.resize(kMaxCandidates);
     int returned = 0;
-    CUBLASLT_CHECK(cublasLtMatmulAlgoGetHeuristic(
+    const cublasStatus_t heur_status = cublasLtMatmulAlgoGetHeuristic(
         CUDAContext::getCublasLtHandle(), plan->matmul_desc, plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
-        plan->pref, kMaxCandidates, plan->candidates.data(), &returned));
-    if (returned == 0) {
-        TP_THROW(RuntimeError, "cuBLASLt: no heuristic algorithm found");
+        plan->pref, kMaxCandidates, plan->candidates.data(), &returned);
+    if (heur_status != CUBLAS_STATUS_SUCCESS || returned == 0) {
+        // Some shape/dtype/epilogue combinations have no cuBLASLt heuristic;
+        // mark the plan to fall back to the classic cuBLAS path cleanly.
+        plan->candidates.clear();
+        plan->use_classic = true;
+        plan->autotuned = true;
+        cache.emplace(key, plan);
+        return plan;
     }
     plan->candidates.resize(returned);
     for (const auto& candidate : plan->candidates) {
@@ -770,11 +790,9 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             result.copy_(*accum);
             accum = nullptr;
         }
-        // cublasLt's complex algorithm set is not available uniformly across
-        // CUDA versions.  The classic GEMM API has the same row-major
-        // transpose trick and is the stable path for complex matmul.
-        const cudaDataType_t cuda_type = to_cublas_type(dtype);
-        const BlasComputeType compute_type = to_compute_type(dtype);
+        // Classic complex BLAS calls (cublasCgemm / cublasZgemm) are uniformly
+        // supported across CUDA 10.2+ and compatibility toolchains where
+        // cublasGemmEx may reject complex data types.
         void* alpha_ptr = to_scalar_ptr(alpha, dtype, 0);
         void* beta_ptr = to_scalar_ptr(beta, dtype, 1);
         const cublasOperation_t trans_a =
@@ -783,16 +801,29 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             self_kept_transposed ? CUBLAS_OP_T : CUBLAS_OP_N;
         const int lda = static_cast<int>(other_transposed ? K : N);
         const int ldb = static_cast<int>(self_kept_transposed ? M : K);
-        CUBLAS_CHECK(cublasGemmEx(
-            CUDAContext::getCublasHandle(),
-            trans_a, trans_b,
-            static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
-            alpha_ptr,
-            a_ptr, cuda_type, lda,
-            b_ptr, cuda_type, ldb,
-            beta_ptr,
-            result.data_ptr(), cuda_type, static_cast<int>(N),
-            compute_type, CUBLAS_GEMM_DEFAULT));
+        if (dtype == DType::ComplexFloat) {
+            CUBLAS_CHECK(cublasCgemm(
+                CUDAContext::getCublasHandle(),
+                trans_a, trans_b,
+                static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+                reinterpret_cast<const cuComplex*>(alpha_ptr),
+                reinterpret_cast<const cuComplex*>(a_ptr), lda,
+                reinterpret_cast<const cuComplex*>(b_ptr), ldb,
+                reinterpret_cast<const cuComplex*>(beta_ptr),
+                reinterpret_cast<cuComplex*>(result.data_ptr()),
+                static_cast<int>(N)));
+        } else {
+            CUBLAS_CHECK(cublasZgemm(
+                CUDAContext::getCublasHandle(),
+                trans_a, trans_b,
+                static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+                reinterpret_cast<const cuDoubleComplex*>(alpha_ptr),
+                reinterpret_cast<const cuDoubleComplex*>(a_ptr), lda,
+                reinterpret_cast<const cuDoubleComplex*>(b_ptr), ldb,
+                reinterpret_cast<const cuDoubleComplex*>(beta_ptr),
+                reinterpret_cast<cuDoubleComplex*>(result.data_ptr()),
+                static_cast<int>(N)));
+        }
         return;
     }
 
@@ -872,8 +903,35 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
         return;
     }
 
-    auto plan = get_gemm_plan(dtype, M, N, K, has_bias, other_transposed);
+    auto plan = get_gemm_plan(dtype, M, N, K, has_bias, other_transposed,
+                              has_bias ? bias->data_ptr() : nullptr);
     std::lock_guard<std::mutex> execution_lock(plan->execution_mutex);
+
+    if (plan->use_classic && has_bias) {
+        // Fallback when cuBLASLt has no heuristic for a bias epilogue: compute
+        // the matrix product via cublasGemmEx and add the 1D bias vector.
+        if (accum != nullptr) {
+            result.copy_(*accum);
+        }
+        void* alpha_ptr = to_scalar_ptr(alpha, dtype, 0);
+        void* beta_ptr = to_scalar_ptr(beta, dtype, 1);
+        CUBLAS_CHECK(cublasGemmEx(
+            CUDAContext::getCublasHandle(),
+            other_transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
+            static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+            alpha_ptr,
+            a_ptr, to_cublas_type(dtype),
+            static_cast<int>(other_transposed ? K : N),
+            b_ptr, to_cublas_type(dtype), static_cast<int>(K),
+            beta_ptr,
+            result.data_ptr(), to_cublas_type(dtype), static_cast<int>(N),
+            to_compute_type(dtype),
+            (dtype == DType::Float16 || dtype == DType::BFloat16)
+                ? CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                : CUBLAS_GEMM_DEFAULT));
+        result.add_(*bias);
+        return;
+    }
 
     void* alpha_ptr = to_scalar_ptr(alpha, dtype, 0);
     // Measurement passes (the in-process autotune or a tuning search) must
@@ -1098,6 +1156,38 @@ void gemm_strided_batched_3d_window(const Tensor& self_3d, const Tensor& other_3
     // stored takes no transpose flag and one read transposed takes one.
     const cublasOperation_t trans_first = transpose_b ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t trans_second = transpose_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    if (dtype == DType::ComplexFloat) {
+        CUBLAS_CHECK(cublasCgemmStridedBatched(
+            CUDAContext::getCublasHandle(),
+            trans_first, trans_second,
+            static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+            reinterpret_cast<const cuComplex*>(alpha_ptr),
+            reinterpret_cast<const cuComplex*>(other_3d.data_ptr()),
+            static_cast<int>(ld_other), stride_b,
+            reinterpret_cast<const cuComplex*>(self_3d.data_ptr()),
+            static_cast<int>(ld_self), stride_a,
+            reinterpret_cast<const cuComplex*>(beta_ptr),
+            reinterpret_cast<cuComplex*>(result_3d.data_ptr()),
+            static_cast<int>(N), stride_c,
+            static_cast<int>(batch_size)));
+        return;
+    }
+    if (dtype == DType::ComplexDouble) {
+        CUBLAS_CHECK(cublasZgemmStridedBatched(
+            CUDAContext::getCublasHandle(),
+            trans_first, trans_second,
+            static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+            reinterpret_cast<const cuDoubleComplex*>(alpha_ptr),
+            reinterpret_cast<const cuDoubleComplex*>(other_3d.data_ptr()),
+            static_cast<int>(ld_other), stride_b,
+            reinterpret_cast<const cuDoubleComplex*>(self_3d.data_ptr()),
+            static_cast<int>(ld_self), stride_a,
+            reinterpret_cast<const cuDoubleComplex*>(beta_ptr),
+            reinterpret_cast<cuDoubleComplex*>(result_3d.data_ptr()),
+            static_cast<int>(N), stride_c,
+            static_cast<int>(batch_size)));
+        return;
+    }
     CUBLAS_CHECK(cublasGemmStridedBatchedEx(
         CUDAContext::getCublasHandle(),
         trans_first, trans_second,

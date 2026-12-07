@@ -356,9 +356,13 @@ class GradScaler:
         # FP32 division can be imprecise for certain compile options, so we carry out the reciprocal in FP64.
         if self._scale is None:
             raise AssertionError("_scale is None in unscale_")
-        if self._scale.device.type == "vulkan":
-            # This device has no double, so the reciprocal keeps the scale's own
-            # single-precision width.
+        use_fp32_recip = self._scale.device.type == "vulkan" or bool(
+            getattr(tensorplay.version, "corex", None)
+            or getattr(tensorplay.version, "corex_arch", None)
+        )
+        if use_fp32_recip:
+            # Keep the reciprocal at single precision on devices without fast
+            # double-precision division.
             inv_scale = tensorplay.reciprocal(self._scale)
         else:
             inv_scale = (

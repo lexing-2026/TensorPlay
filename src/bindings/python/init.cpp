@@ -109,6 +109,14 @@ Tensor w4a16_linear_kernel(
 }  // namespace tensorplay
 #endif
 
+#ifdef USE_CUDA
+namespace tensorplay {
+namespace cuda {
+P10_API int64_t getCudnnRuntimeVersion();
+}  // namespace cuda
+}  // namespace tensorplay
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -1168,6 +1176,13 @@ PYBIND11_MODULE(_C, m) {
     m.def("_set_cudnn_benchmark", [](bool enabled) {
         tensorplay::globalContext().setCudnnBenchmark(enabled);
     }, "enabled"_a);
+    m.def("_cudnn_version", []() -> py::object {
+#ifdef USE_CUDA
+        int64_t ver = tensorplay::cuda::getCudnnRuntimeVersion();
+        if (ver > 0) return py::int_(ver);
+#endif
+        return py::none();
+    });
 
     // --------------------------------------------------------------------
     // GPU BLAS / linalg backend preference and cuFFT plan cache controls

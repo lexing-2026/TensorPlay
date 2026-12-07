@@ -96,11 +96,83 @@ def _default_build_root() -> str:
     return os.path.join(cache, "tensorplay_extensions")
 
 
+def _is_corex_build() -> bool:
+    import tensorplay.version
+
+    return bool(
+        getattr(tensorplay.version, "corex", None)
+        or getattr(tensorplay.version, "corex_arch", None)
+    )
+
+
+def _find_corex_home() -> Optional[str]:
+    for env_name in ("COREX_PATH", "COREX_HOME", "COREX_ROOT"):
+        candidate = os.environ.get(env_name)
+        if candidate and os.path.isdir(candidate):
+            return candidate
+    if os.path.exists("/usr/local/corex/include/cuda_runtime.h"):
+        return "/usr/local/corex"
+    return None
+
+
+def _corex_arch() -> str:
+    import tensorplay.version
+
+    return (
+        os.environ.get("TP_COREX_DEVICE_ARCH")
+        or getattr(tensorplay.version, "corex_arch", None)
+        or "ivcore11"
+    )
+
+
+def _corex_lib_dir(corex_home: str) -> str:
+    for sub in ("lib64", "lib"):
+        candidate = os.path.join(corex_home, sub)
+        if os.path.isdir(candidate):
+            return candidate
+    return os.path.join(corex_home, "lib64")
+
+
 def _compile_command(compiler: str, source: str, output: str,
                      cflags: Sequence[str], includes: Sequence[str]) -> list[str]:
+    if source.endswith(".cu") and _is_corex_build():
+        corex_home = _find_corex_home()
+        if not corex_home:
+            raise RuntimeError(
+                "CoreX SDK not found (set COREX_PATH) while compiling "
+                f"device source {source}"
+            )
+        corex_cc = os.path.join(corex_home, "bin", "clang++")
+        corex_inc = os.path.join(corex_home, "include")
+        all_includes = list(includes)
+        if corex_inc not in all_includes:
+            all_includes.append(corex_inc)
+        return [
+            corex_cc,
+            "-x", "ivcore",
+            f"--cuda-path={corex_home}",
+            f"--cuda-gpu-arch={_corex_arch()}",
+            "-std=c++20", "-O3", "-fPIC", "-ffp-contract=off",
+            "-DUSE_CUDA", "-DUSE_COREX", "-D__ILUVATAR_WORKAROUND__",
+            "-DTP_WARP_SIZE=64",
+            *[f"-I{path}" for path in all_includes],
+            *cflags,
+            "-c", source, "-o", output,
+        ]
+    extra_inc = []
+    extra_defs = []
+    if _is_corex_build():
+        corex_home = _find_corex_home()
+        if corex_home:
+            corex_inc = os.path.join(corex_home, "include")
+            if corex_inc not in includes:
+                extra_inc.append(f"-I{corex_inc}")
+        extra_defs = ["-DUSE_CUDA", "-DUSE_COREX", "-DTP_WARP_SIZE=64"]
     return [
         compiler, "-std=c++20", "-O2", "-fPIC", "-pthread",
+        *extra_defs,
         *[f"-I{path}" for path in includes],
+        *extra_inc,
         *cflags,
         "-c", source, "-o", output,
     ]
@@ -108,11 +180,20 @@ def _compile_command(compiler: str, source: str, output: str,
 
 def _link_command(compiler: str, objects: Sequence[str], output: str,
                   ldflags: Sequence[str]) -> list[str]:
-    libs = library_paths()
+    libs = list(library_paths())
+    extra_libs = []
+    if _is_corex_build():
+        corex_home = _find_corex_home()
+        if corex_home:
+            lib_dir = _corex_lib_dir(corex_home)
+            if lib_dir not in libs:
+                libs.append(lib_dir)
+            extra_libs.append("-lcudart")
     return [
         compiler, "-shared", "-pthread", *objects, "-o", output,
         *[f"-L{path}" for path in libs],
         "-lp10",
+        *extra_libs,
         *[f"-Wl,-rpath,{path}" for path in libs],
         *ldflags,
     ]

@@ -103,6 +103,14 @@ cudnnHandle_t CUDAContext::getCudnnHandle() {
 }
 #endif
 
+P10_API int64_t getCudnnRuntimeVersion() {
+#ifdef USE_CUDNN
+    return static_cast<int64_t>(cudnnGetVersion());
+#else
+    return 0;
+#endif
+}
+
 cublasHandle_t CUDAContext::getCublasHandle() {
     auto& handles = handlesForCurrentDevice();
     checkCublas(cublasSetStream(handles.cublas, getCurrentCUDAStream().stream()),

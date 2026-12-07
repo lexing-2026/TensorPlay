@@ -42,8 +42,12 @@ constexpr int kSmallEmbeddingDim = 32;
 constexpr int kEmbeddingWarpSize = 32;
 
 inline int block_size_for(int64_t work_items) {
+#if defined(TP_WARP_SIZE) && TP_WARP_SIZE > 32
+  if (work_items <= 64) return 64;
+#else
   if (work_items <= 32) return 32;
   if (work_items <= 64) return 64;
+#endif
   if (work_items <= 128) return 128;
   return kThreads;
 }
@@ -245,15 +249,23 @@ void launch_embedding_forward_dtype(
     return;
   }
 
+  // Any trivially-copyable element type whose row length is a multiple of
+  // 16 bytes can transfer full 128-bit float4 vectors per thread (e.g. 4x
+  // wider for FP16 and 8x wider for BF16 than scalar/half2 copies).
+  constexpr int64_t kElemsPerFloat4 =
+      (sizeof(T) <= sizeof(float4) && (sizeof(float4) % sizeof(T) == 0))
+          ? static_cast<int64_t>(sizeof(float4) / sizeof(T))
+          : 0;
+  const bool use_float4 =
+      kElemsPerFloat4 > 0 &&
+      (embedding_dim % kElemsPerFloat4 == 0) &&
+      (reinterpret_cast<uintptr_t>(weight) % alignof(float4) == 0) &&
+      (reinterpret_cast<uintptr_t>(output) % alignof(float4) == 0);
+
   int vector_work_items = embedding_dim;
-  if constexpr (std::is_same_v<T, float>) {
-    if (embedding_dim % 4 == 0 &&
-        reinterpret_cast<uintptr_t>(weight) % alignof(float4) == 0 &&
-        reinterpret_cast<uintptr_t>(output) % alignof(float4) == 0) {
-      vector_work_items = embedding_dim / 4;
-    }
-  }
-  if constexpr (std::is_same_v<T, tensorplay::Half>) {
+  if (use_float4) {
+    vector_work_items = embedding_dim / kElemsPerFloat4;
+  } else if constexpr (std::is_same_v<T, tensorplay::Half>) {
     if (embedding_dim % 2 == 0 &&
         reinterpret_cast<uintptr_t>(weight) % alignof(__half2) == 0 &&
         reinterpret_cast<uintptr_t>(output) % alignof(__half2) == 0) {
@@ -265,16 +277,12 @@ void launch_embedding_forward_dtype(
   const dim3 block(static_cast<unsigned int>(threads));
   const dim3 grid(static_cast<unsigned int>(n_indices));
 
-  if constexpr (std::is_same_v<T, float>) {
-    if (embedding_dim % 4 == 0 &&
-        reinterpret_cast<uintptr_t>(weight) % alignof(float4) == 0 &&
-        reinterpret_cast<uintptr_t>(output) % alignof(float4) == 0) {
-      embedding_forward_float4_row_kernel<<<grid, block, 0, stream>>>(
-          n_indices, embedding_dim / 4, num_weights,
-          reinterpret_cast<const float4*>(weight), indices,
-          reinterpret_cast<float4*>(output));
-      return;
-    }
+  if (use_float4) {
+    embedding_forward_float4_row_kernel<<<grid, block, 0, stream>>>(
+        n_indices, embedding_dim / kElemsPerFloat4, num_weights,
+        reinterpret_cast<const float4*>(weight), indices,
+        reinterpret_cast<float4*>(output));
+    return;
   }
 
   if constexpr (std::is_same_v<T, tensorplay::Half>) {

@@ -76,7 +76,7 @@ struct ConvDesc {
         // Half convolutions map to tensor-op kernels regardless of any
         // global TF32 switch; float32 follows the context's TF32 switch.
         cudnnMathType_t math_type = CUDNN_DEFAULT_MATH;
-        if (dtype == DType::Float16 ||
+        if (dtype == DType::Float16 || dtype == DType::BFloat16 ||
             (dtype == DType::Float32 && tensorplay::globalContext().allowTF32CuDNN())) {
             math_type = CUDNN_TENSOR_OP_MATH;
         }

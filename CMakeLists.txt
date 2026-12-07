@@ -628,14 +628,20 @@ set(TP_VERSION_PY "${TP_PACKAGE_DIR}/version.py")
 # moves between builds changes no dependency of the rule, so a rule keyed on
 # file timestamps ships the identity an earlier build of the same tree wrote.
 # Regenerate on every build instead.
+set(TP_EFFECTIVE_CUDA_VERSION "${CUDAToolkit_VERSION}")
+if(USE_COREX AND TP_COREX_CUDA_VERSION)
+    set(TP_EFFECTIVE_CUDA_VERSION "${TP_COREX_CUDA_VERSION}")
+endif()
 add_custom_target(
     gen_tensorplay_version ALL
     COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
             ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_tensorplay_version.py
             --is-debug $<IF:$<CONFIG:Debug>,1,0>
-            --cuda-version $<IF:$<BOOL:${CUDAToolkit_VERSION}>,${CUDAToolkit_VERSION},>
+            --cuda-version $<IF:$<BOOL:${TP_EFFECTIVE_CUDA_VERSION}>,${TP_EFFECTIVE_CUDA_VERSION},>
             --hip-version $<IF:$<BOOL:${TP_HIP_VERSION}>,${TP_HIP_VERSION},>
             --rocm-version $<IF:$<BOOL:${TP_ROCM_VERSION}>,${TP_ROCM_VERSION},>
+            --corex-version $<IF:$<BOOL:${TP_COREX_VERSION}>,${TP_COREX_VERSION},>
+            --corex-arch $<IF:$<BOOL:${USE_COREX}>,${TP_COREX_DEVICE_ARCH},>
     BYPRODUCTS ${TP_VERSION_PY}
     COMMENT "Regenerating tensorplay/version.py"
 )
@@ -1167,6 +1173,17 @@ if(CUDAToolkit_FOUND)
     else()
         set(TP_CUDNN_INFO "cuDNN disabled")
     endif()
+elseif(USE_COREX)
+    if(TP_COREX_VERSION)
+        set(TP_CUDA_INFO "CoreX ${TP_COREX_VERSION} (CUDA ${TP_COREX_CUDA_VERSION})")
+    else()
+        set(TP_CUDA_INFO "CoreX (CUDA ${TP_COREX_CUDA_VERSION})")
+    endif()
+    if(TP_COREX_HAS_CUDNN)
+        set(TP_CUDNN_INFO "cuDNN enabled")
+    else()
+        set(TP_CUDNN_INFO "cuDNN disabled")
+    endif()
 else()
     set(TP_CUDA_INFO "CUDA disabled")
     set(TP_CUDNN_INFO "cuDNN disabled")
@@ -1203,10 +1220,15 @@ else()
 endif()
 
 # Normalize the CUDA toggle to 0/1 for build settings
-if(USE_CUDA)
+if(TP_CUDA_ENABLED)
     set(TP_USE_CUDA_VAL "1")
 else()
     set(TP_USE_CUDA_VAL "0")
+endif()
+if(USE_CUDNN OR (USE_COREX AND TP_COREX_HAS_CUDNN))
+    set(TP_USE_CUDNN_VAL "ON")
+else()
+    set(TP_USE_CUDNN_VAL "OFF")
 endif()
 
 # Entries are emitted in alphabetical key order
@@ -1245,7 +1267,7 @@ list(APPEND TP_BUILD_SETTINGS_LIST "PERF_WITH_AVX=1")
 list(APPEND TP_BUILD_SETTINGS_LIST "PERF_WITH_AVX2=1")
 list(APPEND TP_BUILD_SETTINGS_LIST "TENSORPLAY_VERSION=${TENSORPLAY_VERSION}")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_CUDA=${TP_USE_CUDA_VAL}")
-list(APPEND TP_BUILD_SETTINGS_LIST "USE_CUDNN=${USE_CUDNN}")
+list(APPEND TP_BUILD_SETTINGS_LIST "USE_CUDNN=${TP_USE_CUDNN_VAL}")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_CUSPARSELT=OFF")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_GFLAGS=OFF")
 list(APPEND TP_BUILD_SETTINGS_LIST "USE_GLOG=OFF")

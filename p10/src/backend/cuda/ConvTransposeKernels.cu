@@ -354,15 +354,20 @@ Tensor conv_transpose2d_cuda(const Tensor& input, const Tensor& weight, const Te
                                            dy_desc, input_c.data_ptr(), conv_desc,
                                            dx_desc, out.data_ptr(), input_c.device());
         }
-        cudnnConvolutionBwdDataAlgoPerf_t perf;
+        cudnnConvolutionBwdDataAlgoPerf_t perf[CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT];
         int returned = 0;
         CUDNN_CHECK(cudnnGetConvolutionBackwardDataAlgorithm_v7(
-            handle, w_desc, dy_desc, conv_desc, dx_desc, 1, &returned, &perf));
-        if (returned == 0) TP_THROW(RuntimeError, "cuDNN: no backward-data convolution algorithm");
+            handle, w_desc, dy_desc, conv_desc, dx_desc,
+            CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf));
+        int chosen = -1;
+        for (int i = 0; i < returned; ++i) {
+            if (perf[i].status == CUDNN_STATUS_SUCCESS) { chosen = i; break; }
+        }
+        if (chosen < 0) TP_THROW(RuntimeError, "cuDNN: no backward-data convolution algorithm");
         size_t workspace_size = 0;
         CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
-            handle, w_desc, dy_desc, conv_desc, dx_desc, perf.algo, &workspace_size));
-        return ConvBwdAlgo{static_cast<int>(perf.algo), workspace_size};
+            handle, w_desc, dy_desc, conv_desc, dx_desc, perf[chosen].algo, &workspace_size));
+        return ConvBwdAlgo{static_cast<int>(perf[chosen].algo), workspace_size};
     });
 
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(
@@ -455,15 +460,20 @@ Tensor conv_transpose3d_cuda(const Tensor& input, const Tensor& weight, const Te
                                            dy_desc, input_c.data_ptr(), conv_desc,
                                            dx_desc, out.data_ptr(), input_c.device());
         }
-        cudnnConvolutionBwdDataAlgoPerf_t perf;
+        cudnnConvolutionBwdDataAlgoPerf_t perf[CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT];
         int returned = 0;
         CUDNN_CHECK(cudnnGetConvolutionBackwardDataAlgorithm_v7(
-            handle, w_desc, dy_desc, conv_desc, dx_desc, 1, &returned, &perf));
-        if (returned == 0) TP_THROW(RuntimeError, "cuDNN: no backward-data convolution algorithm");
+            handle, w_desc, dy_desc, conv_desc, dx_desc,
+            CUDNN_CONVOLUTION_BWD_DATA_ALGO_COUNT, &returned, perf));
+        int chosen = -1;
+        for (int i = 0; i < returned; ++i) {
+            if (perf[i].status == CUDNN_STATUS_SUCCESS) { chosen = i; break; }
+        }
+        if (chosen < 0) TP_THROW(RuntimeError, "cuDNN: no backward-data convolution algorithm");
         size_t workspace_size = 0;
         CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
-            handle, w_desc, dy_desc, conv_desc, dx_desc, perf.algo, &workspace_size));
-        return ConvBwdAlgo{static_cast<int>(perf.algo), workspace_size};
+            handle, w_desc, dy_desc, conv_desc, dx_desc, perf[chosen].algo, &workspace_size));
+        return ConvBwdAlgo{static_cast<int>(perf[chosen].algo), workspace_size};
     });
 
     auto workspace = getAllocator(DeviceType::CUDA)->allocate(

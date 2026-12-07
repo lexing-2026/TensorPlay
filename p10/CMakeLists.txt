@@ -466,14 +466,19 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/AdaptiveAveragePooling3dKernels.cu
         src/backend/cuda/ShapeOpsKernels.cu
         src/backend/cuda/TensorAdvancedIndexingKernels.cu
+        src/backend/cuda/IndexPutKernels.cu
+        src/backend/cuda/CountNonzeroKernels.cu
         src/backend/cuda/SortingKernels.cu
         src/backend/cuda/TensorCompareKernels.cu
         src/backend/cuda/BinaryPointwiseKernels.cu
-        src/backend/cuda/CompareLogicalKernels.cu
+        src/backend/cuda/CompareKernels.cu
+        src/backend/cuda/BinaryLogicalKernels.cu
+        src/backend/cuda/FloatPredicateKernels.cu
         src/backend/cuda/UnaryMathKernels.cu
         src/backend/cuda/SnnKernels.cu
         src/backend/cuda/ClampKernels.cu
-        src/backend/cuda/BitwiseKernels.cu
+        src/backend/cuda/BinaryBitwiseKernels.cu
+        src/backend/cuda/BinaryShiftKernels.cu
         src/backend/cuda/BincountKernels.cu
         src/backend/cuda/SearchsortedKernels.cu
         src/backend/cuda/ScanKernels.cu
@@ -677,7 +682,11 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         endforeach()
         list(APPEND P10_SOURCES ${TP_COREX_CU_OBJECTS})
         list(APPEND P10_SOURCES src/backend/cuda/GroupedGemmFallback.cpp)
-        list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaComposed.cpp)
+        if(TP_COREX_HAS_IXATTNBKD)
+            list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaCorex.cpp)
+        else()
+            list(APPEND P10_SOURCES src/backend/cuda/transformers/SdpaComposed.cpp)
+        endif()
     else()
         list(APPEND TP_CUDA_BACKEND_SOURCES src/backend/cuda/NCCLContext.cpp)
         if(NOT MSVC)

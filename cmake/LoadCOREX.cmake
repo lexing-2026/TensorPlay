@@ -86,13 +86,36 @@ set(TP_COREX_HOST_INCLUDE_DIRS
   "${TP_COREX_PATH}/include"
 )
 
+# Parse the CUDA compatibility version from cuda.h (e.g. 10020 -> 10.2) and
+# extract the SDK release string from the resolved root path when versioned.
+set(TP_COREX_CUDA_VERSION "10.2")
+if(EXISTS "${TP_COREX_PATH}/include/cuda.h")
+  file(STRINGS "${TP_COREX_PATH}/include/cuda.h" _tp_corex_cuda_ver_lines
+       REGEX "^[ \t]*#[ \t]*define[ \t]+CUDA_VERSION[ \t]+[0-9]+")
+  if(_tp_corex_cuda_ver_lines)
+    list(GET _tp_corex_cuda_ver_lines 0 _tp_corex_cuda_ver_line)
+    if(_tp_corex_cuda_ver_line MATCHES "CUDA_VERSION[ \t]+([0-9]+)")
+      set(_tp_corex_cuda_num "${CMAKE_MATCH_1}")
+      math(EXPR _tp_corex_cuda_maj "${_tp_corex_cuda_num} / 1000")
+      math(EXPR _tp_corex_cuda_min "(${_tp_corex_cuda_num} % 1000) / 10")
+      set(TP_COREX_CUDA_VERSION "${_tp_corex_cuda_maj}.${_tp_corex_cuda_min}")
+    endif()
+  endif()
+endif()
+
+set(TP_COREX_VERSION "")
+get_filename_component(_tp_corex_realpath "${TP_COREX_PATH}" REALPATH)
+if(_tp_corex_realpath MATCHES "corex-([0-9]+\\.[0-9]+(\\.[0-9]+)?)")
+  set(TP_COREX_VERSION "${CMAKE_MATCH_1}")
+endif()
+
 # The CUDA-named libraries are the vendor implementation: libcublas maps to
 # ixblas, libcudnn to ixdnn, and so on.  Link the ones the backend uses.
 # Missing optional libraries are dropped here rather than at link time; the
 # sources that need them are gated by the matching capability macro.
 set(TP_COREX_LIBRARIES "")
 foreach(_tp_corex_libname IN ITEMS
-    cudart cublas cublasLt cudnn cufft curand cusolver cusparse nccl)
+    cudart cublas cublasLt cudnn cufft curand cusolver cusparse nccl ixattnbkd)
   find_library(TP_COREX_LIB_${_tp_corex_libname}
       NAMES ${_tp_corex_libname}
       PATHS "${TP_COREX_LIBRARY_DIR}"
@@ -113,6 +136,11 @@ if(TP_COREX_LIB_cudnn AND EXISTS "${TP_COREX_PATH}/include/cudnn.h")
   set(TP_COREX_HAS_CUDNN TRUE)
 else()
   set(TP_COREX_HAS_CUDNN FALSE)
+endif()
+if(TP_COREX_LIB_ixattnbkd AND EXISTS "${TP_COREX_PATH}/include/ixattnbkd.h")
+  set(TP_COREX_HAS_IXATTNBKD TRUE)
+else()
+  set(TP_COREX_HAS_IXATTNBKD FALSE)
 endif()
 if(TP_COREX_LIB_cusolver AND EXISTS "${TP_COREX_PATH}/include/cusolverDn.h")
   set(TP_COREX_HAS_CUSOLVER TRUE)
@@ -139,11 +167,10 @@ if(TP_COREX_LLC_CACHE)
       CACHE PATH "Directory holding cached device objects")
   set(TP_COREX_LLC_BINARY "${TP_COREX_PATH}/bin/llc")
   set(_tp_corex_shim "${CMAKE_BINARY_DIR}/corex_llc_shim")
-  file(REMOVE_RECURSE "${_tp_corex_shim}")
   file(MAKE_DIRECTORY "${_tp_corex_shim}/bin" "${TP_COREX_LLC_CACHE_DIR}")
   file(GLOB _tp_corex_sdk_top RELATIVE "${TP_COREX_PATH}" "${TP_COREX_PATH}/*")
   foreach(_tp_corex_entry IN LISTS _tp_corex_sdk_top)
-    if(NOT _tp_corex_entry STREQUAL "bin")
+    if(NOT _tp_corex_entry STREQUAL "bin" AND NOT EXISTS "${_tp_corex_shim}/${_tp_corex_entry}")
       file(CREATE_LINK "${TP_COREX_PATH}/${_tp_corex_entry}"
                        "${_tp_corex_shim}/${_tp_corex_entry}" SYMBOLIC)
     endif()
@@ -151,7 +178,7 @@ if(TP_COREX_LLC_CACHE)
   file(GLOB _tp_corex_sdk_bin RELATIVE "${TP_COREX_PATH}/bin"
        "${TP_COREX_PATH}/bin/*")
   foreach(_tp_corex_entry IN LISTS _tp_corex_sdk_bin)
-    if(NOT _tp_corex_entry STREQUAL "llc")
+    if(NOT _tp_corex_entry STREQUAL "llc" AND NOT EXISTS "${_tp_corex_shim}/bin/${_tp_corex_entry}")
       file(CREATE_LINK "${TP_COREX_PATH}/bin/${_tp_corex_entry}"
                        "${_tp_corex_shim}/bin/${_tp_corex_entry}" SYMBOLIC)
     endif()

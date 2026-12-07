@@ -25,12 +25,20 @@ __all__ = [
 
 def is_available() -> bool:
     r"""Returns a bool indicating if CUDNN is currently available."""
+    ver_fn = getattr(tensorplay._C, "_cudnn_version", None)
+    if ver_fn is not None and ver_fn() is not None:
+        return True
     info = tensorplay._C._get_build_info().get("CUDNN_INFO", "")
     return info.lower().endswith("enabled")
 
 
 def version() -> int | None:
-    r"""Returns the build-reported cuDNN version when available."""
+    r"""Returns the runtime cuDNN version when available."""
+    ver_fn = getattr(tensorplay._C, "_cudnn_version", None)
+    if ver_fn is not None:
+        runtime_ver = ver_fn()
+        if runtime_ver is not None:
+            return int(runtime_ver)
     if not is_available():
         return None
     info = tensorplay._C._get_build_info().get("CUDNN_INFO", "")

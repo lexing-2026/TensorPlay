@@ -92,8 +92,12 @@ struct PoolingDesc {
 };
 #endif
 
+std::tuple<Tensor, Tensor> max_pool2d_with_indices_cuda(
+    const Tensor& input, const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& stride, const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation, bool ceil_mode);
+
 Tensor max_pool2d_cuda(const Tensor& input, const std::vector<int64_t>& kernel_size_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, const std::vector<int64_t>& dilation_arg, bool ceil_mode) {
-#ifdef USE_CUDNN
     auto kernel_size = expand_param_if_needed(kernel_size_arg, 2, 0);
     auto stride = stride_arg;
     if (stride.empty()) stride = kernel_size;
@@ -101,11 +105,15 @@ Tensor max_pool2d_cuda(const Tensor& input, const std::vector<int64_t>& kernel_s
     
     auto padding = expand_param_if_needed(padding_arg, 2, 0);
     auto dilation = expand_param_if_needed(dilation_arg, 2, 1);
-    
-    if (dilation[0] != 1 || dilation[1] != 1) {
-        TP_THROW(NotImplementedError, "max_pool2d_cuda: dilation not supported by cuDNN");
+
+    if (dilation[0] != 1 || dilation[1] != 1 || ceil_mode ||
+        input.dim() != 4 ||
+        (!input.is_contiguous() && !is_channels_last_4d(input)) ||
+        !(input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
+        return std::get<0>(max_pool2d_with_indices_cuda(
+            input, kernel_size_arg, stride_arg, padding_arg, dilation_arg, ceil_mode));
     }
-    
+#ifdef USE_CUDNN
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
     TensorDesc x_desc; x_desc.set(input);
     
@@ -163,7 +171,8 @@ static inline bool avg_pool2d_prefers_native(const Tensor& input,
                                              bool ceil_mode,
                                              bool /*count_include_pad*/,
                                              const std::optional<int64_t>& divisor_override) {
-    if (divisor_override.has_value() || ceil_mode) {
+    if (divisor_override.has_value() || ceil_mode || input.dim() != 4 ||
+        (!input.is_contiguous() && !is_channels_last_4d(input))) {
         return true;
     }
     return !(input.dtype() == DType::Float32 || input.dtype() == DType::Float64);
@@ -231,7 +240,8 @@ Tensor max_pool2d_backward_cuda(const Tensor& grad_output, const Tensor& input, 
     // its own backward call. Any case outside that shape goes through the
     // native kernels, which rebuild the argmax positions themselves.
     if (dilation[0] != 1 || dilation[1] != 1 || ceil_mode ||
-        !input.is_contiguous() || !grad_output.is_contiguous()) {
+        !input.is_contiguous() || !grad_output.is_contiguous() ||
+        !(input.dtype() == DType::Float32 || input.dtype() == DType::Float64)) {
         return max_pool2d_backward_native_cuda(
             grad_output, input, kernel_size_arg, stride_arg, padding_arg,
             dilation_arg, ceil_mode);
@@ -268,7 +278,8 @@ Tensor max_pool2d_backward_cuda(const Tensor& grad_output, const Tensor& input, 
 }
 
 Tensor avg_pool2d_backward_cuda(const Tensor& grad_output, const Tensor& input, const std::vector<int64_t>& kernel_size_arg, const std::vector<int64_t>& stride_arg, const std::vector<int64_t>& padding_arg, bool ceil_mode, bool count_include_pad, std::optional<int64_t> divisor_override) {
-    if (avg_pool2d_prefers_native(input, ceil_mode, count_include_pad, divisor_override)) {
+    if (avg_pool2d_prefers_native(input, ceil_mode, count_include_pad, divisor_override) ||
+        !input.is_contiguous() || !grad_output.is_contiguous()) {
         return avg_pool2d_backward_native_cuda(grad_output, input, kernel_size_arg, stride_arg,
                                                padding_arg, ceil_mode, count_include_pad,
                                                divisor_override);

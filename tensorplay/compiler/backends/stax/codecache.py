@@ -346,12 +346,18 @@ class CacheBase:
             device_properties = tp.cuda.get_device_properties(
                 tp.cuda.current_device()
             )
-            if tp.version.cuda is not None:
-                device_info["name"] = device_properties.name
-                version_info["cuda"] = tp.version.cuda
-            else:
+            if tp.version.hip is not None:
                 device_info["name"] = device_properties.gcnArchName
                 version_info["hip"] = tp.version.hip
+            else:
+                device_info["name"] = device_properties.name
+                version_info["cuda"] = tp.version.cuda
+                corex_ver = getattr(tp.version, "corex", None)
+                corex_arch = getattr(tp.version, "corex_arch", None)
+                if corex_ver is not None:
+                    version_info["corex"] = corex_ver
+                if corex_arch is not None:
+                    device_info["arch"] = corex_arch
             hash_input: dict[str, Any] = {
                 "device": device_info,
                 "version": version_info,

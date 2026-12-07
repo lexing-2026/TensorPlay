@@ -2038,18 +2038,27 @@ Tensor conv2d_grad_weight_cuda(const Tensor& grad_output, const Tensor& input, c
                                                  *dy_desc, grad_output_c.data_ptr(), *conv_desc,
                                                  *dw_desc, grad_weight_compute.data_ptr(), input_c.device());
             } else {
-                cudnnConvolutionBwdFilterAlgoPerf_t perf_results;
+                cudnnConvolutionBwdFilterAlgoPerf_t perf_results[CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT];
                 int returned_algo_count = 0;
                 CUDNN_CHECK(cudnnGetConvolutionBackwardFilterAlgorithm_v7(
                     handle, *x_desc, *dy_desc, *conv_desc, *dw_desc,
-                    1, &returned_algo_count, &perf_results));
-                if (returned_algo_count == 0) {
+                    CUDNN_CONVOLUTION_BWD_FILTER_ALGO_COUNT,
+                    &returned_algo_count, perf_results));
+                int chosen = -1;
+                for (int i = 0; i < returned_algo_count; ++i) {
+                    if (perf_results[i].status == CUDNN_STATUS_SUCCESS) {
+                        chosen = i;
+                        break;
+                    }
+                }
+                if (chosen < 0) {
                     TP_THROW(RuntimeError, "cuDNN: no backward-filter convolution algorithm");
                 }
                 size_t ws_size = 0;
                 CUDNN_CHECK(cudnnGetConvolutionBackwardFilterWorkspaceSize(
-                    handle, *x_desc, *dy_desc, *conv_desc, *dw_desc, perf_results.algo, &ws_size));
-                entry = ConvBwdAlgo{static_cast<int>(perf_results.algo), ws_size};
+                    handle, *x_desc, *dy_desc, *conv_desc, *dw_desc,
+                    perf_results[chosen].algo, &ws_size));
+                entry = ConvBwdAlgo{static_cast<int>(perf_results[chosen].algo), ws_size};
             }
             {
                 std::lock_guard<std::mutex> lock(g_conv_bwd_cache_mutex);

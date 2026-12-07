@@ -192,11 +192,23 @@ def is_available() -> bool:
         return _lcuda.is_available()
 
 
+def _is_corex() -> bool:
+    import tensorplay.version
+
+    return bool(
+        getattr(tensorplay.version, "corex", None)
+        or getattr(tensorplay.version, "corex_arch", None)
+    )
+
+
 def is_bf16_supported(including_emulation: bool = True):
     r"""Return a bool indicating if the current CUDA device supports dtype bfloat16."""
     # If CUDA is not available, then it does not support bf16 either
     if not is_available():
         return False
+
+    if _is_corex():
+        return True
 
     device_idx = current_device()
 
@@ -223,6 +235,8 @@ def _check_bf16_tensor_supported(device_idx: int):
 
 def is_tf32_supported() -> bool:
     r"""Return a bool indicating if the current CUDA device supports dtype tf32."""
+    if _is_corex():
+        return False
     # tf32 is supported on CUDA platforms that natively (i.e. no emulation)
     # support bfloat16.
     return is_bf16_supported(including_emulation=False)
@@ -743,11 +757,17 @@ def _parse_visible_devices() -> list[int] | list[str]:
     return rc
 
 
+def _load_nvml_lib():
+    from ctypes import CDLL
+
+    return CDLL("libixml.so" if _is_corex() else "libnvidia-ml.so.1")
+
+
 def _raw_device_count_nvml() -> int:
     r"""Return number of devices as reported by NVML or negative value if NVML discovery/initialization failed."""
-    from ctypes import byref, c_int, CDLL
+    from ctypes import byref, c_int
 
-    nvml_h = CDLL("libnvidia-ml.so.1")
+    nvml_h = _load_nvml_lib()
     rc = nvml_h.nvmlInit()
     if rc != 0:
         warnings.warn("Can't initialize NVML", stacklevel=2)
@@ -763,9 +783,9 @@ def _raw_device_count_nvml() -> int:
 
 def _raw_device_uuid_nvml() -> list[str] | None:
     r"""Return list of device UUID as reported by NVML or None if NVM discovery/initialization failed."""
-    from ctypes import byref, c_int, c_void_p, CDLL, create_string_buffer
+    from ctypes import byref, c_int, c_void_p, create_string_buffer
 
-    nvml_h = CDLL("libnvidia-ml.so.1")
+    nvml_h = _load_nvml_lib()
     rc = nvml_h.nvmlInit()
     if rc != 0:
         warnings.warn("Can't initialize NVML", stacklevel=2)

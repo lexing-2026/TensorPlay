@@ -164,12 +164,16 @@ std::shared_ptr<CachedTensorDesc> get_cached_tensor_desc(const Tensor& t) {
     if (it != g_tensor_desc_cache.end()) return it->second;
     cudnnTensorDescriptor_t desc;
     CUDNN_CHECK(cudnnCreateTensorDescriptor(&desc));
-    CUDNN_CHECK(cudnnSetTensor4dDescriptorEx(
-        desc, to_cudnn_data_type(t.dtype()),
+    const int dims[4] = {
         static_cast<int>(t.size(0)), static_cast<int>(t.size(1)),
-        static_cast<int>(t.size(2)), static_cast<int>(t.size(3)),
+        static_cast<int>(t.size(2)), static_cast<int>(t.size(3))
+    };
+    const int strides[4] = {
         static_cast<int>(t.stride(0)), static_cast<int>(t.stride(1)),
-        static_cast<int>(t.stride(2)), static_cast<int>(t.stride(3))));
+        static_cast<int>(t.stride(2)), static_cast<int>(t.stride(3))
+    };
+    CUDNN_CHECK(cudnnSetTensorNdDescriptor(
+        desc, to_cudnn_data_type(t.dtype()), 4, dims, strides));
     auto holder = std::make_shared<CachedTensorDesc>();
     holder->desc = desc;
     g_tensor_desc_cache.emplace(key, holder);
@@ -218,7 +222,7 @@ std::shared_ptr<CachedConvDesc> get_cached_conv_desc(
     CUDNN_CHECK(cudnnSetConvolutionGroupCount(desc, groups));
     // Same math-type policy as the per-call descriptor above.
     cudnnMathType_t math_type = CUDNN_DEFAULT_MATH;
-    if (dtype == DType::Float16 ||
+    if (dtype == DType::Float16 || dtype == DType::BFloat16 ||
         (dtype == DType::Float32 && tensorplay::globalContext().allowTF32CuDNN())) {
         math_type = CUDNN_TENSOR_OP_MATH;
     }
