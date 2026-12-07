@@ -287,7 +287,12 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/ComparisonGeKernels.cu
         src/backend/cuda/WhereKernels.cu
         src/backend/cuda/MinMaxPointwiseKernels.cu
-        src/backend/cuda/BinaryMathPointwiseKernels.cu
+        src/backend/cuda/ClampTensorKernels.cu
+        src/backend/cuda/PowPointwiseKernels.cu
+        src/backend/cuda/Atan2Kernels.cu
+        src/backend/cuda/LerpKernels.cu
+        src/backend/cuda/InplaceUnaryPointwiseKernels.cu
+        src/backend/cuda/MaskedSelectKernels.cu
         src/backend/cuda/UnaryOps.cu
         src/backend/cuda/Pooling.cu
         src/backend/cuda/AdaptiveAveragePool2dKernels.cu
