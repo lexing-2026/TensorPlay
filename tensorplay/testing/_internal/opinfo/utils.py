@@ -8,6 +8,7 @@ __all__ = [
     "sample_inputs_elementwise_binary",
     "sample_inputs_binary_int",
     "sample_inputs_reduction",
+    "sample_inputs_reduction_dim",
     "check_reference",
 ]
 
@@ -101,6 +102,32 @@ def sample_inputs_reduction(op_info, device, dtype, requires_grad):
         rand_in((2, 3, 4), device, dtype, low, high, requires_grad),
         kwargs={"dim": 0},
         name="dim0_3d",
+    )
+
+
+def sample_inputs_reduction_dim(op_info, device, dtype, requires_grad):
+    """Like :func:`sample_inputs_reduction`, but always names a dimension.
+
+    Operators such as ``cumsum`` and ``logsumexp`` have no whole-tensor form,
+    so every sample has to carry an explicit ``dim``.
+    """
+    low, high = _domain(op_info)
+    from tensorplay.testing._internal.opinfo.core import SampleInput
+
+    yield SampleInput(
+        rand_in((4, 3), device, dtype, low, high, requires_grad),
+        kwargs={"dim": 1},
+        name="dim1",
+    )
+    yield SampleInput(
+        rand_in((2, 3, 4), device, dtype, low, high, requires_grad),
+        kwargs={"dim": 0},
+        name="dim0_3d",
+    )
+    yield SampleInput(
+        rand_in((5,), device, dtype, low, high, requires_grad),
+        kwargs={"dim": -1},
+        name="negative_dim",
     )
 
 

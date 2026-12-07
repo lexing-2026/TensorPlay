@@ -106,6 +106,20 @@ _LOGICAL_SPECS = [
     ("logical_xor", tp.logical_xor),
 ]
 
+_DIM_REDUCTION_SPECS = [
+    ("logsumexp", (-2.0, 2.0)),
+    ("cumsum", (-2.0, 2.0)),
+    ("cumprod", (-1.5, 1.5)),
+]
+
+_INDEX_REDUCTION_SPECS = [
+    ("count_nonzero", (-2.0, 2.0)),
+    ("argmax", (-2.0, 2.0)),
+    ("argmin", (-2.0, 2.0)),
+    ("all", (-2.0, 2.0)),
+    ("any", (-2.0, 2.0)),
+]
+
 _REDUCTION_SPECS = [
     ("sum", (-2.0, 2.0)),
     ("mean", (-2.0, 2.0)),
@@ -151,15 +165,17 @@ def _reduction_op(method_name):
     return op
 
 
-def _add_reduction(name, domain):
+def _add_reduction(name, domain, *, dtypes=_FLOAT_DT,
+                   sample_inputs_func=None, **flags):
     info = ReductionInfo(
         name=f"tensor.{name}",
         op=_reduction_op(name),
         method_name=name,
-        sample_inputs_func=utils.sample_inputs_reduction,
-        dtypes=_FLOAT_DT,
+        sample_inputs_func=sample_inputs_func or utils.sample_inputs_reduction,
+        dtypes=dtypes,
         ref=refs.reduction_ref(name),
         domain=domain,
+        **flags,
     )
     _DB[info.name] = info
 
@@ -211,6 +227,25 @@ for _name, _op in _LOGICAL_SPECS:
 
 for _name, _domain in _REDUCTION_SPECS:
     _add_reduction(_name, _domain)
+
+for _name, _domain in _DIM_REDUCTION_SPECS:
+    _add_reduction(
+        _name,
+        _domain,
+        sample_inputs_func=utils.sample_inputs_reduction_dim,
+    )
+
+for _name, _domain in _INDEX_REDUCTION_SPECS:
+    # These return positions or predicates rather than values, so they have
+    # neither a gradient to check nor a value dtype to preserve.
+    _add_reduction(
+        _name,
+        _domain,
+        sample_inputs_func=utils.sample_inputs_reduction_dim,
+        supports_autograd=False,
+        supports_gradcheck=False,
+        check_output_dtype=False,
+    )
 
 
 def get_opinfo_list():

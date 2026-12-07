@@ -109,6 +109,14 @@ if np is not None:
         "prod": lambda x, dim=None: np.prod(x, axis=dim),
         "var": lambda x, dim=None: np.var(x, axis=dim, ddof=1),
         "std": lambda x, dim=None: np.std(x, axis=dim, ddof=1),
+        "logsumexp": lambda x, dim=None: np.log(np.sum(np.exp(x), axis=dim)),
+        "cumsum": lambda x, dim=None: np.cumsum(x, axis=dim),
+        "cumprod": lambda x, dim=None: np.cumprod(x, axis=dim),
+        "count_nonzero": lambda x, dim=None: np.count_nonzero(x, axis=dim),
+        "argmax": lambda x, dim=None: np.argmax(x, axis=dim),
+        "argmin": lambda x, dim=None: np.argmin(x, axis=dim),
+        "all": lambda x, dim=None: np.all(x, axis=dim),
+        "any": lambda x, dim=None: np.any(x, axis=dim),
     }
 
 
