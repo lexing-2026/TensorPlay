@@ -290,7 +290,9 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/ComparisonGtKernels.cu
         src/backend/cuda/ComparisonGeKernels.cu
         src/backend/cuda/WhereKernels.cu
-        src/backend/cuda/MinMaxPointwiseKernels.cu
+        src/backend/cuda/MaximumPointwiseKernels.cu
+        src/backend/cuda/FmaxPointwiseKernels.cu
+        src/backend/cuda/LdexpPointwiseKernels.cu
         src/backend/cuda/ClampTensorKernels.cu
         src/backend/cuda/PowPointwiseKernels.cu
         src/backend/cuda/Atan2Kernels.cu
