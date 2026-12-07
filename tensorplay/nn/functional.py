@@ -4008,9 +4008,6 @@ def scaled_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_recipe_b,
     if contraction_dim not in ((), None, (-1, -2), [-1, -2]):
         raise RuntimeError("this path contracts the last axis of mat_a with the "
                            "first axis of mat_b; contraction_dim has to be (-1, -2)")
-    if use_fast_accum:
-        warnings.warn("scaled_mm: use_fast_accum is a kernel-side accumulator "
-                      "width and has no effect on this path.", stacklevel=2)
     scales_a = _scaling_levels(scale_a)
     recipes_a = _scaling_levels(scale_recipe_a)
     scales_b = _scaling_levels(scale_b)
@@ -4021,6 +4018,80 @@ def scaled_mm(mat_a, mat_b, scale_a, scale_recipe_a, scale_b, scale_recipe_b,
                    "swizzle_a")
     _check_swizzle(swizzle_b if swizzle_b is not None else SwizzleType.NO_SWIZZLE,
                    "swizzle_b")
+
+    if (len(scales_a) == 1 and len(scales_b) == 1 and
+            mat_a.device.type == "cuda" and mat_b.device == mat_a.device and
+            not (mat_a.dtype == DType.float8_e5m2 and
+                 mat_b.dtype == DType.float8_e5m2)):
+        ra = _as_recipe(recipes_a[0])
+        rb = _as_recipe(recipes_b[0])
+        native_pairs = {
+            (ScalingType.TensorWise, ScalingType.TensorWise),
+            (ScalingType.RowWise, ScalingType.RowWise),
+            (ScalingType.BlockWise1x128, ScalingType.BlockWise1x128),
+            (ScalingType.BlockWise1x128, ScalingType.BlockWise128x128),
+            (ScalingType.BlockWise128x128, ScalingType.BlockWise1x128),
+        }
+        if (ra, rb) in native_pairs:
+            sa = _check_scale(scales_a[0], "scale_a")
+            sb = _check_scale(scales_b[0], "scale_b")
+            M, K = mat_a.shape
+            _, N = mat_b.shape
+            shape_ok = False
+            if ra is ScalingType.TensorWise:
+                if sa.numel() != 1:
+                    raise RuntimeError(
+                        f"scale_a must hold one value for the whole tile, got {sa.numel()}")
+                if sb.numel() != 1:
+                    raise RuntimeError(
+                        f"scale_b must hold one value for the whole tile, got {sb.numel()}")
+                sa = sa.reshape((1,))
+                sb = sb.reshape((1,))
+                shape_ok = True
+            elif ra is ScalingType.RowWise:
+                if sa.numel() != M:
+                    raise RuntimeError(
+                        f"scale_a must hold one value per row of the side it "
+                        f"scales: {M} expected, got {sa.numel()}")
+                if sb.numel() != N:
+                    raise RuntimeError(
+                        f"scale_b must hold one value per row of the side it "
+                        f"scales: {N} expected, got {sb.numel()}")
+                sa = sa.reshape((M, 1))
+                sb = sb.reshape((1, N))
+                shape_ok = True
+            else:
+                k_blocks = -(-K // 128)
+                want_a = ((-(-M // 128), k_blocks)
+                          if ra is ScalingType.BlockWise128x128 else (M, k_blocks))
+                want_b = ((k_blocks, -(-N // 128))
+                          if rb is ScalingType.BlockWise128x128 else (k_blocks, N))
+                if sa.numel() == want_a[0] * want_a[1] and sb.numel() == want_b[0] * want_b[1]:
+                    sa = sa.reshape(want_a)
+                    sb = sb.reshape(want_b)
+                    shape_ok = True
+
+            target_dtype = output_dtype if output_dtype is not None else DType.float32
+            bias_ok = (
+                bias is None or
+                (bias.device == mat_a.device and
+                 target_dtype in (DType.bfloat16, DType.float16) and
+                 bias.dtype == target_dtype and
+                 bias.numel() == N)
+            )
+            if (shape_ok and bias_ok and
+                    sa.dtype == DType.float32 and sb.dtype == DType.float32 and
+                    sa.device == mat_a.device and sb.device == mat_a.device):
+                return tensorplay._scaled_mm(
+                    mat_a, mat_b, sa, sb,
+                    bias=bias,
+                    out_dtype=target_dtype,
+                    use_fast_accum=use_fast_accum,
+                )
+
+    if use_fast_accum:
+        warnings.warn("scaled_mm: use_fast_accum is a kernel-side accumulator "
+                      "width and has no effect on this path.", stacklevel=2)
     out = _dequantized(mat_a, scales_a, recipes_a, 1, "a") @ \
         _dequantized(mat_b, scales_b, recipes_b, 0, "b")
     return _scaled_mm_result(out, bias, output_dtype)

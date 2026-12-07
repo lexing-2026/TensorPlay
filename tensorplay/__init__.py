@@ -637,6 +637,7 @@ if not TYPE_CHECKING:
 
 from .functional import *
 from .functional import _assert_async
+from .functional import _scaled_mm
 from .functional import _unsafe_index_put
 
 

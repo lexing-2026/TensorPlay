@@ -819,6 +819,11 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
                 gpu_kernel_nocast(iter, [] __host__ __device__(int8_t v) { return v; });
                 break;
             case DType::QUInt8:
+            case DType::Float8_e4m3fn:
+            case DType::Float8_e5m2:
+            case DType::Float8_e4m3fnuz:
+            case DType::Float8_e5m2fnuz:
+            case DType::Float8_e8m0fnu:
                 gpu_kernel_nocast(iter, [] __host__ __device__(uint8_t v) { return v; });
                 break;
             case DType::QInt32:

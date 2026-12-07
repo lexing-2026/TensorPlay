@@ -64,6 +64,7 @@ set(P10_SOURCES
     src/backend/cpu/LinalgKernels.cpp
     src/backend/cpu/LuUnpack.cpp
     src/backend/cpu/IntMM.cpp
+    src/backend/cpu/ScaledBlasKernels.cpp
     src/backend/cpu/Lapack.cpp
     src/backend/cpu/PointwiseKernels.cpp
     src/backend/cpu/PoolingKernels.cpp
@@ -339,6 +340,7 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/LinalgSVD.cu
         src/backend/cuda/LinalgLDL.cu
         src/backend/cuda/CudaBlasGemm.cpp
+        src/backend/cuda/ScaledBlasKernels.cpp
         src/backend/cuda/CudaTunable.cpp
         src/backend/cuda/ActivationCudnnKernels.cu
         src/backend/cuda/ActivationThresholdBackwardKernels.cu
