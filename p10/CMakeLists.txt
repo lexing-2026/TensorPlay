@@ -481,7 +481,9 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/CountNonzeroKernels.cu
         src/backend/cuda/SortingKernels.cu
         src/backend/cuda/TensorCompareKernels.cu
-        src/backend/cuda/BinaryPointwiseKernels.cu
+        src/backend/cuda/SubtractPointwiseKernels.cu
+        src/backend/cuda/DividePointwiseKernels.cu
+        src/backend/cuda/RemainderPointwiseKernels.cu
         src/backend/cuda/CompareKernels.cu
         src/backend/cuda/BinaryLogicalKernels.cu
         src/backend/cuda/FloatPredicateKernels.cu
