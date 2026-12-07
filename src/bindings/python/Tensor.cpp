@@ -2420,10 +2420,13 @@ void init_tensor(py::module_& m) {
         .def("values", [](const Tensor& t) { return t._values(); })
         .def("crow_indices", &Tensor::_crow_indices)
         .def("col_indices", &Tensor::_col_indices)
-        // 5 = strided (dense); sparse layouts use their stable 0..4 tags.
+        // 5 = strided (dense); sparse layouts use their stable 0..4 tags and a
+        // nested tensor reports the tag recorded by its entry representation.
         .def_property_readonly("layout", [](const Tensor& t) -> int64_t {
+            const auto impl = t.unsafeGetTensorImpl();
+            if (impl->is_nested()) return impl->nested_layout();
             if (!t.is_sparse()) return 5;
-            return t.unsafeGetTensorImpl()->sparse_layout();
+            return impl->sparse_layout();
         })
         .def("coalesce", &Tensor::coalesce)
         .def("sparse_mask",

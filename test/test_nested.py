@@ -332,12 +332,14 @@ def test_public_strided_layout_is_accepted():
     parts = [tp.tensor([1.0, 2.0]), tp.tensor([3.0])]
     nt = nested_tensor(parts, layout=tp.strided)
     assert nt.numel() == 3
+    assert int(nt.layout) == int(tp.strided)
     assert tp.equal(nt._nested_tensor_size(), tp.tensor([[2], [1]],
                                                          dtype=tp.int64))
 
     dense = tp.arange(0, 12, dtype=tp.float32).reshape(3, 4)
     nd = as_nested_tensor(dense, layout=tp.strided)
     assert nd.numel() == 12
+    assert int(nd.layout) == int(tp.strided)
     assert nd._nested_tensor_size().tolist() == [[4], [4], [4]]
 
 
@@ -346,6 +348,7 @@ def test_nested_tensor_from_jagged_offsets():
     offsets = tp.tensor([0, 5, 8], dtype=tp.int64)
     nt = nested_tensor_from_jagged(values, offsets)
     assert nt.is_nested() and nt.dim() == 2 and nt.numel() == 8
+    assert int(nt.layout) == int(tp.jagged)
     assert nt._nested_tensor_size().tolist() == [[5], [3]]
     # The result is a view of the values buffer.
     assert tp.equal(tp._C._nested_get_values(nt), values)
@@ -361,15 +364,34 @@ def test_nested_tensor_from_jagged_lengths():
     assert nt._nested_tensor_size().tolist() == [[5], [3]]
     assert tp._C._nested_get_offsets(nt).tolist() == [0, 5]
 
+    # Both tables: offsets give each row's start and lengths its span, so the
+    # rows may be separated by holes in the buffer.
+    holes = nested_tensor_from_jagged(
+        values, tp.tensor([0, 4, 7], dtype=tp.int64),
+        lengths=tp.tensor([2, 2], dtype=tp.int64))
+    assert holes._nested_tensor_size().tolist() == [[2], [2]]
+    assert tp._C._nested_get_offsets(holes).tolist() == [0, 4]
+    assert to_padded_tensor(holes, -1.0).tolist() == [
+        [0.0, 1.0], [4.0, 5.0]]
+
+    # A nonzero first offset is allowed once lengths pin each row's span.
+    leading = nested_tensor_from_jagged(
+        values, tp.tensor([2, 5, 8], dtype=tp.int64),
+        lengths=tp.tensor([2, 2], dtype=tp.int64))
+    assert leading._nested_tensor_size().tolist() == [[2], [2]]
+    assert tp._C._nested_get_offsets(leading).tolist() == [2, 5]
+    assert to_padded_tensor(leading, -1.0).tolist() == [
+        [2.0, 3.0], [5.0, 6.0]]
+
     with pytest.raises(RuntimeError, match="at least one of offsets or"):
         nested_tensor_from_jagged(values, None)
-    with pytest.raises(RuntimeError, match="separate lengths table"):
-        nested_tensor_from_jagged(
-            values, tp.tensor([0, 5, 8], dtype=tp.int64),
-            lengths=tp.tensor([5, 3], dtype=tp.int64))
     with pytest.raises(ValueError, match="jagged_dim"):
         nested_tensor_from_jagged(
             values, tp.tensor([0, 5, 8], dtype=tp.int64), jagged_dim=0)
+    with pytest.raises(RuntimeError, match="64-bit"):
+        nested_tensor_from_jagged(
+            values, tp.tensor([0, 5, 8], dtype=tp.int64),
+            lengths=tp.tensor([5, 3], dtype=tp.int32))
 
 
 def test_jagged_layout_from_list_and_dense():
@@ -377,12 +399,14 @@ def test_jagged_layout_from_list_and_dense():
              tp.arange(3, 8, dtype=tp.float32)]
     nt = nested_tensor(parts, layout=tp.jagged)
     assert nt.numel() == 8 and nt._nested_tensor_size().tolist() == [[3], [5]]
+    assert int(nt.layout) == int(tp.jagged)
     assert tp._C._nested_get_values(nt).tolist() == [
         0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
 
     dense = tp.arange(0, 12, dtype=tp.float32).reshape(3, 4)
     nd = as_nested_tensor(dense, layout=tp.jagged)
     assert nd.numel() == 12 and nd.dim() == 2 and nd.size(0) == 3
+    assert int(nd.layout) == int(tp.jagged)
     assert nd._nested_tensor_size().tolist() == [[4], [4], [4]]
     assert tp.equal(to_padded_tensor(nd, 0.0), dense)
 
@@ -396,6 +420,7 @@ def test_masked_select_builds_rows_from_true_counts():
     mask = tp.tensor([[False, False, True], [True, False, True]])
     nt = masked_select(tensor, mask)
     assert nt._nested_tensor_size().tolist() == [[1], [2]]
+    assert int(nt.layout) == int(tp.jagged)
     assert tp._C._nested_get_values(nt).tolist() == [3.0, 4.0, 6.0]
     assert tp._C._nested_get_offsets(nt).tolist() == [0, 1]
 
@@ -428,6 +453,7 @@ def test_narrow_jagged_views_each_row_window():
     lengths = tp.tensor([3, 2, 2, 1], dtype=tp.int64)
     nt = narrow(base, 1, starts, lengths, layout=tp.jagged)
     assert nt._nested_tensor_size().tolist() == [[3], [2], [2], [1]]
+    assert int(nt.layout) == int(tp.jagged)
     assert nt.numel() == 8
     assert to_padded_tensor(nt, 0.0).tolist() == [
         [0.0, 1.0, 2.0],
@@ -449,3 +475,29 @@ def test_to_padded_tensor_out_writes_into_destination():
     result = to_padded_tensor(nt, 0.0, out=out)
     assert result is out
     assert out.tolist() == [[1.0, 2.0], [3.0, 0.0]]
+
+
+def test_nested_to_dtype_and_device():
+    nt = nested_tensor([tp.tensor([1.0, 2.0]), tp.tensor([3.0])])
+    nt64 = nt.to(tp.float64)
+    assert nt64.is_nested() and nt64.dtype == tp.float64
+    assert nt64.numel() == 3
+    assert int(nt64.layout) == int(tp.strided)
+    assert tp.equal(nt64._nested_tensor_size(), nt._nested_tensor_size())
+    assert nt64._nested_tensor_size().dtype == tp.int64
+    assert nt64._nested_tensor_storage_offsets().tolist() == [0, 2]
+
+    # A same-target conversion returns the input unchanged; as_nested_tensor on
+    # an already-nested input routes through the conversion.
+    assert as_nested_tensor(nt) is nt
+    nt64b = as_nested_tensor(nt, dtype=tp.float64)
+    assert nt64b.dtype == tp.float64 and nt64b.numel() == 3
+
+    # A jagged view converts the buffer while keeping the row geometry.
+    jag = nested_tensor([tp.tensor([1.0, 2.0]), tp.tensor([3.0])],
+                        layout=tp.jagged)
+    jag64 = jag.to(tp.float64)
+    assert jag64.is_nested() and jag64.dtype == tp.float64
+    assert int(jag64.layout) == int(tp.jagged)
+    assert jag64._nested_tensor_size().tolist() == [[2], [1]]
+    assert to_padded_tensor(jag64, 0.0).tolist() == [[1.0, 2.0], [3.0, 0.0]]

@@ -101,6 +101,9 @@ private:
         intrusive_ptr<TensorImpl> nested_sizes;
         intrusive_ptr<TensorImpl> nested_strides;
         intrusive_ptr<TensorImpl> storage_offsets;
+        // Descriptor tag of the entry representation: 5 = strided (packed
+        // rows), 6 = jagged (rows split out of one values buffer).
+        int64_t layout = 5;
     };
     std::shared_ptr<NestedState> nested_state_;
 
@@ -198,18 +201,26 @@ public:
 
     bool is_nested() const { return nested_state_ != nullptr; }
     const std::shared_ptr<NestedState>& nested_state() const { return nested_state_; }
+    // Descriptor tag of a nested tensor's entry representation; dense tensors
+    // report the strided tag.
+    int64_t nested_layout() const {
+        return nested_state_ ? nested_state_->layout : 5;
+    }
     void set_nested_state(std::shared_ptr<NestedState> state) {
         nested_state_ = std::move(state);
     }
     // Mounts per-constituent metadata (all three tables Int64 on the buffer
-    // device) onto a flat buffer impl.
+    // device) onto a flat buffer impl.  `layout` records the entry
+    // representation (5 = strided, 6 = jagged).
     void set_nested_state(intrusive_ptr<TensorImpl> sizes,
                           intrusive_ptr<TensorImpl> strides,
-                          intrusive_ptr<TensorImpl> offsets) {
+                          intrusive_ptr<TensorImpl> offsets,
+                          int64_t layout = 5) {
         auto state = std::make_shared<NestedState>();
         state->nested_sizes = std::move(sizes);
         state->nested_strides = std::move(strides);
         state->storage_offsets = std::move(offsets);
+        state->layout = layout;
         nested_state_ = std::move(state);
     }
 

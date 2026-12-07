@@ -1499,6 +1499,37 @@ Tensor contiguous_impl(const Tensor& self, int64_t memory_format_raw) {
     return out;
 }
 
+// Converts a nested tensor by converting its flat backing buffer and moving
+// the per-constituent metadata alongside it.  The nested wrapper is rebuilt
+// on the converted storage so the per-row geometry is preserved.
+Tensor nested_to(const Tensor& self, std::optional<Device> device,
+                 std::optional<DType> dtype, bool non_blocking, bool copy) {
+    const auto impl = self.unsafeGetTensorImpl();
+    const auto& st = impl->nested_state();
+    const Device target_device = device.value_or(self.device());
+    const DType target_dtype = dtype.value_or(self.dtype());
+    if (!copy && self.device() == target_device && self.dtype() == target_dtype) {
+        return self;
+    }
+    // The nested wrapper owns a flat backing buffer whose length may exceed the
+    // sum of the row volumes (rows may be separated by holes); convert exactly
+    // that buffer so the metadata offsets stay valid.
+    const int64_t buffer_len = impl->numel();
+    Tensor buffer(impl->storage(), {buffer_len}, {1}, self.dtype(),
+                  impl->storage_offset());
+    Tensor converted =
+        buffer.to(target_device, target_dtype, non_blocking, copy);
+    Tensor sizes = Tensor(st->nested_sizes).to(target_device);
+    Tensor strides = Tensor(st->nested_strides).to(target_device);
+    Tensor offsets = Tensor(st->storage_offsets).to(target_device);
+    Tensor out(converted.impl()->storage(), {converted.impl()->numel()}, {1},
+               target_dtype, converted.impl()->storage_offset());
+    out.impl()->set_nested_state(
+        sizes.contiguous().impl(), strides.contiguous().impl(),
+        offsets.contiguous().impl(), st->layout);
+    return out;
+}
+
 } // namespace detail
 
 
@@ -1509,6 +1540,10 @@ Tensor Tensor::to(DType dtype, bool non_blocking, bool copy) const {
         return detail::redispatch_to_dtype_method(*this, dtype, non_blocking, copy, std::nullopt);
     }
     if (!impl_) return Tensor();
+    if (impl_->is_nested()) {
+        return detail::nested_to(*this, std::nullopt, dtype, non_blocking,
+                                 copy);
+    }
     if (is_sparse()) {
         if (dtype == this->dtype()) return copy ? clone() : *this;
         if (is_sparse_compressed()) {
@@ -1537,6 +1572,10 @@ Tensor Tensor::to(Device device, bool non_blocking, bool copy) const {
             *this, device, this->dtype(), non_blocking, copy, std::nullopt);
     }
     if (!impl_) return Tensor();
+    if (impl_->is_nested()) {
+        return detail::nested_to(*this, device, std::nullopt, non_blocking,
+                                 copy);
+    }
     if (is_sparse()) {
         if (this->device() == device) return copy ? clone() : *this;
         if (is_sparse_compressed()) {
@@ -1574,6 +1613,9 @@ Tensor Tensor::to(Device device, DType dtype, bool non_blocking, bool copy) cons
             *this, device, dtype, non_blocking, copy, std::nullopt);
     }
     if (!impl_) return Tensor();
+    if (impl_->is_nested()) {
+        return detail::nested_to(*this, device, dtype, non_blocking, copy);
+    }
     if (is_sparse()) {
         if (this->device() == device && this->dtype() == dtype) {
             return copy ? clone() : *this;

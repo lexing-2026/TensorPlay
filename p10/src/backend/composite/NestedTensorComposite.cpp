@@ -405,7 +405,8 @@ std::tuple<Tensor, Tensor> nested_compute_contiguous_strides_offsets(
 // position of each row's first entry inside the flat buffer.
 Tensor mount_rows(const Tensor& buffer,
                   const std::vector<std::vector<int64_t>>& rows,
-                  const std::vector<int64_t>& element_offsets) {
+                  const std::vector<int64_t>& element_offsets,
+                  int64_t layout = 5) {
     const int64_t batch = static_cast<int64_t>(rows.size());
     const int64_t rank = batch > 0 ? static_cast<int64_t>(rows[0].size()) : 0;
     std::vector<int64_t> strides_data(static_cast<size_t>(batch * rank), 1);
@@ -432,7 +433,8 @@ Tensor mount_rows(const Tensor& buffer,
             .reshape({batch, rank})
             .impl(),
         Tensor::tensor<int64_t>(element_offsets, DType::Int64).to(dev)
-            .impl());
+            .impl(),
+        layout);
     return out;
 }
 
@@ -532,9 +534,11 @@ Tensor nested_from_padded_tensor(
     return mount_rows(padded, rows, element_offsets);
 }
 
-// A jagged values batch [sum_S, ...] plus cumulative offsets: row i is the
-// slice values[offsets[i]:offsets[i+1]], so its element offset is
-// offsets[i] scaled by the trailing volume.
+// A jagged values batch plus row metadata: row i starts at values start
+// offsets[i] along the packed axis and spans either lengths[i] entries (when
+// a separate lengths table is supplied) or offsets[i + 1] - offsets[i]
+// entries.  The element offset is the packed start scaled by the trailing
+// volume, so rows may be separated by holes in the buffer.
 Tensor nested_view_from_jagged(const Tensor& values, const Tensor& offsets,
                                const Tensor& dummy, const Tensor& lengths,
                                int64_t ragged_idx, const Tensor& min_seqlen,
@@ -556,13 +560,29 @@ Tensor nested_view_from_jagged(const Tensor& values, const Tensor& offsets,
     Tensor off = offsets.contiguous().to(host);
     const int64_t* op = off.data_ptr<int64_t>();
     const int64_t batch = off.size(0) - 1;
-    if (op[0] != 0) {
+    const bool has_lengths = lengths.defined() && lengths.numel() > 0;
+    // Without a lengths table each row runs up to the next offset, so the table
+    // must be a cumulative split starting at zero.  With lengths the offsets
+    // are absolute row starts and may begin anywhere, allowing leading holes.
+    if (!has_lengths && op[0] != 0) {
         TP_THROW(RuntimeError,
                  "_nested_view_from_jagged(): offsets must start at zero");
     }
+    Tensor len_host;
+    const int64_t* lp = nullptr;
+    if (has_lengths) {
+        if (lengths.dim() != 1 || lengths.size(0) != batch ||
+            lengths.dtype() != DType::Int64) {
+            TP_THROW(RuntimeError,
+                     "_nested_view_from_jagged(): lengths must be a 1-D Int64 "
+                     "table with one entry per constituent");
+        }
+        len_host = lengths.contiguous().to(host);
+        lp = len_host.data_ptr<int64_t>();
+    }
     int64_t trail = 1;
     for (int64_t j = 1; j < values.dim(); ++j) trail *= values.size(j);
-    if (op[batch] * trail > values.numel()) {
+    if (!has_lengths && op[batch] * trail > values.numel()) {
         TP_THROW(RuntimeError,
                  "_nested_view_from_jagged(): offsets reach past the values "
                  "buffer");
@@ -570,11 +590,16 @@ Tensor nested_view_from_jagged(const Tensor& values, const Tensor& offsets,
     std::vector<std::vector<int64_t>> rows;
     std::vector<int64_t> element_offsets;
     for (int64_t i = 0; i < batch; ++i) {
-        const int64_t len = op[i + 1] - op[i];
+        const int64_t len = has_lengths ? lp[i] : op[i + 1] - op[i];
         if (len < 0) {
             TP_THROW(RuntimeError,
-                     "_nested_view_from_jagged(): offsets must be "
-                     "non-decreasing");
+                     "_nested_view_from_jagged(): lengths must be "
+                     "non-negative");
+        }
+        if (op[i] < 0 || op[i] + len > values.size(0)) {
+            TP_THROW(RuntimeError,
+                     "_nested_view_from_jagged(): a row reaches past the "
+                     "values buffer");
         }
         std::vector<int64_t> row;
         row.push_back(len);
@@ -583,7 +608,7 @@ Tensor nested_view_from_jagged(const Tensor& values, const Tensor& offsets,
         element_offsets.push_back(op[i] * trail);
     }
     Tensor buffer = copy ? values.clone() : values;
-    return mount_rows(buffer, rows, element_offsets);
+    return mount_rows(buffer, rows, element_offsets, 6);
 }
 
 // A padding mask [N, L] over a batch [N, L, D]: the per-row true count is the

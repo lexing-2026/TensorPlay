@@ -211,12 +211,7 @@ def as_nested_tensor(ts, dtype=None, device=None, layout=None):
     kind = _resolve_layout(layout, "as_nested_tensor")
     if isinstance(ts, tp.Tensor):
         if ts.is_nested():
-            if dtype is not None or device is not None:
-                raise RuntimeError(
-                    "as_nested_tensor(): converting the dtype or device of a "
-                    "nested tensor is not supported"
-                )
-            return ts
+            return ts.to(device=device, dtype=dtype)
         if ts.dim() < 2:
             raise RuntimeError(
                 "as_nested_tensor(): expected the tensor argument to have "
@@ -315,8 +310,10 @@ def nested_tensor_from_jagged(values, offsets=None, lengths=None,
 
     Keyword args:
         offsets (Tensor, optional): ``batch + 1`` cumulative split points.
-        lengths (Tensor, optional): per-row lengths, converted to offsets when
-            ``offsets`` is omitted.
+        lengths (Tensor, optional): per-row lengths.  Converted to offsets when
+            ``offsets`` is omitted; when both are given, ``offsets`` gives each
+            row's packed start and ``lengths`` its span, so rows may be
+            separated by holes in the buffer.
         jagged_dim (int, optional): the packed ragged axis; only the axis next
             to the batch dimension (``1``) is supported.  Default: ``1``.
         min_seqlen (int, optional): smallest row length hint.
@@ -332,11 +329,7 @@ def nested_tensor_from_jagged(values, offsets=None, lengths=None,
                 "lengths is required"
             )
         offsets = _lengths_to_offsets(lengths)
-    elif lengths is not None:
-        raise RuntimeError(
-            "nested_tensor_from_jagged(): a separate lengths table is not "
-            "supported; pass offsets"
-        )
+        lengths = None
     if not isinstance(offsets, tp.Tensor) or offsets.dim() != 1:
         raise RuntimeError(
             "nested_tensor_from_jagged(): offsets must be a 1-D tensor"
@@ -345,6 +338,16 @@ def nested_tensor_from_jagged(values, offsets=None, lengths=None,
         raise RuntimeError(
             "nested_tensor_from_jagged(): offsets must hold 64-bit integers"
         )
+    if lengths is not None:
+        if not isinstance(lengths, tp.Tensor) or lengths.dim() != 1:
+            raise RuntimeError(
+                "nested_tensor_from_jagged(): lengths must be a 1-D tensor"
+            )
+        if lengths.dtype != tp.int64:
+            raise RuntimeError(
+                "nested_tensor_from_jagged(): lengths must hold 64-bit "
+                "integers"
+            )
     if jagged_dim is None:
         jagged_dim = 1
     elif jagged_dim < 1:
@@ -352,7 +355,7 @@ def nested_tensor_from_jagged(values, offsets=None, lengths=None,
             "expected jagged_dim >= 1, but got " + str(jagged_dim)
         )
     return _nested_view_from_jagged(
-        values, offsets, _nested_get_jagged_dummy(values), None, jagged_dim,
+        values, offsets, _nested_get_jagged_dummy(values), lengths, jagged_dim,
         None, None,
     )
 
@@ -409,27 +412,33 @@ def narrow(tensor, dim, start, length, layout=None):
         raise RuntimeError("narrow(): tensor must be at least 2-D")
     batch, ragged = tensor.size(0), tensor.size(1)
     trailing = list(tuple(tensor.shape)[2:])
-    trail_volume = 1
-    for extent in trailing:
-        trail_volume *= extent
     starts = _broadcast_ints(start, batch, "start")
-    lengths = _broadcast_ints(length, batch, "length")
-    sizes, strides, offsets = [], [], []
+    row_lengths = _broadcast_ints(length, batch, "length")
     for i in range(batch):
-        if starts[i] < 0 or lengths[i] < 0 or starts[i] + lengths[i] > ragged:
+        if (starts[i] < 0 or row_lengths[i] < 0
+                or starts[i] + row_lengths[i] > ragged):
             raise RuntimeError(
                 "narrow(): start + length exceeds the ragged extent at row "
                 + str(i)
             )
-        sizes.append([lengths[i]] + trailing)
-        strides.append([trail_volume] + _row_major(trailing))
-        offsets.append((i * ragged + starts[i]) * trail_volume)
-    flat = tensor.contiguous().reshape(-1)
-    return _nested_view_from_buffer(
-        flat,
-        tp.tensor(sizes, dtype=tp.int64, device=tensor.device),
-        tp.tensor(strides, dtype=tp.int64, device=tensor.device),
-        tp.tensor(offsets, dtype=tp.int64, device=tensor.device),
+    # Pack the batch and ragged axes into one line so each kept window is an
+    # absolute offset into the values buffer; the offsets/lengths pair carries
+    # the gaps between rows.
+    values = tensor.contiguous().reshape(batch * ragged, *trailing)
+    row_starts = [i * ragged + starts[i] for i in range(batch)]
+    offsets = tp.tensor(
+        row_starts + [batch * ragged],
+        dtype=tp.int64,
+        device=tensor.device,
+    )
+    return _nested_view_from_jagged(
+        values,
+        offsets,
+        _nested_get_jagged_dummy(values),
+        tp.tensor(row_lengths, dtype=tp.int64, device=tensor.device),
+        1,
+        None,
+        None,
     )
 
 
@@ -439,7 +448,7 @@ def masked_select(tensor, mask):
 
     Args:
         tensor (Tensor): a strided tensor.
-        mask (Tensor): a strided boolean mask aligned with ``tensor``.
+        mask (Tensor): a strided boolean mask matching ``tensor``'s shape.
 
     Returns:
         Tensor: the nested tensor (jagged representation).
