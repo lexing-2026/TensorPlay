@@ -322,7 +322,10 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/CudaBlasGemm.cpp
         src/backend/cuda/CudaTunable.cpp
         src/backend/cuda/ActivationCudnnKernels.cu
-        src/backend/cuda/ActivationThresholdKernels.cu
+        src/backend/cuda/ActivationThresholdBackwardKernels.cu
+        src/backend/cuda/ActivationShrinkKernels.cu
+        src/backend/cuda/ActivationThresholdMapKernels.cu
+        src/backend/cuda/ActivationGradientKernels.cu
         src/backend/cuda/ActivationFusedKernels.cu
         src/backend/cuda/ActivationPreluKernels.cu
         src/backend/cuda/SoftmaxKernels.cu
