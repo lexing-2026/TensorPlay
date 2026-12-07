@@ -182,8 +182,10 @@ bool run_ixattn_forward(const Tensor& query_in, const Tensor& key_in,
       bhsd ? std::vector<int64_t>{B, Hq, Sq, D}
            : std::vector<int64_t>{B, Sq, Hq, D};
   Tensor out = Tensor::empty(out_shape, q.dtype(), q.device());
+  // Backend dropout path requires a valid softmax LSE buffer even when the caller discards it.
+  const bool alloc_lse = need_lse || (dropout_p > 0.0);
   Tensor lse;
-  if (need_lse) {
+  if (alloc_lse) {
     lse = Tensor::empty({B, Hq, Sq}, DType::Float32, q.device());
   }
 
@@ -193,7 +195,7 @@ bool run_ixattn_forward(const Tensor& query_in, const Tensor& key_in,
   ixAttnBkdTensorDesc o_desc = make_tensor_desc(out, bhsd, dt);
   ixAttnBkdTensorDesc m_desc;
   ixAttnBkdTensorDesc lse_desc =
-      need_lse ? make_lse_desc(B, Hq, Sq) : ixAttnBkdTensorDesc{};
+      alloc_lse ? make_lse_desc(B, Hq, Sq) : ixAttnBkdTensorDesc{};
 
   ixAttnBkdConfigInfo cfg;
   cfg.stream = static_cast<void*>(getCurrentCUDAStream().stream());
@@ -227,7 +229,7 @@ bool run_ixattn_forward(const Tensor& query_in, const Tensor& key_in,
   }
   cfg.is_causal = is_causal;
   cfg.causal_mode = causal_mode;
-  cfg.return_softmax_lse = need_lse;
+  cfg.return_softmax_lse = alloc_lse;
   cfg.is_alibi = false;
   cfg.is_unpad = false;
   cfg.batch = static_cast<unsigned>(B);
@@ -258,7 +260,7 @@ bool run_ixattn_forward(const Tensor& query_in, const Tensor& key_in,
     const ixAttnBkdStatus_t st = ixAttnBkdFlashAttnForward(
         cfg, q_desc, k_desc, v_desc, m_desc, o_desc, lse_desc, q.data_ptr(),
         k.data_ptr(), v.data_ptr(), nullptr, nullptr, nullptr, nullptr, nullptr,
-        ws_ptr, out.data_ptr(), need_lse ? lse.data_ptr() : nullptr);
+        ws_ptr, out.data_ptr(), alloc_lse ? lse.data_ptr() : nullptr);
     if (st == IXATTNBKD_STATUS_SUCCESS) {
       *out_tensor = std::move(out);
       if (need_lse && lse_tensor != nullptr) {
