@@ -51,6 +51,21 @@ _UNARY_SPECS = [
     ("relu", tp.relu, (-4.0, 4.0)),
     ("hardshrink", tp.hardshrink, (-4.0, 4.0)),
     ("softshrink", tp.softshrink, (-4.0, 4.0)),
+    ("rsqrt", tp.rsqrt, (0.1, 4.0)),
+    ("trunc", tp.trunc, (-4.0, 4.0)),
+    ("frac", tp.frac, (-4.0, 4.0)),
+    ("sinh", tp.sinh, (-4.0, 4.0)),
+    ("cosh", tp.cosh, (-4.0, 4.0)),
+    ("tan", tp.tan, (-1.2, 1.2)),
+    ("asin", tp.asin, (-0.99, 0.99)),
+    ("acos", tp.acos, (-0.99, 0.99)),
+    ("atan", tp.atan, (-4.0, 4.0)),
+    ("asinh", tp.asinh, (-4.0, 4.0)),
+    ("acosh", tp.acosh, (1.01, 4.0)),
+    ("atanh", tp.atanh, (-0.99, 0.99)),
+    ("log2", tp.log2, (0.01, 4.0)),
+    ("log10", tp.log10, (0.01, 4.0)),
+    ("exp2", tp.exp2, (-3.0, 3.0)),
 ]
 
 _BINARY_SPECS = [
@@ -64,18 +79,31 @@ _BINARY_SPECS = [
     ("atan2", tp.atan2, (-4.0, 4.0)),
     ("remainder", tp.remainder, (-4.0, 4.0)),
     ("fmod", tp.fmod, (-4.0, 4.0)),
+    ("floor_divide", tp.floor_divide, (0.5, 4.0)),
+    ("hypot", tp.hypot, (-4.0, 4.0)),
+    ("copysign", tp.copysign, (-4.0, 4.0)),
+    ("logaddexp", tp.logaddexp, (-4.0, 4.0)),
 ]
 
 _COMPARISON_SPECS = [
     ("eq", tp.eq),
     ("lt", tp.lt),
     ("le", tp.le),
+    ("ne", tp.ne),
+    ("gt", tp.gt),
+    ("ge", tp.ge),
 ]
 
 _BITWISE_SPECS = [
     ("bitwise_and", tp.bitwise_and),
     ("bitwise_or", tp.bitwise_or),
     ("bitwise_xor", tp.bitwise_xor),
+]
+
+_LOGICAL_SPECS = [
+    ("logical_and", tp.logical_and),
+    ("logical_or", tp.logical_or),
+    ("logical_xor", tp.logical_xor),
 ]
 
 _REDUCTION_SPECS = [
@@ -140,7 +168,14 @@ for _name, _op, _domain in _UNARY_SPECS:
     _add_unary(_name, _op, _domain)
 
 for _name, _op, _domain in _BINARY_SPECS:
-    _add_binary(_name, _op, _domain)
+    # floor_divide is piecewise constant, so a finite-difference check would
+    # step across a discontinuity.
+    _add_binary(
+        _name,
+        _op,
+        _domain,
+        supports_gradcheck=_name != "floor_divide",
+    )
 
 for _name, _op in _COMPARISON_SPECS:
     _add_binary(
@@ -161,6 +196,17 @@ for _name, _op in _BITWISE_SPECS:
         sample_inputs_func=utils.sample_inputs_binary_int,
         supports_autograd=False,
         supports_gradcheck=False,
+    )
+
+for _name, _op in _LOGICAL_SPECS:
+    _add_binary(
+        _name,
+        _op,
+        (0.0, 1.0),
+        dtypes=(tp.bool,),
+        supports_autograd=False,
+        supports_gradcheck=False,
+        check_output_dtype=False,
     )
 
 for _name, _domain in _REDUCTION_SPECS:
