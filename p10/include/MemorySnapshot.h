@@ -66,5 +66,15 @@ P10_API std::vector<MemoryFrame> memory_allocation_frames(void* address);
 // is off.
 P10_API void annotate_allocation(void* address, const std::string& metadata);
 
+// Resets historical accumulated allocation/free/retry/OOM counters for ``device``.
+P10_API void reset_accumulated_memory_stats(int device = 0);
+
+// Configures a per-process memory cap as a fraction of total GPU memory in [0, 1].
+P10_API void set_per_process_memory_fraction(double fraction, int device = -1);
+P10_API double get_per_process_memory_fraction(int device = -1);
+
+// Updates runtime allocator settings (comma-separated key:value options).
+P10_API void set_allocator_settings(const std::string& env);
+
 } // namespace cuda
 } // namespace tensorplay

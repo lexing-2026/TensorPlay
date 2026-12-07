@@ -729,6 +729,38 @@ void init_device(py::module_& m) {
         tensorplay::cuda::reset_peak_memory_stats(device);
 #endif
     }, "device"_a = -1);
+
+    cuda.def("reset_accumulated_memory_stats", [](int device) {
+#ifdef USE_CUDA
+        tensorplay::cuda::reset_accumulated_memory_stats(device);
+#endif
+    }, "device"_a = -1);
+
+    cuda.def("set_per_process_memory_fraction", [](double fraction, int device) {
+#ifdef USE_CUDA
+        tensorplay::cuda::set_per_process_memory_fraction(fraction, device);
+#else
+        (void)fraction;
+        (void)device;
+#endif
+    }, "fraction"_a, "device"_a = -1);
+
+    cuda.def("get_per_process_memory_fraction", [](int device) -> double {
+#ifdef USE_CUDA
+        return tensorplay::cuda::get_per_process_memory_fraction(device);
+#else
+        (void)device;
+        return 1.0;
+#endif
+    }, "device"_a = -1);
+
+    cuda.def("set_allocator_settings", [](const std::string& env) {
+#ifdef USE_CUDA
+        tensorplay::cuda::set_allocator_settings(env);
+#else
+        (void)env;
+#endif
+    }, "env"_a);
     
     cuda.def("empty_cache", []() {
 #ifdef USE_CUDA

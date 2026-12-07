@@ -276,6 +276,22 @@ def test_directory_reader_rejects_escaping_records(tmp_path):
         reader.get_record("../outside.txt")
 
 
+def test_directory_reader_rejects_symlink_escape(tmp_path):
+    from tensorplay.package._directory_reader import DirectoryReader
+
+    root = tmp_path / "pkg"
+    root.mkdir()
+    (root / "real.txt").write_text("inside")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret")
+    (root / "link.txt").symlink_to(outside)
+
+    reader = DirectoryReader(root)
+    assert reader.get_record("real.txt") == b"inside"
+    with pytest.raises(KeyError):
+        reader.get_record("link.txt")
+
+
 # ---------------------------------------------------------------------------
 # Archive layout metadata
 # ---------------------------------------------------------------------------

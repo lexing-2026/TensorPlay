@@ -87,28 +87,6 @@ def memory_stats_as_nested_dict(device: Any = None) -> dict[str, Any]:
     if not is_initialized():
         return {}
     idx = _get_device_index(device, optional=True)
-    allocated = {
-        "all": {
-            "current": _lcuda.memory_allocated(idx),
-            "peak": _lcuda.max_memory_allocated(idx),
-            "allocated": 0,
-            "freed": 0,
-        }
-    }
-    reserved = {
-        "all": {
-            "current": _lcuda.memory_reserved(idx),
-            "peak": _lcuda.max_memory_reserved(idx),
-            "allocated": 0,
-            "freed": 0,
-        }
-    }
-
-    def _pools(base):
-        pools = {"large_pool": {m: 0 for m in ("current", "peak", "allocated", "freed")},
-                 "small_pool": {m: 0 for m in ("current", "peak", "allocated", "freed")}}
-        return {**pools, "all": base}
-
     allocator_native: dict[str, Any] = {}
     try:
         native = _lcuda.memory_stats(idx)
@@ -116,20 +94,48 @@ def memory_stats_as_nested_dict(device: Any = None) -> dict[str, Any]:
     except Exception:
         allocator_native = {}
 
+    def _stat_pool_group(prefix: str, fallback_cur: int = 0, fallback_peak: int = 0):
+        group: dict[str, dict[str, int]] = {}
+        for pool in ("all", "small_pool", "large_pool"):
+            cur_default = fallback_cur if pool == "all" else 0
+            peak_default = fallback_peak if pool == "all" else 0
+            group[pool] = {
+                "current": int(allocator_native.get(f"{prefix}.{pool}.current", cur_default)),
+                "peak": int(allocator_native.get(f"{prefix}.{pool}.peak", peak_default)),
+                "allocated": int(allocator_native.get(f"{prefix}.{pool}.allocated", 0)),
+                "freed": int(allocator_native.get(f"{prefix}.{pool}.freed", 0)),
+            }
+        return group
+
+    alloc_cur = _lcuda.memory_allocated(idx)
+    alloc_peak = _lcuda.max_memory_allocated(idx)
+    res_cur = _lcuda.memory_reserved(idx)
+    res_peak = _lcuda.max_memory_reserved(idx)
+
+    allocated_bytes = _stat_pool_group("allocated_bytes", alloc_cur, alloc_peak)
+    reserved_bytes = _stat_pool_group("reserved_bytes", res_cur, res_peak)
+    active_bytes = _stat_pool_group("active_bytes", alloc_cur, alloc_peak)
+    allocation = _stat_pool_group("allocation")
+    segment = _stat_pool_group("segment")
+    active = _stat_pool_group("active")
+
     return {
         "allocator": {
             **allocator_native,
-            "allocation": _pools(allocated),
-            "segment": _pools(reserved),
-            "active": _pools(allocated),
-            "active_bytes": _pools(allocated),
+            "allocation": allocation,
+            "segment": segment,
+            "active": active,
+            "active_bytes": active_bytes,
         },
-        "allocated_bytes": allocated,
-        "reserved_bytes": reserved,
-        "allocation": _pools(allocated),
-        "segment": _pools(reserved),
-        "active": _pools(allocated),
-        "active_bytes": _pools(allocated),
+        "allocated_bytes": allocated_bytes,
+        "reserved_bytes": reserved_bytes,
+        "allocation": allocation,
+        "segment": segment,
+        "active": active,
+        "active_bytes": active_bytes,
+        "num_alloc_retries": int(allocator_native.get("num_alloc_retries", 0)),
+        "num_ooms": int(allocator_native.get("num_ooms", 0)),
+        "max_split_size": int(allocator_native.get("max_split_size", 0)),
     }
 
 def memory_stats(device: Any = None) -> dict[str, Any]:
@@ -169,9 +175,12 @@ def memory_stats(device: Any = None) -> dict[str, Any]:
 def reset_accumulated_memory_stats(device: Any = None) -> None:
     r"""Reset the "accumulated" (historical) stats tracked by the CUDA memory allocator.
 
-    This TensorPlay build does not track historical totals; the call is a no-op.
+    Args:
+        device (tensorplay.Device or int, optional): selected device. Resets
+            statistics for the current device if :attr:`device` is ``None``.
     """
-    pass
+    idx = _get_device_index(device, optional=True)
+    _lcuda.reset_accumulated_memory_stats(idx)
 
 
 def reset_peak_memory_stats(device: Any = None) -> None:
@@ -633,8 +642,9 @@ def caching_allocator_disabled():
 def set_per_process_memory_fraction(fraction, device: Any = None) -> None:
     r"""Set memory fraction for a process.
 
-    Not enforced by this TensorPlay build; the signature is retained for API
-    compatibility.
+    Allowed reserved memory equals ``total_memory * fraction``. Exceeding the
+    limit triggers cache reclamation and raises an out-of-memory error if the
+    allocation still does not fit.
 
     Args:
         fraction(float): Range: 0~1. Allowed memory equals total_memory * fraction.
@@ -644,11 +654,23 @@ def set_per_process_memory_fraction(fraction, device: Any = None) -> None:
         raise TypeError("Invalid type for fraction argument, must be `float`")
     if fraction < 0 or fraction > 1:
         raise ValueError(f"Invalid fraction value: {fraction}. Allowed range: 0~1")
+    idx = _get_device_index(device, optional=True)
+    _lcuda.set_per_process_memory_fraction(fraction, idx)
 
 
 def get_per_process_memory_fraction(device: Any = None) -> float:
-    r"""Get memory fraction for a process. Always returns ``1.0`` in this build."""
-    return 1.0
+    r"""Get memory fraction for a process on the specified CUDA device."""
+    idx = _get_device_index(device, optional=True)
+    return float(_lcuda.get_per_process_memory_fraction(idx))
+
+
+def _set_allocator_settings(env: str) -> None:
+    r"""Update CUDA caching allocator configuration settings at runtime.
+
+    Supported comma-separated ``key:value`` options include
+    ``max_split_size_mb:<int>`` and ``garbage_collection_threshold:<float>``.
+    """
+    _lcuda.set_allocator_settings(env)
 
 
 def get_allocator_backend() -> str:

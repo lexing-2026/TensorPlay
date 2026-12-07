@@ -28,12 +28,16 @@ class DirectoryReader:
             raise FileNotFoundError(
                 f"package directory {os.fspath(directory)!r} does not exist"
             )
+        self._real_directory = os.path.realpath(self.directory)
 
     def _resolve(self, name: str) -> str:
         if not isinstance(name, str) or not name or "\x00" in name:
             raise KeyError(f"invalid record name {name!r}")
         joined = os.path.abspath(os.path.join(self.directory, name))
-        if os.path.commonpath([self.directory, joined]) != self.directory:
+        # Comparing real paths also rejects a symlink that points outside the
+        # package root.
+        real = os.path.realpath(joined)
+        if os.path.commonpath([self._real_directory, real]) != self._real_directory:
             raise KeyError(f"record {name!r} resolves outside the package directory")
         return joined
 
