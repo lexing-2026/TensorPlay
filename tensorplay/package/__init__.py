@@ -10,7 +10,7 @@ storages are written once and :meth:`PackageImporter.load_pickle` can remap the
 payload with ``map_location``.
 """
 
-import types
+import types as _types
 
 from .file_structure_representation import Directory
 from .glob_group import GlobGroup
@@ -21,7 +21,7 @@ from .importer import (
     OrderedImporter,
     sys_importer,
 )
-from ._mangling import is_mangled
+from ._mangling import is_mangled as _is_mangled
 from .package_exporter import (
     EmptyMatchError,
     PackageExporter,
@@ -54,7 +54,7 @@ def is_from_package(obj: object) -> bool:
 
     Note: packaged objects from externed modules will return ``False``.
     """
-    if type(obj) is types.ModuleType:
-        return is_mangled(obj.__name__)
+    if type(obj) is _types.ModuleType:
+        return _is_mangled(obj.__name__)
     else:
-        return is_mangled(type(obj).__module__)
+        return _is_mangled(type(obj).__module__)

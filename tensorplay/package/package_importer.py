@@ -385,18 +385,24 @@ class PackageImporter(Importer):
                 dtype_name, key, location, numel = data
                 key = _maybe_decode_ascii(key)
                 location = _maybe_decode_ascii(location)
+                candidate = PackedStorage(
+                    reader,
+                    key,
+                    dtype_name,
+                    location,
+                    numel,
+                    swap_bytes=self._swap_bytes,
+                    map_location=map_location,
+                )
                 storage = loaded_storages.get(key)
                 if storage is None:
-                    storage = PackedStorage(
-                        reader,
-                        key,
-                        dtype_name,
-                        location,
-                        numel,
-                        swap_bytes=self._swap_bytes,
-                        map_location=map_location,
-                    )
+                    storage = candidate
                     loaded_storages[key] = storage
+                elif storage.signature != candidate.signature:
+                    raise ValueError(
+                        f"storage reference {key!r} is used with inconsistent "
+                        f"metadata: {storage.signature} and {candidate.signature}"
+                    )
                 return storage
             else:
                 raise RuntimeError(

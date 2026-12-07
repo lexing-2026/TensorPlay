@@ -301,6 +301,59 @@ def _flat_from_bytes(data: bytes, dtype_name: str):
     return tensorplay.Tensor._from_bytes(data, [numel], dtype)
 
 
+def _validate_storage_key(key) -> str:
+    """Validate the key that addresses one storage record."""
+    if not isinstance(key, str):
+        raise TypeError(
+            f"storage key must be a string, got {type(key).__name__}"
+        )
+    if not key or key in (".", ".."):
+        raise ValueError(f"invalid storage key {key!r}")
+    if any(char in key for char in ("/", "\\", "\x00")):
+        raise ValueError(
+            f"storage key {key!r} must not contain path separators"
+        )
+    return key
+
+
+def _validate_location(location) -> str:
+    """Validate the device location recorded for a storage."""
+    if not isinstance(location, str):
+        raise TypeError(
+            f"storage location must be a string, got {type(location).__name__}"
+        )
+    if location == "cpu":
+        return location
+    prefix, _, index = location.partition(":")
+    if prefix == "cuda" and index.isdigit():
+        return location
+    raise ValueError(
+        f"storage location {location!r} is not a supported device; expected "
+        "'cpu' or 'cuda:<index>'"
+    )
+
+
+def _validate_numel(numel) -> int:
+    """Validate the element count recorded for a storage."""
+    if isinstance(numel, bool) or not isinstance(numel, int):
+        raise TypeError(
+            f"storage element count must be an integer, got {type(numel).__name__}"
+        )
+    if numel < 0:
+        raise ValueError(
+            f"storage element count must not be negative, got {numel}"
+        )
+    return numel
+
+
+def _validate_int(value, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"tensor {label} must contain integers, got {type(value).__name__}"
+        )
+    return value
+
+
 class PackedStorage:
     """A single storage record, materialized on first use.
 
@@ -321,14 +374,19 @@ class PackedStorage:
         nbytes: int | None = None,
     ) -> None:
         self._reader = reader
-        self.key = str(key)
+        self.key = _validate_storage_key(key)
         self.dtype_name = dtype_name_from_value(dtype_name)
-        self.location = str(location)
-        self.numel = max(int(numel), 0)
+        self.location = _validate_location(location)
+        self.numel = _validate_numel(numel)
         self.swap_bytes = bool(swap_bytes)
         self.map_location = map_location
         self._nbytes = nbytes
         self._flat = None
+
+    @property
+    def signature(self) -> tuple[str, str, int]:
+        """The metadata every reference to this key must agree on."""
+        return (self.dtype_name, self.location, self.numel)
 
     @property
     def nbytes(self) -> int:
@@ -396,9 +454,9 @@ def rebuild_tensor(
     importable from :mod:`tensorplay.package._storage`.
     """
     flat = storage.materialize()
-    dims = [int(dim) for dim in size]
-    steps = [int(step) for step in stride]
-    offset = int(storage_offset)
+    dims = [_validate_int(dim, "shape") for dim in size]
+    steps = [_validate_int(step, "stride") for step in stride]
+    offset = _validate_int(storage_offset, "storage offset")
     if len(dims) != len(steps):
         raise ValueError(
             "tensor shape and stride must have the same length, got "
@@ -410,6 +468,24 @@ def rebuild_tensor(
     numel = 1
     for dim in dims:
         numel *= dim
+    if numel:
+        if steps == contiguous_stride(dims):
+            span = offset + numel - 1
+        else:
+            span = offset + sum(
+                (dim - 1) * step for dim, step in zip(dims, steps)
+            )
+        if span >= flat.numel():
+            raise ValueError(
+                "tensor view exceeds its storage: the highest element index is "
+                f"{span}, but the storage holds {flat.numel()} elements"
+            )
+    elif offset > flat.numel():
+        raise ValueError(
+            f"storage offset {offset} exceeds the {flat.numel()} elements held "
+            "by the storage"
+        )
+
     if numel == 0:
         tensor = tensorplay.empty(dims, dtype=flat.dtype, device=flat.device)
     elif offset == 0 and steps == contiguous_stride(dims) and flat.numel() == numel:

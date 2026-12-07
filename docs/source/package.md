@@ -115,7 +115,7 @@ Pass `is_package=True` to write the source as `package/__init__.py` instead of
 
 `save_pickle(package, resource, obj, pickle_protocol=...)` serializes an
 arbitrary picklable object. Supported pickle protocols are 3 and 4;
-`pickle_protocol` defaults to protocol 4.
+`pickle_protocol` defaults to protocol 3.
 
 ```python
 with PackageExporter("state.pt") as exporter:
