@@ -290,6 +290,8 @@ class PackageExporter:
                 as a package.
             dependencies (bool, optional): If ``True``, we scan the source for dependencies.
         """
+        self._ensure_open()
+        module_name = validate_package_name(module_name)
         path = Path(file_or_directory)
         if path.is_dir():
             to_save = []  # list of tuples with arguments to save_source_string
