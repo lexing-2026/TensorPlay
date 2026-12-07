@@ -418,12 +418,14 @@ class Layout(IntEnum):
     SPARSE_BSR = 3
     SPARSE_BSC = 4
     STRIDED = 5
+    JAGGED = 6
     sparse_coo = 0
     sparse_csr = 1
     sparse_csc = 2
     sparse_bsr = 3
     sparse_bsc = 4
     strided = 5
+    jagged = 6
 
     def __repr__(self):
         return f"tensorplay.{self.name.lower()}"
@@ -437,6 +439,7 @@ sparse_csc = Layout.SPARSE_CSC
 sparse_bsr = Layout.SPARSE_BSR
 sparse_bsc = Layout.SPARSE_BSC
 strided = Layout.STRIDED
+jagged = Layout.JAGGED
 contiguous_format = MemoryFormat.CONTIGUOUS
 preserve_format = MemoryFormat.PRESERVE
 channels_last = MemoryFormat.CHANNELS_LAST
@@ -473,7 +476,7 @@ __all__ = [
     "MemoryFormat", "contiguous_format", "preserve_format", "channels_last", "channels_last_3d",
     "memory_format",
     "has_lapack", "has_spectral", "compiled_with_cxx11_abi",
-    "Layout", "sparse_coo", "sparse_csr", "sparse_csc", "sparse_bsr", "sparse_bsc", "strided",
+    "Layout", "sparse_coo", "sparse_csr", "sparse_csc", "sparse_bsr", "sparse_bsc", "strided", "jagged",
     "uint8", "int8", "int16", "uint16", "uint32", "uint64", "int32", "int64",
     "float16", "bfloat16", "float32", "float64", "complex32", "complex64", "complex128", "bcomplex32", "bool",
     "qint8", "quint8", "qint32", "quint2x4", "quint4x2", "quint1x8", "QScheme", "per_tensor_affine", "per_channel_affine",

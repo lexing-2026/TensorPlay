@@ -9,7 +9,14 @@ reports dim() == R + 1.
 import pytest
 
 import tensorplay as tp
-from tensorplay.nested import as_nested_tensor, nested_tensor, to_padded_tensor
+from tensorplay.nested import (
+    as_nested_tensor,
+    masked_select,
+    narrow,
+    nested_tensor,
+    nested_tensor_from_jagged,
+    to_padded_tensor,
+)
 
 
 def test_is_nested_and_accessors():
@@ -319,3 +326,126 @@ def test_nested_softmax_with_shape_normalizes_each_ragged_row():
     assert tp.allclose(
         tp._C._nested_get_values(s),
         tp.tensor([q, 1.0 - q, q, 1.0 - q, 1.0]), atol=1e-5)
+
+
+def test_public_strided_layout_is_accepted():
+    parts = [tp.tensor([1.0, 2.0]), tp.tensor([3.0])]
+    nt = nested_tensor(parts, layout=tp.strided)
+    assert nt.numel() == 3
+    assert tp.equal(nt._nested_tensor_size(), tp.tensor([[2], [1]],
+                                                         dtype=tp.int64))
+
+    dense = tp.arange(0, 12, dtype=tp.float32).reshape(3, 4)
+    nd = as_nested_tensor(dense, layout=tp.strided)
+    assert nd.numel() == 12
+    assert nd._nested_tensor_size().tolist() == [[4], [4], [4]]
+
+
+def test_nested_tensor_from_jagged_offsets():
+    values = tp.arange(0, 8, dtype=tp.float32)
+    offsets = tp.tensor([0, 5, 8], dtype=tp.int64)
+    nt = nested_tensor_from_jagged(values, offsets)
+    assert nt.is_nested() and nt.dim() == 2 and nt.numel() == 8
+    assert nt._nested_tensor_size().tolist() == [[5], [3]]
+    # The result is a view of the values buffer.
+    assert tp.equal(tp._C._nested_get_values(nt), values)
+    padded = to_padded_tensor(nt, -1.0)
+    assert padded.tolist() == [[0.0, 1.0, 2.0, 3.0, 4.0],
+                               [5.0, 6.0, 7.0, -1.0, -1.0]]
+
+
+def test_nested_tensor_from_jagged_lengths():
+    values = tp.arange(0, 8, dtype=tp.float32)
+    nt = nested_tensor_from_jagged(
+        values, lengths=tp.tensor([5, 3], dtype=tp.int64))
+    assert nt._nested_tensor_size().tolist() == [[5], [3]]
+    assert tp._C._nested_get_offsets(nt).tolist() == [0, 5]
+
+    with pytest.raises(RuntimeError, match="at least one of offsets or"):
+        nested_tensor_from_jagged(values, None)
+    with pytest.raises(RuntimeError, match="separate lengths table"):
+        nested_tensor_from_jagged(
+            values, tp.tensor([0, 5, 8], dtype=tp.int64),
+            lengths=tp.tensor([5, 3], dtype=tp.int64))
+    with pytest.raises(ValueError, match="jagged_dim"):
+        nested_tensor_from_jagged(
+            values, tp.tensor([0, 5, 8], dtype=tp.int64), jagged_dim=0)
+
+
+def test_jagged_layout_from_list_and_dense():
+    parts = [tp.arange(0, 3, dtype=tp.float32),
+             tp.arange(3, 8, dtype=tp.float32)]
+    nt = nested_tensor(parts, layout=tp.jagged)
+    assert nt.numel() == 8 and nt._nested_tensor_size().tolist() == [[3], [5]]
+    assert tp._C._nested_get_values(nt).tolist() == [
+        0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+    dense = tp.arange(0, 12, dtype=tp.float32).reshape(3, 4)
+    nd = as_nested_tensor(dense, layout=tp.jagged)
+    assert nd.numel() == 12 and nd.dim() == 2 and nd.size(0) == 3
+    assert nd._nested_tensor_size().tolist() == [[4], [4], [4]]
+    assert tp.equal(to_padded_tensor(nd, 0.0), dense)
+
+    # Two ragged axes cannot be represented by the jagged layout.
+    with pytest.raises(RuntimeError, match="single ragged axis"):
+        nested_tensor([tp.ones(2, 2), tp.ones(3, 4)], layout=tp.jagged)
+
+
+def test_masked_select_builds_rows_from_true_counts():
+    tensor = tp.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    mask = tp.tensor([[False, False, True], [True, False, True]])
+    nt = masked_select(tensor, mask)
+    assert nt._nested_tensor_size().tolist() == [[1], [2]]
+    assert tp._C._nested_get_values(nt).tolist() == [3.0, 4.0, 6.0]
+    assert tp._C._nested_get_offsets(nt).tolist() == [0, 1]
+
+    with pytest.raises(RuntimeError, match="strided tensor"):
+        masked_select(nested_tensor([tp.ones(2), tp.ones(1)]),
+                      tp.tensor([True, True]))
+
+
+def test_narrow_strided_selects_constituents_and_extents():
+    base = tp.arange(0, 20, dtype=tp.float32).reshape(4, 5)
+    # dim 0 keeps a contiguous slice of constituents.
+    nt0 = narrow(base, 0, 1, 2)
+    assert nt0._nested_tensor_size().tolist() == [[5], [5]]
+    assert tp._C._nested_get_values(nt0).tolist() == [
+        5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0]
+    # dim >= 1 narrows every constituent's inner extent.
+    nt1 = narrow(base, 1, 2, 3)
+    assert nt1._nested_tensor_size().tolist() == [[3], [3], [3], [3]]
+    assert tp._C._nested_get_values(nt1).tolist() == [
+        2.0, 3.0, 4.0, 7.0, 8.0, 9.0, 12.0, 13.0, 14.0,
+        17.0, 18.0, 19.0]
+
+    with pytest.raises(RuntimeError, match="must be integers"):
+        narrow(base, 1, tp.tensor([0, 0, 0, 0]), tp.tensor([2, 2, 2, 2]))
+
+
+def test_narrow_jagged_views_each_row_window():
+    base = tp.arange(0, 20, dtype=tp.float32).reshape(4, 5)
+    starts = tp.tensor([0, 1, 2, 3], dtype=tp.int64)
+    lengths = tp.tensor([3, 2, 2, 1], dtype=tp.int64)
+    nt = narrow(base, 1, starts, lengths, layout=tp.jagged)
+    assert nt._nested_tensor_size().tolist() == [[3], [2], [2], [1]]
+    assert nt.numel() == 8
+    assert to_padded_tensor(nt, 0.0).tolist() == [
+        [0.0, 1.0, 2.0],
+        [6.0, 7.0, 0.0],
+        [12.0, 13.0, 0.0],
+        [18.0, 0.0, 0.0],
+    ]
+
+    with pytest.raises(RuntimeError, match="dim=1"):
+        narrow(base, 0, 0, 2, layout=tp.jagged)
+    with pytest.raises(RuntimeError, match="ragged extent"):
+        narrow(base, 1, tp.tensor([4, 0, 0, 0]),
+               tp.tensor([2, 2, 2, 2]), layout=tp.jagged)
+
+
+def test_to_padded_tensor_out_writes_into_destination():
+    nt = nested_tensor([tp.tensor([1.0, 2.0]), tp.tensor([3.0])])
+    out = tp.zeros(2, 2)
+    result = to_padded_tensor(nt, 0.0, out=out)
+    assert result is out
+    assert out.tolist() == [[1.0, 2.0], [3.0, 0.0]]
