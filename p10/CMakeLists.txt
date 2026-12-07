@@ -279,7 +279,13 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/UnaryExponentialKernels.cu
         src/backend/cuda/UnaryTrigonometricKernels.cu
         src/backend/cuda/ActivationPointwiseKernels.cu
-        src/backend/cuda/ComparisonPointwiseKernels.cu
+        src/backend/cuda/ComparisonEqKernels.cu
+        src/backend/cuda/ComparisonNeKernels.cu
+        src/backend/cuda/ComparisonLtKernels.cu
+        src/backend/cuda/ComparisonLeKernels.cu
+        src/backend/cuda/ComparisonGtKernels.cu
+        src/backend/cuda/ComparisonGeKernels.cu
+        src/backend/cuda/WhereKernels.cu
         src/backend/cuda/MinMaxPointwiseKernels.cu
         src/backend/cuda/BinaryMathPointwiseKernels.cu
         src/backend/cuda/UnaryOps.cu
