@@ -115,7 +115,7 @@ endif()
 # sources that need them are gated by the matching capability macro.
 set(TP_COREX_LIBRARIES "")
 foreach(_tp_corex_libname IN ITEMS
-    cudart cublas cublasLt cudnn cufft curand cusolver cusparse nccl ixattnbkd)
+    cudart cublas cublasLt cudnn cufft curand cusolver cusparse nccl ixattnbkd nvrtc)
   find_library(TP_COREX_LIB_${_tp_corex_libname}
       NAMES ${_tp_corex_libname}
       PATHS "${TP_COREX_LIBRARY_DIR}"
@@ -271,7 +271,10 @@ function(tp_corex_compile_object out_obj src mode)
     set(_flags ${TP_COREX_HOST_COMPILE_FLAGS})
   else()
     set(_flags ${TP_COREX_COMPILE_FLAGS})
-    if(src STREQUAL "src/backend/cuda/UnaryTrigonometricKernels.cu")
+    if(src STREQUAL "src/backend/cuda/UnaryCircularKernels.cu"
+       OR src STREQUAL "src/backend/cuda/UnaryCircularInverseKernels.cu"
+       OR src STREQUAL "src/backend/cuda/UnaryHyperbolicForwardKernels.cu"
+       OR src STREQUAL "src/backend/cuda/UnaryHyperbolicInverseKernels.cu")
       # The device instruction selector cannot lower packed BF16 transcendental
       # math. The kernels still use explicit vector loads and stores.
       list(APPEND _flags -Xarch_device -fno-slp-vectorize

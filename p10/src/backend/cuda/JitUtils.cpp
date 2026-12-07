@@ -25,6 +25,7 @@ void check_nvrtc(nvrtcResult result, const char* what) {
     }
 }
 
+#if !defined(USE_COREX)
 // Compute capability of the current device, used as the NVRTC arch target.
 std::string current_arch() {
     int device = 0;
@@ -43,6 +44,7 @@ std::string current_arch() {
     }
     return "sm_" + std::to_string(major) + std::to_string(minor);
 }
+#endif
 
 std::string scalar_type_name(ScalarType dtype) {
     switch (dtype) {
@@ -196,7 +198,15 @@ __device__ __forceinline__ void jit_store(char* base, int idx, T value) {
 }
 
 )";
+#if defined(USE_COREX)
+    // CoreX NVRTC is Clang-based and ignores -default-device; mark user
+    // functors host+device via pragma so device kernels can invoke them.
+    kernel << "#pragma clang force_cuda_host_device begin\n"
+           << func << "\n"
+           << "#pragma clang force_cuda_host_device end\n\n";
+#else
     kernel << func << "\n\n";
+#endif
 
     kernel << "extern \"C\" __global__ void " << name << "_kernel(\n"
            << "    int N,\n"
@@ -299,9 +309,24 @@ NvrtcFunction jit_pwise_function(const std::string& code,
                                    nullptr, nullptr),
                 "create program");
 
+    // Modern NVRTC no longer ships the toolkit headers as built-ins.
+#if defined(USE_COREX)
+    const char* sdk_root = std::getenv("COREX_PATH");
+    if (!sdk_root || !*sdk_root) sdk_root = std::getenv("COREX_HOME");
+    if (!sdk_root || !*sdk_root) sdk_root = std::getenv("COREX_ROOT");
+    if (!sdk_root || !*sdk_root) sdk_root = std::getenv("CUDA_HOME");
+    const std::string include_dir =
+        (sdk_root && *sdk_root ? std::string(sdk_root) : "/usr/local/corex") + "/include";
+    const std::string include_option = "--include-path=" + include_dir;
+    // CoreX NVRTC selects the device target internally and rejects
+    // --gpu-architecture=<arch>; host+device qualification is handled by
+    // #pragma clang force_cuda_host_device around the user functor.
+    const char* options[] = {"--std=c++17", include_option.c_str()};
+    nvrtcResult compile_result =
+        nvrtcCompileProgram(program, 2, options);
+#else
     const std::string arch = current_arch();
     const std::string arch_option = "--gpu-architecture=" + arch;
-    // Modern NVRTC no longer ships the toolkit headers as built-ins.
     const char* cuda_home = std::getenv("CUDA_HOME");
     const std::string include_dir =
         (cuda_home ? std::string(cuda_home) : "/usr/local/cuda") + "/include";
@@ -310,6 +335,7 @@ NvrtcFunction jit_pwise_function(const std::string& code,
                              include_option.c_str(), "-default-device"};
     nvrtcResult compile_result =
         nvrtcCompileProgram(program, 4, options);
+#endif
     if (compile_result != NVRTC_SUCCESS) {
         size_t log_size = 0;
         nvrtcGetProgramLogSize(program, &log_size);
