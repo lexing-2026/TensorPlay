@@ -21,10 +21,13 @@ struct Recorder {
     uint64_t next_seq = 0;
 
     // Interned frame chains.  ``frame_index`` keys on the exact tuple so a
-    // recurring call site resolves to one frame record.
+    // recurring call site resolves to one frame record; ``chain_index`` keys on
+    // the sequence of frame ids so a recurring stack resolves to one chain.
+    // Live slices hold chain ids, so both stores outlive event history.
     std::vector<Frame> frame_store;
     std::unordered_map<std::string, uint32_t> frame_index;
     std::vector<std::vector<uint32_t>> chains;
+    std::unordered_map<std::string, uint32_t> chain_index;
 
     Clock::time_point epoch = Clock::now();
 };
@@ -62,8 +65,13 @@ uint32_t intern_locked(Recorder& rec, std::vector<Frame>& frames) {
         }
         ids.push_back(id);
     }
+    std::string chain_key(reinterpret_cast<const char*>(ids.data()),
+                          ids.size() * sizeof(uint32_t));
+    auto cached = rec.chain_index.find(chain_key);
+    if (cached != rec.chain_index.end()) return cached->second;
     const uint32_t chain = static_cast<uint32_t>(rec.chains.size()) + 1;
     rec.chains.push_back(std::move(ids));
+    rec.chain_index.emplace(std::move(chain_key), chain);
     return chain;
 }
 
@@ -96,6 +104,8 @@ void record(Action action, void* addr, size_t size, int device, int64_t stream,
     Recorder& rec = recorder();
     std::lock_guard<std::mutex> lock(rec.mutex);
     if (!rec.settings.enabled) return;
+    // ``state`` mode keeps context for live allocations but no event history.
+    if (!rec.settings.record_all) return;
     if (skipped(rec.settings, action)) return;
     TraceEntry entry;
     entry.action = action;
@@ -246,10 +256,10 @@ std::vector<TraceEntry> trace(bool cuda) {
 void clear() {
     Recorder& rec = recorder();
     std::lock_guard<std::mutex> lock(rec.mutex);
+    // The interned frame and chain stores are kept: live slices still refer to
+    // their allocation site by chain id, and clearing the events must not make
+    // those ids resolve to a different call site.
     rec.events.clear();
-    rec.frame_store.clear();
-    rec.frame_index.clear();
-    rec.chains.clear();
     rec.next_seq = 0;
     rec.epoch = Clock::now();
 }

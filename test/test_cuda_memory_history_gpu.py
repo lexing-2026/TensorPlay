@@ -85,6 +85,37 @@ def test_snapshot_text_views_accept_history():
         cuda_memory._record_memory_history(None)
 
 
+def test_state_mode_keeps_context_without_events():
+    device = _cuda_device()
+    tp.cuda.init()
+    tp.cuda.empty_cache()
+    cuda_memory._record_memory_history(
+        "state", context="state", clear_history=True
+    )
+    try:
+        x = tp.randn((32, 32), device=device)
+        snapshot = cuda_memory._snapshot()
+
+        # Live slices keep the call site that allocated them.
+        live = [
+            block
+            for segment in snapshot["segments"]
+            for block in segment["blocks"]
+            if block["state"] == "active_allocated"
+        ]
+        assert live and all(block["frames"] for block in live)
+
+        # No event history is collected in state mode, so the trace stays empty.
+        actions = [
+            entry["action"]
+            for trace in snapshot["device_traces"]
+            for entry in trace
+        ]
+        assert actions == []
+    finally:
+        cuda_memory._record_memory_history(None)
+
+
 def test_annotate_records_call_site():
     device = _cuda_device()
     tp.cuda.init()

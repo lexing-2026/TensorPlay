@@ -129,7 +129,8 @@ TENSORPLAY_API void record_annotate(void* addr, size_t size, int device,
 // Copies the recorded events (cuda and host separately), oldest first.
 TENSORPLAY_API std::vector<TraceEntry> trace(bool cuda);
 
-// Drops recorded events and context while keeping the configuration.
+// Drops recorded events while keeping the configuration and the call sites
+// referenced by live slices.
 TENSORPLAY_API void clear();
 
 } // namespace memhist
