@@ -265,7 +265,10 @@ inline Tensor binary_float_kernel(const Tensor& a_in, const Tensor& b_in, F f,
             float* dp = out.data_ptr<float>();
             for (int64_t i = 0; i < n; ++i) dp[i] = f(ap[i], bv);
         }
-        return out;
+        // The scalar ride computes at the widened width; the answer still has
+        // to come back in the promoted operand width, exactly as the general
+        // walk below narrows it.
+        return (dt == compute_dt) ? out : out.to(dt);
     }
     if (!(bc.is_contiguous() &&
           static_cast<std::vector<int64_t>>(bc.shape()) == out_shape)) {

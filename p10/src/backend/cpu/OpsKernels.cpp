@@ -548,9 +548,13 @@ Tensor remainder_tensor_cpu(const Tensor& self, const Tensor& other) {
     // the vector lane loop would otherwise call libm fmod per element.  The
     // scalar arrives as a 0-dim float64 tensor even for a float32 self, so
     // the divisor is read as double and applied in self's arithmetic.
+    // The one-element divisor is read directly, so it has to be a float of a
+    // width the answer keeps: a wider divisor would promote the result, and a
+    // narrower one would be read through the wrong pointer.
     if (other.numel() == 1 && self.is_contiguous() && self.device().is_cpu() &&
         (self.dtype() == DType::Float32 || self.dtype() == DType::Float64) &&
-        isFloatingType(other.dtype())) {
+        (other.dtype() == DType::Float32 || other.dtype() == DType::Float64) &&
+        promoteTypes(self.dtype(), other.dtype()) == self.dtype()) {
         const int64_t n = self.numel();
         const double yd = other.dtype() == DType::Float64
                               ? other.data_ptr<double>()[0]
@@ -586,6 +590,9 @@ Tensor remainder_tensor_cpu(const Tensor& self, const Tensor& other) {
         [](auto x, auto y) {
             using T = decltype(x);
             if constexpr (std::is_integral_v<T>) {
+                // The hardware modulo traps on a zero divisor; refuse the
+                // lane instead of letting the process die on the signal.
+                if (y == T(0)) TP_THROW(RuntimeError, "ZeroDivisionError");
                 auto r = x % y;
                 if (r != T(0) && ((r < 0) != (y < 0))) r = static_cast<T>(r + y);
                 return static_cast<T>(r);
@@ -738,8 +745,10 @@ Tensor fmod_tensor_cpu(const Tensor& self, const Tensor& other) {
     // Contiguous float pairs answer in one lane-division sweep; the pair
     // kernel falls back to libm fmod per element.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    // The divisor lanes are read as float below, so only a float32 divisor
+    // may take the lane walk; a wider or narrower one would be reinterpreted.
     if (self.dtype() == DType::Float32 && self.is_contiguous() &&
-        other.is_contiguous()) {
+        other.dtype() == DType::Float32 && other.is_contiguous()) {
         Tensor result = Tensor::empty(static_cast<std::vector<int64_t>>(self.shape()),
                                       self.dtype(), self.device());
         if (other.numel() == 1) {
@@ -761,8 +770,13 @@ Tensor fmod_tensor_cpu(const Tensor& self, const Tensor& other) {
     // C fmod: sign follows the dividend
     return fmod_like_pair_kernel<vecbinary::BOp::Fmod>(self, other,
         [](auto x, auto y) -> decltype(x) {
-            if constexpr (std::is_integral_v<decltype(x)>)
+            if constexpr (std::is_integral_v<decltype(x)>) {
+                // Same hard trap as the modulo above: a zero divisor has to
+                // surface as an error rather than as a process signal.
+                if (y == decltype(x)(0))
+                    TP_THROW(RuntimeError, "ZeroDivisionError");
                 return static_cast<decltype(x)>(x % y);
+            }
             else
                 // Covers float/double/Half/BFloat16 via double opmath.
                 return static_cast<decltype(x)>(std::fmod(static_cast<double>(x),
@@ -1669,10 +1683,12 @@ struct LcmPair {
 struct HeavisidePair {
     template <typename T>
     inline T operator()(T x, T v) const {
+        // A value that compares with neither zero nor a positive number --
+        // a NaN -- answers zero, the same as a negative operand.
         double xd = static_cast<double>(x);
-        if (xd < 0.0) return static_cast<T>(0);
+        if (xd > 0.0) return static_cast<T>(1);
         if (xd == 0.0) return static_cast<T>(v);
-        return static_cast<T>(1);
+        return static_cast<T>(0);
     }
 };
 
