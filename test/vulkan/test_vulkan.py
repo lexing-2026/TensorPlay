@@ -21666,5 +21666,125 @@ class TestVulkanResamplingGradient(unittest.TestCase):
                         f"1d {mode} {label}", size, mode, shape)
 
 
+class TestVulkanLossValuesAndGradients(unittest.TestCase):
+    """The ranking, embedding and poisson losses answer on the device.
+
+    Each loss is a plain expression over pointwise and reduction blocks, so the
+    device evaluates the same formula and the same reduction.  The mean shares
+    its element count with the gradient, which is the part most easily lost in
+    a hand-written kernel, so every reduction mode is compared with the host.
+    """
+
+    def _agree(self, label, build, inputs, needs_grad=2):
+        rng = np.random.default_rng(sum(map(ord, label)) + 7)
+        host_inputs = []
+        device_inputs = []
+        for index, value in enumerate(inputs):
+            host = tensorplay.from_numpy(value.copy())
+            if index < needs_grad:
+                host.requires_grad_(True)
+            device = tensorplay.from_numpy(value.copy()).to("vulkan")
+            if index < needs_grad:
+                device.requires_grad_(True)
+            host_inputs.append(host)
+            device_inputs.append(device)
+
+        host_out = build(*host_inputs)
+        device_out = build(*device_inputs)
+        self.assertEqual(
+            tuple(device_out.shape), tuple(host_out.shape),
+            f"{label}: the loss changed shape")
+        np.testing.assert_allclose(
+            device_out.detach().cpu().numpy(), host_out.detach().numpy(),
+            rtol=1e-5, atol=1e-6, err_msg=f"{label}: the loss differs")
+
+        shape = tuple(host_out.shape)
+        incoming = (rng.standard_normal(shape).astype(np.float32)
+                    if shape else np.float32(1.5))
+        host_out.backward(tensorplay.from_numpy(np.asarray(incoming).copy()))
+        device_out.backward(
+            tensorplay.from_numpy(np.asarray(incoming).copy()).to("vulkan"))
+        for index in range(needs_grad):
+            np.testing.assert_allclose(
+                device_inputs[index].grad.cpu().numpy(),
+                host_inputs[index].grad.numpy(),
+                rtol=1e-5, atol=1e-6,
+                err_msg=f"{label}: operand {index} received another slope")
+
+    def _sign_targets(self, rng, shape):
+        return np.where(
+            rng.standard_normal(shape) > 0.0, 1.0, -1.0).astype(np.float32)
+
+    def test_the_margin_ranking_loss_agrees(self):
+        rng = np.random.default_rng(191)
+        first = rng.standard_normal((4, 5)).astype(np.float32)
+        second = rng.standard_normal((4, 5)).astype(np.float32)
+        target = self._sign_targets(rng, (4, 5))
+        for reduction in ("none", "mean", "sum"):
+            with self.subTest(reduction=reduction):
+                self._agree(
+                    f"margin {reduction}",
+                    lambda a, b, t, r=reduction: (
+                        tensorplay.nn.functional.margin_ranking_loss(
+                            a, b, t, 0.3, reduction=r)),
+                    [first, second, target], needs_grad=2)
+
+    def test_the_hinge_embedding_loss_agrees(self):
+        rng = np.random.default_rng(192)
+        operand = rng.standard_normal((3, 4)).astype(np.float32)
+        target = self._sign_targets(rng, (3, 4))
+        for reduction in ("none", "mean", "sum"):
+            with self.subTest(reduction=reduction):
+                self._agree(
+                    f"hinge {reduction}",
+                    lambda x, t, r=reduction: (
+                        tensorplay.nn.functional.hinge_embedding_loss(
+                            x, t, 0.8, reduction=r)),
+                    [operand, target], needs_grad=1)
+
+    def test_the_soft_margin_loss_agrees(self):
+        rng = np.random.default_rng(193)
+        operand = rng.standard_normal((3, 4)).astype(np.float32)
+        target = self._sign_targets(rng, (3, 4))
+        for reduction in ("none", "mean", "sum"):
+            with self.subTest(reduction=reduction):
+                self._agree(
+                    f"soft margin {reduction}",
+                    lambda x, t, r=reduction: (
+                        tensorplay.nn.functional.soft_margin_loss(
+                            x, t, reduction=r)),
+                    [operand, target], needs_grad=1)
+
+    def test_the_poisson_loss_agrees(self):
+        rng = np.random.default_rng(194)
+        rate = np.abs(rng.standard_normal((3, 4))).astype(np.float32) + 0.25
+        events = np.abs(rng.standard_normal((3, 4))).astype(np.float32)
+        for reduction in ("none", "mean", "sum"):
+            for log_input, full in ((True, False), (False, False),
+                                    (True, True)):
+                with self.subTest(reduction=reduction, log_input=log_input,
+                                  full=full):
+                    self._agree(
+                        f"poisson {reduction} log={log_input} full={full}",
+                        lambda x, t, r=reduction, li=log_input, f=full: (
+                            tensorplay.nn.functional.poisson_nll_loss(
+                                x, t, li, f, eps=1e-8, reduction=r)),
+                        [rate, events], needs_grad=1)
+
+    def test_the_cosine_embedding_loss_agrees(self):
+        rng = np.random.default_rng(195)
+        first = rng.standard_normal((5, 6)).astype(np.float32)
+        second = rng.standard_normal((5, 6)).astype(np.float32)
+        target = self._sign_targets(rng, (5,))
+        for reduction in ("none", "mean", "sum"):
+            with self.subTest(reduction=reduction):
+                self._agree(
+                    f"cosine {reduction}",
+                    lambda a, b, t, r=reduction: (
+                        tensorplay.nn.functional.cosine_embedding_loss(
+                            a, b, t, 0.2, reduction=r)),
+                    [first, second, target], needs_grad=2)
+
+
 if __name__ == "__main__":
     unittest.main()

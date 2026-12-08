@@ -160,6 +160,7 @@ set(P10_SOURCES
     src/backend/composite/PadNdComposite.cpp
     src/backend/composite/ConvSlowComposite.cpp
     src/backend/composite/LossNLL.cpp
+    src/backend/composite/ExtraLoss.cpp
     src/backend/composite/Integration.cpp
     src/backend/composite/Itertools.cpp
     src/backend/composite/AffineGrid.cpp
