@@ -669,7 +669,7 @@ The Python test suite runs with pytest against an installed (or built in-place) 
 pytest test/
 ```
 
-The metrics suite adds about 184 tests across `test/test_metrics*.py` — stateful metrics, functional forms, curves and plots, AIGC, audio, retrieval, nominal, remote sensing, wrappers and lazy-loaded external-dependency metrics.
+The metrics suite adds about 184 tests across `test/metrics/test_metrics*.py` — stateful metrics, functional forms, curves and plots, AIGC, audio, retrieval, nominal, remote sensing, wrappers and lazy-loaded external-dependency metrics.
 
 CI builds the full wheel matrix (Python 3.11–3.13; CPU on Linux x86_64/aarch64, macOS arm64, and Windows x86_64; CUDA on Linux and Windows x86_64; ROCm on Linux x86_64) and validates every wheel on every pull request and push to `main`. macOS arm64 wheels ship the **MPS** backend, with dedicated Metal acceptance and benchmark workflows; the **ROCm** lane runs in the ROCm build container on the same release/nightly pipelines. See [.github/workflows/](.github/workflows/) (`pull`, `trunk`, `publish`, `nightly`, `lint`). Lint rules live under `[tool.ruff]` in `pyproject.toml`.
 

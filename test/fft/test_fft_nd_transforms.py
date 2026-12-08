@@ -251,7 +251,7 @@ expected = tp.zeros_like(x)
 expected[0, 0, 0] = x.numel()
 assert tp.allclose(g, expected, atol=1e-4, rtol=1e-5)
 """
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2]))
     subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=60)
 
 
