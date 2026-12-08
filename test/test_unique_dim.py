@@ -187,8 +187,10 @@ def test_unique_dim_understands_a_negative_axis():
 
 
 def test_unique_dim_rejects_an_out_of_range_axis():
-    with pytest.raises(RuntimeError):
+    with pytest.raises(IndexError, match=r"\[-2, 1\], but got 2"):
         tp.unique_dim(tp.zeros(2, 3), 2)
+    with pytest.raises(IndexError, match=r"\[-2, 1\], but got -3"):
+        tp.unique_dim(tp.zeros(2, 3), -3)
 
 
 def test_unique_dim_rejects_several_empty_axes():
@@ -212,8 +214,10 @@ def test_unique_dim_consecutive_requires_the_axis():
 
 
 def test_unique_dim_consecutive_rejects_an_out_of_range_axis():
-    with pytest.raises(RuntimeError):
+    with pytest.raises(IndexError, match=r"\[-2, 1\], but got 2"):
         tp.unique_dim_consecutive(tp.zeros(2, 3), 2)
+    with pytest.raises(IndexError, match=r"\[-2, 1\], but got 3"):
+        tp.unique_consecutive(tp.zeros(2, 3), dim=3)
 
 
 def test_unique_dim_consecutive_leaves_unused_outputs_undefined():

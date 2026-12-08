@@ -42,10 +42,11 @@ struct NoGradGuard {
 };
 
 inline int64_t wrap_dim(int64_t dim, int64_t ndim) {
+    const int64_t original = dim;
     if (dim < 0) dim += ndim;
     if (dim < 0 || dim >= ndim) {
-        TP_THROW(RuntimeError, "Dimension out of range (expected to be in range of [",
-                 -ndim, ", ", ndim - 1, "], but got ", dim - ndim, ")");
+        TP_THROW(IndexError, "Dimension out of range (expected to be in range of [",
+                 -ndim, ", ", ndim - 1, "], but got ", original, ")");
     }
     return dim;
 }
