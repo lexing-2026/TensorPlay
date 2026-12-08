@@ -62,12 +62,19 @@ def matrix_norm(A, ord="fro", dim=(-2, -1), keepdim=False):
 def norm(input, ord=None, dim=None, keepdim=False):
     """norm(input, ord=None, dim=None, keepdim=False) -> Tensor"""
     if dim is None:
-        if isinstance(ord, str):
-            if ord not in ("fro", "frob"):
-                raise ValueError(f"linalg.norm: invalid ord {ord!r}")
-            ord = 2
-        return vector_norm(input, ord=2 if ord is None else ord,
-                           dim=None, keepdim=keepdim)
+        if ord is None:
+            # With neither an order nor an axis the whole payload is treated
+            # as one vector, whatever its rank.
+            return vector_norm(input, 2, dim=None, keepdim=keepdim)
+        if input.dim() == 2:
+            return matrix_norm(input, ord, dim=(-2, -1), keepdim=keepdim)
+        if input.dim() == 1:
+            if isinstance(ord, str):
+                raise ValueError(
+                    "linalg.norm: a string ord requires a matrix input")
+            return vector_norm(input, ord, dim=None, keepdim=keepdim)
+        raise ValueError(
+            "linalg.norm: an order without an axis requires a 1-D or 2-D input")
     dims = _normalize_dims(dim, input.dim())
     if len(dims) == 1:
         if isinstance(ord, str):
