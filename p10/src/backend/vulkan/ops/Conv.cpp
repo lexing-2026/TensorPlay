@@ -248,14 +248,21 @@ Tensor conv2d_kernel(
     const Tensor& input_arg,
     const Tensor& weight_arg,
     const Tensor& bias_tensor,
-    const std::vector<int64_t>& stride,
-    const std::vector<int64_t>& padding,
-    const std::vector<int64_t>& dilation,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
+    const std::vector<int64_t>& dilation_arg,
     int64_t groups) {
   // The dispatcher passes an absent bias as an undefined tensor.
   const std::optional<Tensor> bias =
       bias_tensor.defined() ? std::optional<Tensor>(bias_tensor) : std::nullopt;
   validate_conv_input(input_arg);
+  // A shape parameter may arrive once for both axes or once per axis.
+  const std::vector<int64_t> stride =
+      expand_axis_pair(stride_arg, "conv2d stride");
+  const std::vector<int64_t> padding =
+      expand_axis_pair(padding_arg, "conv2d padding");
+  const std::vector<int64_t> dilation =
+      expand_axis_pair(dilation_arg, "conv2d dilation");
   validate_conv_args(stride, padding, dilation);
 
   TP_CHECK(input_arg.dim() == 4, "Vulkan conv2d requires a 4d input");
@@ -598,25 +605,29 @@ Tensor conv_transpose2d_kernel(
     const Tensor& input_arg,
     const Tensor& weight_arg,
     const Tensor& bias_tensor,
-    const std::vector<int64_t>& stride,
-    const std::vector<int64_t>& padding,
-    const std::vector<int64_t>& output_padding,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
+    const std::vector<int64_t>& output_padding_arg,
     int64_t groups,
-    const std::vector<int64_t>& dilation) {
+    const std::vector<int64_t>& dilation_arg) {
   // The dispatcher passes an absent bias as an undefined tensor.
   const std::optional<Tensor> bias =
       bias_tensor.defined() ? std::optional<Tensor>(bias_tensor) : std::nullopt;
   validate_conv_input(input_arg);
   const bool has_bias = bias.has_value() && bias->defined();
 
+  // A shape parameter may arrive once for both axes or once per axis.
+  const std::vector<int64_t> stride =
+      expand_axis_pair(stride_arg, "conv_transpose2d stride");
+  const std::vector<int64_t> padding =
+      expand_axis_pair(padding_arg, "conv_transpose2d padding");
+  const std::vector<int64_t> output_padding =
+      expand_axis_pair(output_padding_arg, "conv_transpose2d output padding");
+  const std::vector<int64_t> dilation =
+      expand_axis_pair(dilation_arg, "conv_transpose2d dilation");
 
   TP_CHECK(input_arg.dim() == 4, "Vulkan conv_transpose2d needs a 4d input");
   TP_CHECK(weight_arg.dim() == 4, "Vulkan conv_transpose2d needs a 4d weight");
-  TP_CHECK(
-      stride.size() == 2 && padding.size() == 2 &&
-          output_padding.size() == 2 && dilation.size() == 2,
-      "Vulkan conv_transpose2d expects 2d stride/padding/output_padding/"
-      "dilation");
   TP_CHECK(
       groups == 1,
       "Vulkan conv_transpose2d only supports groups == 1");

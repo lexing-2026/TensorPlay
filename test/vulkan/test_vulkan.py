@@ -20118,5 +20118,69 @@ class TestVulkanVectorStorage(unittest.TestCase):
             (image, affine, added, mean, var))
 
 
+class TestVulkanSpatialParameterForms(unittest.TestCase):
+    """A spatial parameter may name one value for both axes or one per axis.
+
+    The dispatcher hands a single value through as a one-element list, so the
+    kernels broaden it themselves; the module-level entry points have already
+    expanded it before dispatch and therefore never reach this path.
+    """
+
+    def test_a_single_value_covers_both_axes(self):
+        dispatcher = tensorplay.functional
+        rng = np.random.default_rng(5)
+        image = rng.random((2, 3, 9, 9)).astype(np.float32)
+        kernel = rng.random((4, 3, 3, 3)).astype(np.float32)
+        bias = (rng.random(4).astype(np.float32) - 0.5) / 2
+        spread = rng.random((3, 4, 2, 2)).astype(np.float32)
+
+        cases = (
+            ("conv2d",
+             lambda x, w, b, p: dispatcher.conv2d(
+                 x, w, b, stride=2, padding=p),
+             (image, kernel, bias)),
+            ("conv_transpose2d",
+             lambda x, w, p: dispatcher.conv_transpose2d(
+                 x, w, stride=2, padding=p, output_padding=1),
+             (image, spread)),
+            ("max_pool2d",
+             lambda x, p: dispatcher.max_pool2d(
+                 x, 2, stride=2, padding=p),
+             (image,)),
+            ("avg_pool2d",
+             lambda x, p: dispatcher.avg_pool2d(
+                 x, 2, stride=2, padding=p),
+             (image,)),
+        )
+        for label, call, args in cases:
+            with self.subTest(op=label):
+                host = call(
+                    *[tensorplay.from_numpy(a.copy()) for a in args], 1)
+                device = call(
+                    *[tensorplay.from_numpy(a.copy()).to("vulkan")
+                      for a in args], 1)
+                pair = call(
+                    *[tensorplay.from_numpy(a.copy()).to("vulkan")
+                      for a in args], (1, 1))
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.cpu().numpy(),
+                    rtol=1e-5, atol=1e-6,
+                    err_msg=f"{label} widened a single value differently")
+                np.testing.assert_array_equal(
+                    device.cpu().numpy(), pair.cpu().numpy(),
+                    err_msg=f"{label} answered differently for one value and "
+                    "a pair")
+
+        # An adaptive pool's output size is the same kind of parameter.
+        host = dispatcher.adaptive_avg_pool2d(
+            tensorplay.from_numpy(image.copy()), 3)
+        device = dispatcher.adaptive_avg_pool2d(
+            tensorplay.from_numpy(image.copy()).to("vulkan"), 3)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg="adaptive_avg_pool2d widened a single output size "
+            "differently")
+
+
 if __name__ == "__main__":
     unittest.main()

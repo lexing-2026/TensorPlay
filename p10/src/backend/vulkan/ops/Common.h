@@ -56,6 +56,23 @@ inline std::string buffer_shader_for_dtype(
 }
 
 /*
+ * A spatial shape parameter (stride, padding, dilation, kernel size) may be
+ * given once for both axes or once per axis.  Kernels work on the pair, so a
+ * single value is broadened to both axes and any other length is rejected.
+ */
+inline std::vector<int64_t> expand_axis_pair(
+    const std::vector<int64_t>& param,
+    const char* name) {
+  TP_CHECK(
+      param.size() == 1u || param.size() == 2u,
+      std::string(name) + " must have one value or one per axis");
+  if (param.size() == 1u) {
+    return std::vector<int64_t>{param[0u], param[0u]};
+  }
+  return param;
+}
+
+/*
  * Global invocation count for an elementwise linear dispatch.  The Float32
  * builds were authored to move a 16-byte vector (four elements) per
  * invocation, the Float16 ones a single word holding two lanes.  Rounding up

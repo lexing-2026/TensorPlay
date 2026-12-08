@@ -23,23 +23,23 @@ void validate_pool_input(const Tensor& input) {
 
 Tensor pool2d_impl(
     const Tensor& input_arg,
-    const std::vector<int64_t>& kernel_size,
-    const std::vector<int64_t>& stride,
-    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& kernel_size_arg,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
     bool ceil_mode) {
   validate_pool_input(input_arg);
 
-  // Empty strides default to the kernel size and empty padding to zero,
-  // matching the module-level entry points that normalize before dispatch.
+  // A shape parameter may arrive once for both axes or once per axis.  Empty
+  // strides default to the kernel size and empty padding to zero, matching the
+  // module-level entry points that normalize before dispatch.
+  const std::vector<int64_t> kernel_size =
+      expand_axis_pair(kernel_size_arg, "pooling kernel size");
   const std::vector<int64_t> resolved_stride =
-      stride.empty() ? kernel_size : stride;
+      stride_arg.empty() ? kernel_size
+                         : expand_axis_pair(stride_arg, "pooling stride");
   const std::vector<int64_t> resolved_padding =
-      padding.empty() ? std::vector<int64_t>(2, 0) : padding;
-
-  TP_CHECK(
-      kernel_size.size() == 2 && resolved_stride.size() == 2 &&
-          resolved_padding.size() == 2,
-      "Vulkan pooling expects 2d kernel, stride, and padding");
+      padding_arg.empty() ? std::vector<int64_t>(2, 0)
+                          : expand_axis_pair(padding_arg, "pooling padding");
 
   api::Context* const context = api::context();
 
@@ -129,24 +129,24 @@ Tensor pool2d_impl(
 
 Tensor avg_pool2d_kernel(
     const Tensor& input,
-    const std::vector<int64_t>& kernel_size,
-    const std::vector<int64_t>& stride,
-    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& kernel_size_arg,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
     bool ceil_mode,
     bool count_include_pad,
     std::optional<int64_t> divisor_override) {
   validate_pool_input(input);
 
-  // Empty strides default to the kernel size and empty padding to zero.
+  // A shape parameter may arrive once for both axes or once per axis.  Empty
+  // strides default to the kernel size and empty padding to zero.
+  const std::vector<int64_t> kernel_size =
+      expand_axis_pair(kernel_size_arg, "pooling kernel size");
   const std::vector<int64_t> resolved_stride =
-      stride.empty() ? kernel_size : stride;
+      stride_arg.empty() ? kernel_size
+                         : expand_axis_pair(stride_arg, "pooling stride");
   const std::vector<int64_t> resolved_padding =
-      padding.empty() ? std::vector<int64_t>(2, 0) : padding;
-
-  TP_CHECK(
-      kernel_size.size() == 2 && resolved_stride.size() == 2 &&
-          resolved_padding.size() == 2,
-      "Vulkan pooling expects 2d kernel, stride, and padding");
+      padding_arg.empty() ? std::vector<int64_t>(2, 0)
+                          : expand_axis_pair(padding_arg, "pooling padding");
 
   api::Context* const context = api::context();
 
@@ -230,9 +230,10 @@ Tensor max_pool2d_kernel(
     const std::vector<int64_t>& padding,
     const std::vector<int64_t>& dilation,
     bool ceil_mode) {
+  const std::vector<int64_t> resolved_dilation =
+      expand_axis_pair(dilation, "max_pool2d dilation");
   TP_CHECK(
-      dilation.size() == 2 &&
-          dilation[0] == 1 && dilation[1] == 1,
+      resolved_dilation[0] == 1 && resolved_dilation[1] == 1,
       "Vulkan max_pool2d does not support dilation yet");
   return pool2d_impl(input, kernel_size, stride, padding, ceil_mode);
 }
@@ -240,28 +241,31 @@ Tensor max_pool2d_kernel(
 Tensor max_pool2d_backward_kernel(
     const Tensor& grad_output,
     const Tensor& input,
-    const std::vector<int64_t>& kernel_size,
-    const std::vector<int64_t>& stride,
-    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& kernel_size_arg,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
     const std::vector<int64_t>& dilation,
     bool ceil_mode) {
+  const std::vector<int64_t> resolved_dilation =
+      expand_axis_pair(dilation, "max_pool2d_backward dilation");
   TP_CHECK(
-      dilation.size() == 2 && dilation[0] == 1 && dilation[1] == 1,
+      resolved_dilation[0] == 1 && resolved_dilation[1] == 1,
       "Vulkan max_pool2d_backward does not support dilation yet");
   validate_pool_input(input);
   TP_CHECK(
       grad_output.dim() == 4,
       "Vulkan max_pool2d_backward requires a 4d grad_output");
 
+  // A shape parameter may arrive once for both axes or once per axis.  Empty
+  // strides default to the kernel size and empty padding to zero.
+  const std::vector<int64_t> kernel_size =
+      expand_axis_pair(kernel_size_arg, "pooling kernel size");
   const std::vector<int64_t> resolved_stride =
-      stride.empty() ? kernel_size : stride;
+      stride_arg.empty() ? kernel_size
+                         : expand_axis_pair(stride_arg, "pooling stride");
   const std::vector<int64_t> resolved_padding =
-      padding.empty() ? std::vector<int64_t>(2, 0) : padding;
-
-  TP_CHECK(
-      kernel_size.size() == 2 && resolved_stride.size() == 2 &&
-          resolved_padding.size() == 2,
-      "Vulkan max_pool2d_backward expects 2d kernel, stride, and padding");
+      padding_arg.empty() ? std::vector<int64_t>(2, 0)
+                          : expand_axis_pair(padding_arg, "pooling padding");
 
   api::Context* const context = api::context();
 
@@ -324,9 +328,9 @@ Tensor max_pool2d_backward_kernel(
 Tensor avg_pool2d_backward_kernel(
     const Tensor& grad_output,
     const Tensor& input,
-    const std::vector<int64_t>& kernel_size,
-    const std::vector<int64_t>& stride,
-    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& kernel_size_arg,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
     bool ceil_mode,
     bool count_include_pad,
     std::optional<int64_t> divisor_override) {
@@ -336,15 +340,16 @@ Tensor avg_pool2d_backward_kernel(
       grad_output.dim() == 4,
       "Vulkan avg_pool2d_backward requires a 4d grad_output");
 
+  // A shape parameter may arrive once for both axes or once per axis.  Empty
+  // strides default to the kernel size and empty padding to zero.
+  const std::vector<int64_t> kernel_size =
+      expand_axis_pair(kernel_size_arg, "pooling kernel size");
   const std::vector<int64_t> resolved_stride =
-      stride.empty() ? kernel_size : stride;
+      stride_arg.empty() ? kernel_size
+                         : expand_axis_pair(stride_arg, "pooling stride");
   const std::vector<int64_t> resolved_padding =
-      padding.empty() ? std::vector<int64_t>(2, 0) : padding;
-
-  TP_CHECK(
-      kernel_size.size() == 2 && resolved_stride.size() == 2 &&
-          resolved_padding.size() == 2,
-      "Vulkan avg_pool2d_backward expects 2d kernel, stride, and padding");
+      padding_arg.empty() ? std::vector<int64_t>(2, 0)
+                          : expand_axis_pair(padding_arg, "pooling padding");
 
   api::Context* const context = api::context();
 
@@ -411,12 +416,12 @@ Tensor avg_pool2d_backward_kernel(
 
 Tensor adaptive_avg_pool2d_kernel(
     const Tensor& input,
-    const std::vector<int64_t>& output_size) {
+    const std::vector<int64_t>& output_size_arg) {
   validate_pool_input(input);
 
-  TP_CHECK(
-      output_size.size() == 2,
-      "Vulkan adaptive_avg_pool2d expects a 2d output size");
+  // The output size may arrive once for both axes or once per axis.
+  const std::vector<int64_t> output_size =
+      expand_axis_pair(output_size_arg, "adaptive_avg_pool2d output size");
 
   api::Context* const context = api::context();
 
