@@ -219,6 +219,15 @@ def maybe_normalize(arg: object, parm: inspect.Parameter) -> object:  # codespel
 # ### Return value helpers ###
 
 
+def _rebuild_sequence(result: object, values: object) -> object:
+    """Rebuild a tuple-like result, preserving named fields when present."""
+    items = tuple(values)
+    make = getattr(type(result), "_make", None)
+    if make is not None:
+        return make(items)
+    return type(result)(items)
+
+
 def maybe_copy_to(
     out: ndarray | None, result: object, promote_scalar_result: bool = False
 ) -> object:
@@ -238,8 +247,9 @@ def maybe_copy_to(
         out.tensor.copy_(result)
         return out
     elif isinstance(result, (tuple, list)):
-        return type(result)(
-            maybe_copy_to(o, r, promote_scalar_result) for o, r in zip(out, result)
+        return _rebuild_sequence(
+            result, (maybe_copy_to(o, r, promote_scalar_result)
+                     for o, r in zip(out, result))
         )
     else:
         raise AssertionError  # We should never hit this path
@@ -251,7 +261,7 @@ def wrap_tensors(result: object) -> object:
     if isinstance(result, tensorplay.Tensor):
         return ndarray(result)
     elif isinstance(result, (tuple, list)):
-        result = type(result)(wrap_tensors(x) for x in result)
+        result = _rebuild_sequence(result, (wrap_tensors(x) for x in result))
     return result
 
 
