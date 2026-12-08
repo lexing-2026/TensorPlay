@@ -18,6 +18,7 @@ layout(set = 0, binding = 2) uniform PRECISION restrict Block {
   ivec2 kernel;
   ivec2 stride;
   ivec2 padding;
+  ivec2 dilation;
   int c_depth; // ceil(C / 4)
   int count_include_pad; // divisor: full window area vs in-bounds count
   float divisor_override; // 0 keeps the computed divisor
@@ -54,7 +55,7 @@ void main() {
 
   for (int ky = 0; ky < uBlock.kernel.y; ++ky) {
     for (int kx = 0; kx < uBlock.kernel.x; ++kx) {
-      const ivec2 in_pos = start + ivec2(kx, ky);
+      const ivec2 in_pos = start + ivec2(kx, ky) * uBlock.dilation;
       const bool inside = all(greaterThanEqual(in_pos, ivec2(0))) &&
           in_pos.x < uBlock.in_sizes.x &&
           in_pos.y < uBlock.in_sizes.y;

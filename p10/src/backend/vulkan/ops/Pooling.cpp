@@ -26,6 +26,7 @@ Tensor pool2d_impl(
     const std::vector<int64_t>& kernel_size_arg,
     const std::vector<int64_t>& stride_arg,
     const std::vector<int64_t>& padding_arg,
+    const std::vector<int64_t>& dilation_arg,
     bool ceil_mode) {
   validate_pool_input(input_arg);
 
@@ -40,6 +41,9 @@ Tensor pool2d_impl(
   const std::vector<int64_t> resolved_padding =
       padding_arg.empty() ? std::vector<int64_t>(2, 0)
                           : expand_axis_pair(padding_arg, "pooling padding");
+  const std::vector<int64_t> resolved_dilation =
+      dilation_arg.empty() ? std::vector<int64_t>(2, 1)
+                           : expand_axis_pair(dilation_arg, "pooling dilation");
 
   api::Context* const context = api::context();
 
@@ -54,12 +58,19 @@ Tensor pool2d_impl(
     return (a + b - 1) / b;
   };
 
+  // Spaced-out taps widen the window without widening the kernel, so the
+  // swept extent is the last tap position, not the tap count.
+  const int64_t span_h =
+      resolved_dilation[1] * (kernel_size[1] - 1) + 1;
+  const int64_t span_w =
+      resolved_dilation[0] * (kernel_size[0] - 1) + 1;
+
   const int64_t OH = ceil_mode
-      ? div_ceil(H + 2 * resolved_padding[1] - kernel_size[1], resolved_stride[1]) + 1
-      : (H + 2 * resolved_padding[1] - kernel_size[1]) / resolved_stride[1] + 1;
+      ? div_ceil(H + 2 * resolved_padding[1] - span_h, resolved_stride[1]) + 1
+      : (H + 2 * resolved_padding[1] - span_h) / resolved_stride[1] + 1;
   const int64_t OW = ceil_mode
-      ? div_ceil(W + 2 * resolved_padding[0] - kernel_size[0], resolved_stride[0]) + 1
-      : (W + 2 * resolved_padding[0] - kernel_size[0]) / resolved_stride[0] + 1;
+      ? div_ceil(W + 2 * resolved_padding[0] - span_w, resolved_stride[0]) + 1
+      : (W + 2 * resolved_padding[0] - span_w) / resolved_stride[0] + 1;
 
   TP_CHECK(OH > 0 && OW > 0, "Vulkan pooling: computed output size is empty");
 
@@ -79,6 +90,7 @@ Tensor pool2d_impl(
     ivec2 kernel;
     ivec2 stride;
     ivec2 padding;
+    ivec2 dilation;
     int c_depth;
     int count_include_pad;
     float divisor_override;
@@ -94,6 +106,9 @@ Tensor pool2d_impl(
       ivec2(
           static_cast<int32_t>(resolved_padding[0]),
           static_cast<int32_t>(resolved_padding[1])),
+      ivec2(
+          static_cast<int32_t>(resolved_dilation[0]),
+          static_cast<int32_t>(resolved_dilation[1])),
       c_depth_of(v_input.sizes()),
       1,
       0.0f,
@@ -186,6 +201,7 @@ Tensor avg_pool2d_kernel(
     ivec2 kernel;
     ivec2 stride;
     ivec2 padding;
+    ivec2 dilation;
     int c_depth;
     int count_include_pad;
     float divisor_override;
@@ -201,6 +217,8 @@ Tensor avg_pool2d_kernel(
       ivec2(
           static_cast<int32_t>(resolved_padding[0]),
           static_cast<int32_t>(resolved_padding[1])),
+      // The average window has no spaced-out taps.
+      ivec2(1, 1),
       c_depth_of(v_input.sizes()),
       count_include_pad ? 1 : 0,
       static_cast<float>(
@@ -232,10 +250,8 @@ Tensor max_pool2d_kernel(
     bool ceil_mode) {
   const std::vector<int64_t> resolved_dilation =
       expand_axis_pair(dilation, "max_pool2d dilation");
-  TP_CHECK(
-      resolved_dilation[0] == 1 && resolved_dilation[1] == 1,
-      "Vulkan max_pool2d does not support dilation yet");
-  return pool2d_impl(input, kernel_size, stride, padding, ceil_mode);
+  return pool2d_impl(
+      input, kernel_size, stride, padding, resolved_dilation, ceil_mode);
 }
 
 Tensor max_pool2d_backward_kernel(

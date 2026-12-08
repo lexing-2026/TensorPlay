@@ -494,9 +494,6 @@ Tensor conv2d_kernel(
     // Regular grouped (single group) path with tap-packed weights.
     TP_CHECK(
         groups == 1, "Vulkan conv2d: only groups == 1 or depthwise supported");
-    TP_CHECK(
-        dilation[0] == 1 && dilation[1] == 1,
-        "Vulkan conv2d: the regular path does not support dilation yet");
 
     const int64_t O = weight_arg.size(0);
     const int64_t O4 = api::utils::align_up(O, 4u) / 4;

@@ -20202,5 +20202,33 @@ class TestVulkanQuantizedTensorQuery(unittest.TestCase):
         self.assertFalse(tensorplay.is_quantized(plain))
 
 
+class TestVulkanSpacedWindowTaps(unittest.TestCase):
+    """A spaced-out tap widens the window without widening the kernel."""
+
+    def _agree(self, label, call, operands):
+        host = call(*[tensorplay.from_numpy(a.copy()) for a in operands])
+        device = call(
+            *[tensorplay.from_numpy(a.copy()).to("vulkan") for a in operands])
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg=f"{label} swept a different window")
+
+    def test_spaced_taps_widen_the_window(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(12)
+        image = rng.random((2, 3, 12, 12)).astype(np.float32)
+        weight = rng.random((4, 3, 3, 3)).astype(np.float32)
+
+        self._agree(
+            "conv2d dilated",
+            lambda x, w: nnF.conv2d(x, w, padding=2, dilation=2),
+            (image, weight))
+        self._agree(
+            "max_pool2d dilated",
+            lambda x: nnF.max_pool2d(
+                x, 3, stride=2, padding=1, dilation=2),
+            (image,))
+
+
 if __name__ == "__main__":
     unittest.main()
