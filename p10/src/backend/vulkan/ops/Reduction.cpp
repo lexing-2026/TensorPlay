@@ -176,8 +176,12 @@ void reduce_axis_buffer_pass(
       std::string(var_mode ? "var_axis_buffer" : "sum_axis_buffer") +
       (is_half ? "_half" : "");
   // A half payload stores two reduced lanes per word, so the row grid becomes a
-  // word grid and every invocation owns the word it writes.
+  // word grid and every workgroup owns one word.  A workgroup walks its row
+  // with all of its lanes, so the launch carries one workgroup per grid cell;
+  // the dispatch call takes the invocation count and divides it by the local
+  // size to obtain the workgroup count.
   const int64_t grid_rows = is_half ? (rows + 1) / 2 : rows;
+  constexpr uint32_t kLanes = 256u;
   const struct ReduceAxisBufferBlock final {
     int32_t axis_size;
     int32_t inner;
@@ -199,8 +203,8 @@ void reduce_axis_buffer_pass(
   context->submit_compute_job(
       VK_KERNEL_FROM_STR(shader.c_str()),
       pipeline_barrier,
-      {static_cast<uint32_t>(grid_rows), 1u, 1u},
-      {256u, 1u, 1u},
+      {static_cast<uint32_t>(grid_rows) * kLanes, 1u, 1u},
+      {kLanes, 1u, 1u},
       VK_NULL_HANDLE,
       output.buffer(
           pipeline_barrier,
@@ -261,8 +265,10 @@ Tensor reduce_one_axis(
     // A reduce that collapses the whole payload into one row would hand every
     // element to a single thread, so split it into fixed tiles, sum each tile,
     // and add the tile results in a second pass.  Variance keeps its raw
-    // moments inside the row walk and stays on the single pass.
-    constexpr int64_t kTileElements = 256;
+    // moments inside the row walk and stays on the single pass.  The tile is
+    // sized so each of the workgroup's lanes walks several elements and the
+    // barrier-reduction cost is paid once per tile rather than once per word.
+    constexpr int64_t kTileElements = 1024;
     if (!var_mode && rows == 1 && axis_size > kTileElements) {
       const int64_t tiles =
           (axis_size + kTileElements - 1) / kTileElements;
@@ -489,15 +495,19 @@ void linear_reduce_pass(
   api::UniformParamsBuffer params(context, block);
   api::PipelineBarrier pipeline_barrier{};
   // A half payload stores two reduced lanes per word, so the row grid becomes a
-  // word grid and every invocation owns the word it writes.
+  // word grid and every workgroup owns one word.  A workgroup walks its row
+  // with all of its lanes, so the launch carries one workgroup per grid cell;
+  // the dispatch call takes the invocation count and divides it by the local
+  // size to obtain the workgroup count.
   const int64_t grid_rows = output.dtype() == DType::Float16
       ? (rows + 1) / 2
       : rows;
+  constexpr uint32_t kLanes = 256u;
   context->submit_compute_job(
       VK_KERNEL_FROM_STR(shader),
       pipeline_barrier,
-      {static_cast<uint32_t>(grid_rows), 1u, 1u},
-      {256u, 1u, 1u},
+      {static_cast<uint32_t>(grid_rows) * kLanes, 1u, 1u},
+      {kLanes, 1u, 1u},
       VK_NULL_HANDLE,
       output.buffer(
           pipeline_barrier,
@@ -559,11 +569,14 @@ Tensor extremum_one_axis(
     }
     const int64_t rows = input.numel() / axis_size;
 
-    // A row per invocation is already parallel when the reduce leaves many
+    // A row per workgroup is already parallel when the reduce leaves many
     // rows behind.  One that collapses the whole payload into a single row
-    // would hand every element to one thread, so split it into fixed tiles,
-    // reduce each tile in place, and reduce the tile results afterwards.
-    constexpr int64_t kTileElements = 256;
+    // would hand every element to a single workgroup, so split it into fixed
+    // tiles, reduce each tile in place, and reduce the tile results afterwards.
+    // The tile is sized so each lane of the workgroup walks several elements
+    // and the barrier-reduction cost is paid once per tile rather than once per
+    // element.
+    constexpr int64_t kTileElements = 1024;
     if (rows == 1 && axis_size > kTileElements) {
       const int64_t tiles =
           (axis_size + kTileElements - 1) / kTileElements;
@@ -839,11 +852,13 @@ Tensor wide_total_one_axis(
       kind == TotalKind::kSum ? "reduce_sum_buffer_i64"
                               : "reduce_prod_buffer_i64";
 
-  // A row per invocation is already parallel while many rows are left behind.
+  // A row per workgroup is already parallel while many rows are left behind.
   // One that folds the whole payload into a single row would hand every
-  // element to one thread, so split the axis into fixed tiles, fold each tile,
-  // and fold the tile results afterwards.
-  constexpr int64_t kTileElements = 256;
+  // element to a single workgroup, so split the axis into fixed tiles, fold
+  // each tile, and fold the tile results afterwards.  The tile is sized so each
+  // lane of the workgroup walks several elements and the barrier-reduction cost
+  // is paid once per tile rather than once per element.
+  constexpr int64_t kTileElements = 1024;
   if (rows == 1 && axis_size > kTileElements) {
     const int64_t tiles = (axis_size + kTileElements - 1) / kTileElements;
     api::vTensor v_tiles{
@@ -924,6 +939,85 @@ Tensor arg_one_axis(
       inner *= input.size(d);
     }
     const int64_t rows = input.numel() / axis_size;
+    const bool is_half = input.dtype() == DType::Float16;
+    // A single row would hand the whole payload to one workgroup, so split it
+    // into fixed tiles and name the winner of each tile first; a second pass
+    // folds the tile winners into the global position.
+    constexpr int64_t kTileElements = 1024;
+    if (rows == 1 && axis_size > kTileElements) {
+      const int64_t tiles =
+          (axis_size + kTileElements - 1) / kTileElements;
+      api::vTensor v_tiles{
+          context,
+          std::vector<int64_t>{tiles},
+          DType::Int64,
+          api::StorageType::BUFFER,
+          api::GPUMemoryLayout::TENSOR_WIDTH_PACKED};
+      // Each tile emits its winner's value bits and position together, so the
+      // combine pass can compare values and still recover the global position.
+      const struct ArgTileBlock final {
+        int32_t axis_size;
+        int32_t inner;
+        int32_t tiles;
+        int32_t greater;
+        int32_t total;
+      } tile_block{
+          static_cast<int32_t>(kTileElements),
+          1,
+          static_cast<int32_t>(tiles),
+          greater ? 1 : 0,
+          static_cast<int32_t>(input.numel()),
+      };
+      api::UniformParamsBuffer tile_params(context, tile_block);
+      api::PipelineBarrier tile_barrier{};
+      const std::string tile_shader =
+          std::string(greater ? "reduce_argmax_tile_buffer"
+                              : "reduce_argmin_tile_buffer") +
+          (is_half ? "_half" : "");
+      context->submit_compute_job(
+          VK_KERNEL_FROM_STR(tile_shader.c_str()), tile_barrier,
+          {static_cast<uint32_t>(tiles) * 256u, 1u, 1u}, {256u, 1u, 1u},
+          VK_NULL_HANDLE,
+          v_tiles.buffer(
+              tile_barrier,
+              api::PipelineStage::COMPUTE,
+              api::MemoryAccessType::WRITE),
+          v_input.buffer(
+              tile_barrier, api::PipelineStage::COMPUTE,
+              api::MemoryAccessType::READ),
+          tile_params.buffer());
+
+      api::vTensor v_output{
+          context, out_sizes, DType::Int32, api::StorageType::BUFFER,
+          api::GPUMemoryLayout::TENSOR_WIDTH_PACKED};
+      const struct ArgCombineBlock final {
+        int32_t axis_size;
+        int32_t tile_size;
+        int32_t rows;
+        int32_t greater;
+      } combine_block{
+          static_cast<int32_t>(tiles),
+          static_cast<int32_t>(kTileElements),
+          1,
+          greater ? 1 : 0,
+      };
+      api::UniformParamsBuffer combine_params(context, combine_block);
+      api::PipelineBarrier combine_barrier{};
+      context->submit_compute_job(
+          VK_KERNEL_FROM_STR(greater ? "reduce_argmax_combine_buffer"
+                                     : "reduce_argmin_combine_buffer"),
+          combine_barrier, {256u, 1u, 1u}, {256u, 1u, 1u}, VK_NULL_HANDLE,
+          v_output.buffer(
+              combine_barrier,
+              api::PipelineStage::COMPUTE,
+              api::MemoryAccessType::WRITE),
+          v_tiles.buffer(
+              combine_barrier, api::PipelineStage::COMPUTE,
+              api::MemoryAccessType::READ),
+          combine_params.buffer());
+      return release_reduced_output(context, v_output);
+    }
+
     api::vTensor v_output{
         context, out_sizes, DType::Int32, api::StorageType::BUFFER,
         api::GPUMemoryLayout::TENSOR_WIDTH_PACKED};
@@ -939,18 +1033,14 @@ Tensor arg_one_axis(
     api::UniformParamsBuffer params(context, block);
     api::PipelineBarrier pipeline_barrier{};
     // The winning position is an integer, so the output keeps a 32-bit element
-    // per row and only the payload is read as half lanes.
-    const bool is_half = input.dtype() == DType::Float16;
+    // per row and only the payload is read as half lanes.  Both builds are
+    // workgroup-cooperative, so the launch carries one workgroup per row and
+    // the dispatch call divides the invocation count by the local size.
     const std::string buffer_shader =
         std::string(greater ? "reduce_argmax_buffer" : "reduce_argmin_buffer") +
         (is_half ? "_half" : "");
-    // A half payload keeps one invocation per row along the x axis; the float
-    // builds are workgroup-cooperative, so the row rides on the y axis and x
-    // carries the 256 lanes that stride along it.
-    api::utils::uvec3 dispatch_grid{static_cast<uint32_t>(rows), 1u, 1u};
-    if (!is_half) {
-      dispatch_grid = api::utils::uvec3{1u, static_cast<uint32_t>(rows), 1u};
-    }
+    const api::utils::uvec3 dispatch_grid{
+        static_cast<uint32_t>(rows) * 256u, 1u, 1u};
     context->submit_compute_job(
         VK_KERNEL_FROM_STR(buffer_shader.c_str()),
         pipeline_barrier,

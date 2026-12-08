@@ -10,10 +10,20 @@ layout(std430) buffer;
 
 /*
  * Single-axis extremum reduction over a half-precision linear payload.  Two
- * adjacent elements share one 32-bit word, so an invocation owns one whole
- * output word and reduces the two sort rows that land in it together; the
- * store then needs no read-modify-write and no two invocations can race on a
- * lane.
+ * adjacent rows share one 32-bit word, so a workgroup owns one output word:
+ * its lower 128 lanes walk the first sort row and its upper 128 lanes the
+ * second, and each half folds its lane winners through a shared-memory tree of
+ * its own.  The two answers then leave together in the one word the reduced
+ * layout allots them, which keeps every output write free of
+ * read-modify-write.
+ *
+ * Rows are addressed by element, exactly as the float builds do; `inner`,
+ * `axis_size` and `total` all count elements, not words.  Shapes whose reduced
+ * axis is contiguous therefore read consecutive words, and every lane carries
+ * part of its row instead of one lane carrying all of it.  `total` bounds the
+ * walk so a tile grid that does not divide the payload evenly cannot read past
+ * the last element.  A tail row that repeats the final row is walked anyway;
+ * no reader reaches its answer.
  *
  * Comparisons are strict, keeping the first occurrence when several elements
  * tie.  A lane that is not a number wins the row and nothing displaces it
@@ -40,37 +50,28 @@ uBlock;
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
-float row_extremum(const in int row) {
-  const int outer = row / uBlock.inner;
-  const int inner_pos = row - outer * uBlock.inner;
-  const int base = outer * (uBlock.axis_size * uBlock.inner);
-  // A row grid that tiles the payload in fixed chunks can end past its last
-  // element, so the walk stops at the element count instead of at the tile
-  // size.
-  const int count = min(uBlock.axis_size, uBlock.total - base);
+const int kLanes = 256;
+const int kRowLanes = 128;
+shared float s_win[kLanes];
 
-  vec2 pair = unpackHalf2x16(uInput.data[(base + inner_pos) >> 1]);
-  float best = ((base + inner_pos) & 1) == 0 ? pair.x : pair.y;
-  for (int index = 1; index < count; ++index) {
-    const int e = base + index * uBlock.inner + inner_pos;
-    pair = unpackHalf2x16(uInput.data[e >> 1]);
-    const float value = (e & 1) == 0 ? pair.x : pair.y;
-    // clang-format off
-    $if GREATER == 1:
-      if (!isnan(best) && (isnan(value) || value > best)) {
-        best = value;
-      }
-    $else:
-      if (!isnan(best) && (isnan(value) || value < best)) {
-        best = value;
-      }
-    // clang-format on
-  }
-  return best;
+float element_at(const in int index) {
+  const vec2 pair = unpackHalf2x16(uInput.data[index >> 1]);
+  return (index & 1) == 0 ? pair.x : pair.y;
+}
+
+// True when `candidate` should replace `held`.  A not-a-number candidate wins
+// outright; the caller keeps the fold from leaving a not-a-number behind.
+bool displaces(const float candidate, const float held) {
+  // clang-format off
+  $if GREATER == 1:
+    return isnan(candidate) || candidate > held;
+  $else:
+    return isnan(candidate) || candidate < held;
+  // clang-format on
 }
 
 void main() {
-  const int word = int(gl_GlobalInvocationID.x);
+  const int word = int(gl_WorkGroupID.x);
   const int first = 2 * word;
   if (first >= uBlock.rows) {
     return;
@@ -78,6 +79,49 @@ void main() {
   // An odd row count repeats the final row in the tail lane; the reduced
   // extent stops before it, so nothing reads it.
   const int second = min(first + 1, uBlock.rows - 1);
-  uOutput.data[word] =
-      packHalf2x16(vec2(row_extremum(first), row_extremum(second)));
+
+  // The lower half of the workgroup owns the first row of the pair and the
+  // upper half the second, so each row still has 128 lanes walking its axis.
+  const int tid = int(gl_LocalInvocationIndex);
+  const int row = (tid < kRowLanes) ? first : second;
+  const int lane = tid & (kRowLanes - 1);
+
+  const int outer = row / uBlock.inner;
+  const int inner_pos = row - outer * uBlock.inner;
+  const int base = outer * (uBlock.axis_size * uBlock.inner);
+  const int count = min(uBlock.axis_size, uBlock.total - base);
+
+  // Both ends of the range are absorbing, so every lane may start from the
+  // same end without asking which positions it will visit.
+  // clang-format off
+  $if GREATER == 1:
+    float best = uintBitsToFloat(0xFF800000u);
+  $else:
+    float best = uintBitsToFloat(0x7F800000u);
+  // clang-format on
+  for (int i = lane; i < count; i += kRowLanes) {
+    const float value = element_at(base + i * uBlock.inner + inner_pos);
+    if (!isnan(best) && displaces(value, best)) {
+      best = value;
+    }
+  }
+
+  s_win[tid] = best;
+  barrier();
+
+  // Both halves reduce at once, each over its own 128 lanes.
+  for (int stride = kRowLanes / 2; stride > 0; stride >>= 1) {
+    if (lane < stride) {
+      const float other = s_win[tid + stride];
+      if (!isnan(s_win[tid]) && displaces(other, s_win[tid])) {
+        s_win[tid] = other;
+      }
+    }
+    barrier();
+  }
+
+  if (tid == 0) {
+    uOutput.data[word] =
+        packHalf2x16(vec2(s_win[0], s_win[kRowLanes]));
+  }
 }

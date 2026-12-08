@@ -57,9 +57,9 @@ bool takes_row(const in float value, const in int index, const in float best,
 }
 
 void main() {
-  // The workgroup, not the invocation, names the row: the x axis carries the
-  // 256 lanes that stride along it, and the row index rides the y axis.
-  const int row = int(gl_WorkGroupID.y);
+  // The workgroup, not the invocation, names the row: all 256 lanes stride
+  // along the axis of the row the workgroup id carries.
+  const int row = int(gl_WorkGroupID.x);
   const int tid = int(gl_LocalInvocationIndex);
   if (row >= uBlock.rows) {
     return;

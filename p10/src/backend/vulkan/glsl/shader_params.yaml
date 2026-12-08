@@ -2333,6 +2333,33 @@ reduce_argminmax_buffer_half:
     GREATER: 1
   - NAME: reduce_argmin_buffer_half
     GREATER: 0
+# Two-pass fold for a linear payload that collapses into one row: the tile pass
+# names each tile's winner and the combine pass picks among those winners.
+reduce_argminmax_tile_buffer:
+  parameter_names_with_default_values:
+    GREATER: 1
+    HALF: 0
+  shader_variants:
+  - NAME: reduce_argmax_tile_buffer
+    GREATER: 1
+    HALF: 0
+  - NAME: reduce_argmin_tile_buffer
+    GREATER: 0
+    HALF: 0
+  - NAME: reduce_argmax_tile_buffer_half
+    GREATER: 1
+    HALF: 1
+  - NAME: reduce_argmin_tile_buffer_half
+    GREATER: 0
+    HALF: 1
+reduce_argminmax_combine_buffer:
+  parameter_names_with_default_values:
+    GREATER: 1
+  shader_variants:
+  - NAME: reduce_argmax_combine_buffer
+    GREATER: 1
+  - NAME: reduce_argmin_combine_buffer
+    GREATER: 0
 softmax_buffer:
   parameter_names_with_default_values:
     LOG_MODE: 0
