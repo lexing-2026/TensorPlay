@@ -20230,5 +20230,43 @@ class TestVulkanSpacedWindowTaps(unittest.TestCase):
             (image,))
 
 
+class TestVulkanResamplingFactors(unittest.TestCase):
+    """Resampling geometry follows the shape the caller actually asked for.
+
+    An output size alone is mapped through the extent ratio, while a scale
+    factor names the step directly and is inverted by the kernel, so the two
+    forms disagree for a fractional factor and both must land where the host
+    puts them.
+    """
+
+    def _agree(self, label, call, operands):
+        host = call(*[tensorplay.from_numpy(a.copy()) for a in operands])
+        device = call(
+            *[tensorplay.from_numpy(a.copy()).to("vulkan") for a in operands])
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg=f"{label} sampled a different lattice")
+
+    def test_a_scale_factor_sets_the_sampling_step(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(11)
+        image = rng.random((2, 3, 8, 10)).astype(np.float32)
+        for factor in (2, 3, 1.5):
+            for mode in ("nearest", "bilinear"):
+                with self.subTest(factor=factor, mode=mode):
+                    self._agree(
+                        f"{mode} x{factor}",
+                        lambda x, f=factor, m=mode: nnF.interpolate(
+                            x, scale_factor=f, mode=m),
+                        (image,))
+        # Corner alignment spans the first and last input position, so the
+        # factor form only enters through the extents it produces.
+        self._agree(
+            "bilinear x2 corner-aligned",
+            lambda x: nnF.interpolate(
+                x, scale_factor=2, mode="bilinear", align_corners=True),
+            (image,))
+
+
 if __name__ == "__main__":
     unittest.main()

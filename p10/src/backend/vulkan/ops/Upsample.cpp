@@ -12,15 +12,35 @@ namespace ops {
 
 namespace {
 
-void validate_float_4d(const Tensor& t, const char* name) {
+void validate_resample_operand(const Tensor& t, const char* name) {
   TP_CHECK(
       t.dtype() == DType::Float32,
       std::string("Vulkan ") + name + " supports Float32 tensors only");
   TP_CHECK(
       t.dim() == 4, std::string("Vulkan ") + name + " requires a 4d tensor");
-  TP_CHECK(
-      t.dim() >= 1 && t.dim() <= 4,
-      std::string("Vulkan ") + name + " supports 1d to 4d tensors");
+}
+
+/*
+ * Sampling step from an output position to the matching input position.  An
+ * explicit factor is given as output-per-input and is inverted here; without
+ * one the extents themselves give the step.  A corner-aligned output spans
+ * the first and last input positions, so its step is the ratio of the two
+ * spans instead and an output of one position has no step at all.
+ */
+double sampling_step(
+    int64_t in_len,
+    int64_t out_len,
+    std::optional<double> scale,
+    bool align_corners) {
+  if (align_corners) {
+    return out_len > 1
+        ? static_cast<double>(in_len - 1) / static_cast<double>(out_len - 1)
+        : 0.0;
+  }
+  if (scale.has_value() && scale.value() > 0.) {
+    return 1.0 / scale.value();
+  }
+  return static_cast<double>(in_len) / static_cast<double>(out_len);
 }
 
 struct Nearest2DBlock final {
@@ -48,18 +68,18 @@ Tensor upsample_nearest2d_kernel(
     const std::vector<int64_t>& output_size,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  validate_float_4d(self, "upsample_nearest2d");
-  TP_CHECK(
-      output_size.size() == 2,
-      "Vulkan upsample_nearest2d expects a 2d output size");
+  validate_resample_operand(self, "upsample_nearest2d");
+  const std::vector<int64_t> out_size =
+      expand_axis_pair(output_size, "upsample_nearest2d output size");
 
   api::Context* const context = api::context();
 
   api::vTensor v_input = convert(self);
 
   // The output size list is (H, W), matching the CPU convention.
-  const int64_t OH = output_size[0];
-  const int64_t OW = output_size[1];
+  const int64_t OH = out_size[0];
+  const int64_t OW = out_size[1];
+  TP_CHECK(OH > 0 && OW > 0, "Vulkan upsample_nearest2d: empty output");
 
   api::vTensor v_output{context, {self.size(0), self.size(1), OH, OW},
                         self.dtype()};
@@ -68,11 +88,9 @@ Tensor upsample_nearest2d_kernel(
       make_whcn_ivec4(v_input.sizes()),
       make_whcn_ivec4(v_output.sizes()),
       static_cast<float>(
-          scales_w.value_or(static_cast<double>(self.size(3)) /
-                            static_cast<double>(OW))),
+          sampling_step(self.size(3), OW, scales_w, /*align_corners=*/false)),
       static_cast<float>(
-          scales_h.value_or(static_cast<double>(self.size(2)) /
-                            static_cast<double>(OH))),
+          sampling_step(self.size(2), OH, scales_h, /*align_corners=*/false)),
       c_depth_of(v_input.sizes()),
       0,
   };
@@ -99,37 +117,23 @@ Tensor upsample_bilinear2d_kernel(
     bool align_corners,
     std::optional<double> scales_h,
     std::optional<double> scales_w) {
-  validate_float_4d(self, "upsample_bilinear2d");
-  TP_CHECK(
-      output_size.size() == 2,
-      "Vulkan upsample_bilinear2d expects a 2d output size");
+  validate_resample_operand(self, "upsample_bilinear2d");
+  const std::vector<int64_t> out_size =
+      expand_axis_pair(output_size, "upsample_bilinear2d output size");
 
   api::Context* const context = api::context();
 
   api::vTensor v_input = convert(self);
 
   // The output size list is (H, W), matching the CPU convention.
-  const int64_t OH = output_size[0];
-  const int64_t OW = output_size[1];
+  const int64_t OH = out_size[0];
+  const int64_t OW = out_size[1];
   const int64_t IH = self.size(2);
   const int64_t IW = self.size(3);
   TP_CHECK(OH > 0 && OW > 0, "Vulkan upsample_bilinear2d: empty output");
 
-  // Area-pixel scale: corner-aligned steps span (in-1)/(out-1); the
-  // half-pixel form falls back to in/out unless an explicit scale rides in.
-  const auto scale_of = [&](int64_t in_len, int64_t out_len,
-                            std::optional<double> scale) {
-    if (align_corners) {
-      return out_len > 1
-          ? static_cast<double>(in_len - 1) / static_cast<double>(out_len - 1)
-          : 0.0;
-    }
-    return (scale.has_value() && scale.value() > 0.)
-        ? scale.value()
-        : static_cast<double>(in_len) / static_cast<double>(out_len);
-  };
-  const double rwidth = scale_of(IW, OW, scales_w);
-  const double rheight = scale_of(IH, OH, scales_h);
+  const double rwidth = sampling_step(IW, OW, scales_w, align_corners);
+  const double rheight = sampling_step(IH, OH, scales_h, align_corners);
 
   api::vTensor v_output{context, {self.size(0), self.size(1), OH, OW},
                         self.dtype()};
