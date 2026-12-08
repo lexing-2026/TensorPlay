@@ -1708,6 +1708,16 @@ pack_weight_transpose2d:
   parameter_names_with_default_values: {}
   shader_variants:
   - NAME: pack_weight_transpose2d
+pixel_permute:
+  parameter_names_with_default_values: {}
+  generate_variant_forall:
+    FORMAT:
+    - VALUE: rgba32f
+      SUFFIX: ''
+    - VALUE: rgba16f
+      SUFFIX: _f16
+  shader_variants:
+  - NAME: pixel_permute
 flip:
   parameter_names_with_default_values: {}
   generate_variant_forall:

@@ -7,6 +7,7 @@
 #include "Utils.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -1008,6 +1009,167 @@ std::vector<Tensor> unbind_kernel(const Tensor& self, int64_t dim) {
 }
 
 /*
+ * Channel regrouping is a permutation of the payload: it maps each output
+ * position to a source position without combining values.  The three forms
+ * differ only in how an output channel, row and column resolve their source,
+ * so they share one walk over the output texels.  A three-axis operand names
+ * (C, H, W) for the space forms and (N, C, L) for the regrouping form; both
+ * are one implicit axis away from the four axes the walk addresses.
+ */
+namespace {
+
+Tensor channel_permute_impl(
+    const Tensor& self,
+    int64_t factor,
+    int32_t mode,
+    const char* name) {
+  TP_CHECK(
+      self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
+      std::string("Vulkan ") + name +
+          " supports Float32 and Float16 tensors only");
+  TP_CHECK(
+      self.dim() <= 4,
+      std::string("Vulkan ") + name + " supports up to 4d tensors");
+  TP_CHECK(
+      factor >= 1,
+      std::string("Vulkan ") + name + " expects a positive factor");
+  // The walk multiplies the factor by itself a word at a time for the space
+  // forms, so the square has to stay inside that width.
+  TP_CHECK(
+      mode == 2 || factor <= 46340,
+      std::string("Vulkan ") + name +
+          ": the factor is too large for the walk");
+
+  if (mode == 2) {
+    TP_CHECK(
+        self.dim() > 2,
+        std::string("Vulkan ") + name +
+            " expects a tensor with more than two axes");
+  } else {
+    TP_CHECK(
+        self.dim() >= 3,
+        std::string("Vulkan ") + name +
+            " expects a tensor with at least three axes");
+  }
+
+  const bool adds_batch = self.dim() == 3 && mode != 2;
+  const bool adds_width = self.dim() == 3 && mode == 2;
+  Tensor operand = self;
+  if (adds_batch) {
+    operand = self.unsqueeze(0);
+  } else if (adds_width) {
+    operand = self.unsqueeze(-1);
+  }
+
+  std::vector<int64_t> in_sizes = shape_vector(operand);
+  std::vector<int64_t> out_sizes = in_sizes;
+  const int64_t channels = in_sizes[1];
+  const int64_t height = in_sizes[2];
+  const int64_t width = in_sizes[3];
+
+  if (mode == 0) {
+    // Channels are split into a spatial square: channel c holds the square
+    // root of the factor in each of the two inner positions.
+    TP_CHECK(
+        channels % (factor * factor) == 0,
+        std::string("Vulkan ") + name +
+            ": the channel dim must be divisible by the square of the factor");
+    TP_CHECK(
+        height > 0 && width > 0,
+        std::string("Vulkan ") + name + ": the spatial extent is empty");
+    out_sizes[1] = channels / (factor * factor);
+    out_sizes[2] = height * factor;
+    out_sizes[3] = width * factor;
+  } else if (mode == 1) {
+    TP_CHECK(
+        height % factor == 0 && width % factor == 0,
+        std::string("Vulkan ") + name +
+            ": the spatial dims must be divisible by the factor");
+    TP_CHECK(
+        channels <=
+            std::numeric_limits<int64_t>::max() / (factor * factor),
+        std::string("Vulkan ") + name + ": the channel dim is too large");
+    out_sizes[1] = channels * factor * factor;
+    out_sizes[2] = height / factor;
+    out_sizes[3] = width / factor;
+  } else {
+    TP_CHECK(
+        channels % factor == 0,
+        std::string("Vulkan ") + name +
+            ": the channel dim is not divisible by the group count");
+  }
+
+  api::Context* const context = api::context();
+  // The walk samples texel coordinates, so an operand whose strides disagree
+  // with the storage order is walked into a dense one first.
+  const Tensor dense = dense_payload_of_view(operand);
+  api::vTensor v_input = convert(dense);
+  TP_CHECK(
+      v_input.storage_type() == api::StorageType::TEXTURE_3D,
+      std::string("Vulkan ") + name +
+          ": a linear payload has no texel form for this walk");
+
+  api::vTensor v_output =
+      allocate_output(context, api::StorageType::TEXTURE_3D, out_sizes,
+                      operand.dtype());
+  TP_CHECK(
+      v_output.storage_type() == api::StorageType::TEXTURE_3D,
+      std::string("Vulkan ") + name +
+          ": the answer exceeds the image extents");
+
+  const struct PixelPermuteBlock final {
+    ivec4 in_sizes;
+    ivec4 out_sizes;
+    int32_t in_c_depth;
+    int32_t out_c_depth;
+    int32_t factor;
+    int32_t mode;
+  } block{
+      make_whcn_ivec4(v_input.sizes()),
+      make_whcn_ivec4(v_output.sizes()),
+      c_depth_of(v_input.sizes()),
+      c_depth_of(v_output.sizes()),
+      static_cast<int32_t>(factor),
+      mode,
+  };
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+  context->submit_compute_job(
+      kernel_for("pixel_permute", operand.dtype()), pipeline_barrier,
+      v_output.extents(), adaptive_work_group_size(v_output.extents()),
+      VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  const Tensor result = convert(v_output);
+  if (adds_batch) {
+    return result.squeeze(0);
+  }
+  if (adds_width) {
+    return result.squeeze(-1);
+  }
+  return result;
+}
+
+} // namespace
+
+Tensor pixel_shuffle_kernel(const Tensor& self, int64_t upscale_factor) {
+  return channel_permute_impl(self, upscale_factor, 0, "pixel_shuffle");
+}
+
+Tensor pixel_unshuffle_kernel(const Tensor& self, int64_t downscale_factor) {
+  return channel_permute_impl(self, downscale_factor, 1, "pixel_unshuffle");
+}
+
+Tensor channel_shuffle_kernel(const Tensor& self, int64_t groups) {
+  return channel_permute_impl(self, groups, 2, "channel_shuffle");
+}
+
+/*
  * Axis moves are permutations: destination slots take the moved dims in
  * order, remaining slots keep their original dims in ascending order.
  */
@@ -1442,6 +1604,11 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, ShapeKernels) {
   m.impl("chunk", &tensorplay::vulkan::ops::chunk_kernel);
   m.impl("unbind", &tensorplay::vulkan::ops::unbind_kernel);
   m.impl("movedim", &tensorplay::vulkan::ops::movedim_kernel);
+  m.impl("pixel_shuffle", &tensorplay::vulkan::ops::pixel_shuffle_kernel);
+  m.impl(
+      "pixel_unshuffle",
+      &tensorplay::vulkan::ops::pixel_unshuffle_kernel);
+  m.impl("channel_shuffle", &tensorplay::vulkan::ops::channel_shuffle_kernel);
 }
 
 #endif /* USE_VULKAN */

@@ -20424,5 +20424,102 @@ class TestVulkanOneHotClassMarks(unittest.TestCase):
             tensorplay.nn.functional.one_hot(overflowing, 4)
 
 
+class TestVulkanChannelRegrouping(unittest.TestCase):
+    """Regrouping channels is a permutation of the payload.
+
+    The space forms split or join the channel axis with the two spatial axes,
+    and the regroup form reorders channels within their groups.  Each form
+    must land exactly on the host answer for every rank it accepts.
+    """
+
+    def _agree(self, label, call, operands, kwargs=None):
+        kwargs = kwargs or {}
+        host = call(*[tensorplay.from_numpy(a.copy()) for a in operands],
+                    **kwargs)
+        device = call(
+            *[tensorplay.from_numpy(a.copy()).to("vulkan") for a in operands],
+            **kwargs)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-6, atol=1e-7,
+            err_msg=f"{label} resolved a different source position")
+
+    def test_space_forms_round_trip(self):
+        rng = np.random.default_rng(31)
+        for shape in ((2, 4, 4, 6), (2, 8, 4, 6)):
+            payload = rng.random(shape).astype(np.float32)
+            for factor in (1, 2):
+                with self.subTest(shape=shape, factor=factor):
+                    self._agree(
+                        f"pixel_shuffle x{factor}",
+                        tensorplay.nn.functional.pixel_shuffle,
+                        (payload,), dict(upscale_factor=factor))
+                    self._agree(
+                        f"pixel_unshuffle x{factor}",
+                        tensorplay.nn.functional.pixel_unshuffle,
+                        (payload,), dict(downscale_factor=factor))
+
+    def test_a_three_axis_operand_is_one_implicit_batch(self):
+        rng = np.random.default_rng(34)
+        payload = rng.random((4, 3, 5)).astype(np.float32)
+        host = tensorplay.pixel_shuffle(
+            tensorplay.from_numpy(payload), 2)
+        device = tensorplay.pixel_shuffle(
+            tensorplay.from_numpy(payload).to("vulkan"), 2)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-6, atol=1e-7,
+            err_msg="a three-axis operand resolved a different source")
+        self.assertEqual(tuple(device.shape), tuple(host.shape))
+
+    def test_the_space_forms_undo_each_other(self):
+        rng = np.random.default_rng(32)
+        payload = rng.random((2, 8, 3, 5)).astype(np.float32)
+        device = tensorplay.from_numpy(payload).to("vulkan")
+        spiral = tensorplay.nn.functional.pixel_shuffle(device, 2)
+        back = tensorplay.nn.functional.pixel_unshuffle(spiral, 2)
+        np.testing.assert_allclose(
+            back.cpu().numpy(), payload, rtol=1e-6, atol=1e-7,
+            err_msg="the two space forms did not undo each other")
+
+    def test_channels_regroup_within_groups(self):
+        rng = np.random.default_rng(33)
+        for shape in ((2, 6, 3, 5), (2, 4, 65, 3)):
+            payload = rng.random(shape).astype(np.float32)
+            channels = shape[1]
+            for groups in (1, 2, 3):
+                if channels % groups:
+                    continue
+                with self.subTest(shape=shape, groups=groups):
+                    self._agree(
+                        f"channel_shuffle groups={groups}",
+                        tensorplay.nn.functional.channel_shuffle,
+                        (payload,), dict(groups=groups))
+
+    def test_half_precision_resolves_the_same_sources(self):
+        rng = np.random.default_rng(36)
+        payload = rng.random((2, 8, 3, 4)).astype(np.float16)
+        self._agree(
+            "pixel_shuffle half",
+            tensorplay.nn.functional.pixel_shuffle,
+            (payload,), dict(upscale_factor=2))
+
+    def test_a_strided_operand_resolves_the_same_sources(self):
+        rng = np.random.default_rng(35)
+        payload = rng.random((2, 6, 3, 5)).astype(np.float32)
+        host = tensorplay.nn.functional.channel_shuffle(
+            tensorplay.from_numpy(payload).transpose(2, 3), 3)
+        device = tensorplay.nn.functional.channel_shuffle(
+            tensorplay.from_numpy(payload).to("vulkan").transpose(2, 3), 3)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-6, atol=1e-7,
+            err_msg="a strided operand resolved a different source")
+
+    def test_a_factor_that_does_not_divide_is_refused(self):
+        payload = tensorplay.ones((2, 6, 4, 4), device="vulkan")
+        with self.assertRaises((ValueError, RuntimeError)):
+            tensorplay.nn.functional.pixel_shuffle(payload, 3)
+        with self.assertRaises((ValueError, RuntimeError)):
+            tensorplay.nn.functional.channel_shuffle(payload, 4)
+
+
 if __name__ == "__main__":
     unittest.main()
