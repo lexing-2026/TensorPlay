@@ -36,7 +36,7 @@ component happens to implement it.
 | `foreach/` | 2 | batched foreach entry points |
 | `optim/` | 3 | optimizer contracts, update rules, and state dictionaries |
 | `distributions/` | 5 | distribution semantics and sampling |
-| `numpy_compat/` | 3 | array-protocol and NumPy interop |
+| `numpy_compat/` | 8 | array-protocol and NumPy interop, linear algebra, Fourier transforms, indexing, shapes, statistics |
 | `export/` | 1 | exported-program surface |
 | `onnx/` | 2 | graph export and operator mapping |
 | `package/` | 3 | packaged programs and their loaders |
