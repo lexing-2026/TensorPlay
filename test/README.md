@@ -18,7 +18,7 @@ component happens to implement it.
 | `mps/` | 3 | the Metal backend |
 | `vulkan/` | 3 | the Vulkan backend, including its quantized and random paths |
 | `fx/` | 17 | symbolic tracing and graph transforms |
-| `distributed/` | 26 | collectives, process groups, stores, rendezvous, checkpoint I/O, planning and metadata, comm hooks, model averaging, joins, distributed tensors, tensor-parallel styles, distributed optimizers, communication debugging, the elastic launcher and device meshes |
+| `distributed/` | 27 | collectives, process groups, stores, rendezvous, checkpoint I/O, planning and metadata, comm hooks, model averaging, joins, distributed tensors and layouts, tensor-parallel styles, distributed optimizers, communication debugging, the elastic launcher and device meshes |
 | `quantum/` | 12 | quantum-circuit tensors and gates |
 | `ao/` | 8 | architecture-optimisation entry points |
 | `lumen/` | 8 | the Lumen backend |
