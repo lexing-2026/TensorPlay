@@ -140,6 +140,10 @@ TensorImpl& TensorImpl::operator=(const TensorImpl& other) = default;
 TensorImpl& TensorImpl::operator=(TensorImpl&& other) noexcept = default;
 
 void TensorImpl::set_requires_grad(bool requires_grad) {
+    if (requires_grad && !isFloatingOrComplexType(dtype_)) {
+        throw std::runtime_error(
+            "Only Tensors of floating point and complex dtype can require gradients");
+    }
     if (requires_grad && inference_tensor_ && !InferenceMode::is_enabled()) {
         throw std::runtime_error(
             "Setting requires_grad=True on an inference tensor outside inference mode is not allowed.");
