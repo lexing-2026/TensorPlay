@@ -389,7 +389,7 @@ python -c "import tensorplay as tp; print(tp.__version__); print('vulkan:', tp.i
 ```bash
 pytest test/ -q          # everything
 pytest test/test_vulkan.py -q   # a single backend suite, e.g. Vulkan
-pytest test/test_mps.py -q      # the Apple MPS (Metal) backend suite — macOS only
+pytest test/mps/test_mps.py -q      # the Apple MPS (Metal) backend suite — macOS only
 ```
 
 #### Adjusting Build Options (Optional)

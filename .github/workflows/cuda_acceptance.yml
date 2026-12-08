@@ -91,7 +91,7 @@ jobs:
       cuda: ${{ inputs.cuda_variant }}
       cuda_toolkit: ${{ inputs.cuda_toolkit }}
       run_test_suite: true
-      test_matrix: '[{"name":"device","test_files":"test/test_cuda_pointwise.py test/test_cuda_reductions.py test/test_cuda_backward.py test/test_cuda_ops.py test/test_cuda_batch_norm.py test/stax/test_stax_cudagraphs.py test/stax/test_stax_native_lowerings.py test/stax/test_stax_batch_norm_training.py test/stax/test_stax_training_grads_reach.py test/stax/test_runtime_assert_native.py"}]'
+      test_matrix: '[{"name":"device","test_files":"test/cuda/test_cuda_pointwise.py test/cuda/test_cuda_reductions.py test/cuda/test_cuda_backward.py test/cuda/test_cuda_ops.py test/cuda/test_cuda_batch_norm.py test/stax/test_stax_cudagraphs.py test/stax/test_stax_native_lowerings.py test/stax/test_stax_batch_norm_training.py test/stax/test_stax_training_grads_reach.py test/stax/test_runtime_assert_native.py"}]'
       pytest_extra_args: ${{ inputs.pytest_extra_args }}
       upload_release: false
     secrets: inherit

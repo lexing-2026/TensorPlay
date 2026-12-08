@@ -107,7 +107,7 @@ def test_autocast_inputs_of_mixed_types_take_the_fused_pair():
     # precision, so the call takes the fused entry and its backward.
     import sys
     import os
-    sys.path.insert(0, os.path.dirname(__file__))
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from test_python_dispatch import RecordingMode
 
     tp.manual_seed(0)

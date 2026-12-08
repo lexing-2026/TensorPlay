@@ -14,7 +14,7 @@ import tensorplay as tp
 
 pytestmark = pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA not available")
 
-_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _CHILD = """
 import tensorplay as tp

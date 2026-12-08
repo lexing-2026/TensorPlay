@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import tensorplay as tp
 from tensorplay.cuda import tunable
@@ -244,7 +244,7 @@ class TestCudaTunable(unittest.TestCase):
     def test_environment_seeding(self):
         # The environment is sampled once, when the tuning context is
         # first touched; the assertions therefore run in a fresh process.
-        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         db = os.path.join(self.tmp.name, "envdb.csv")
         child = (
             "import sys\n"

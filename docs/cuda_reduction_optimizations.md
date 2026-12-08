@@ -23,8 +23,8 @@
 ## 可重复验证
 
 ```bash
-python3 -m pytest test/test_cuda_reductions.py test/test_cuda_fused_aminmax_varmean.py test/test_cuda_reduction_layouts.py test/test_cuda_hash_tensor.py -q
-TP_TEST_LARGE_REDUCTIONS=1 python3 -m pytest test/test_cuda_large_reductions.py -q
+python3 -m pytest test/cuda/test_cuda_reductions.py test/cuda/test_cuda_fused_aminmax_varmean.py test/cuda/test_cuda_reduction_layouts.py test/cuda/test_cuda_hash_tensor.py -q
+TP_TEST_LARGE_REDUCTIONS=1 python3 -m pytest test/cuda/test_cuda_large_reductions.py -q
 ```
 
 大张量用例分别实际分配超过 2 GiB 的 int8 输入、约 4 GiB 的 int64 输入和超过 8 GiB 的 float32 输入，覆盖完整归约、输出地址拆分、输出分组、极值索引、相等值与 NaN。
