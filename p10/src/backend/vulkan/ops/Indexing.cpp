@@ -2668,6 +2668,63 @@ Tensor& index_put_impl__kernel(
   return self;
 }
 
+/*
+ * A tally of how often each value occurs.  The input is a list of
+ * non-negative whole numbers and the answer holds one count per value, from
+ * zero up to the largest one, or further when the caller asks for at least
+ * that many bins.  A weighted tally adds the weight of each entry instead of
+ * one.
+ */
+Tensor bincount_kernel(
+    const Tensor& self,
+    const std::optional<Tensor>& weights_opt,
+    int64_t minlength) {
+  TP_CHECK(minlength >= 0, "minlength should be >= 0");
+  TP_CHECK(
+      self.dtype() == DType::Int32 || self.dtype() == DType::Int64,
+      "Vulkan bincount: the input must be an Int32 or Int64 tensor");
+  TP_CHECK(
+      self.dim() == 1,
+      "bincount only supports 1-d non-negative integral inputs.");
+  const Tensor weights = weights_opt.value_or(Tensor());
+  if (self.numel() == 0) {
+    return Tensor::zeros({minlength}, DType::Int64, self.device());
+  }
+
+  // The answer's length depends on the largest value, so it is settled before
+  // the tally runs.  A negative value names no bin at all.
+  const int64_t lowest = self.min().item().to<int64_t>();
+  const int64_t highest = self.max().item().to<int64_t>();
+  TP_CHECK(
+      lowest >= 0,
+      "bincount only supports 1-d non-negative integral inputs.");
+  TP_CHECK(
+      highest < std::numeric_limits<int64_t>::max(),
+      "maximum value of input overflowed");
+  const int64_t bins = std::max(highest + 1, minlength);
+  TP_CHECK(
+      bins <= std::numeric_limits<int32_t>::max(),
+      "Vulkan bincount: more bins than a word can address");
+
+  if (weights.defined()) {
+    TP_CHECK(
+        weights.dim() == 1 && weights.size(0) == self.numel(),
+        "weights should be 1-d and have the same length as input");
+    TP_CHECK(
+        weights.dtype() == DType::Float32,
+        "Vulkan bincount: the weights must be Float32");
+    return Tensor::zeros({bins}, DType::Float32, self.device())
+        .scatter_add(0, self, weights);
+  }
+  // The tally accumulates in single precision, which counts every whole
+  // number up to the point a word loses its unit, and widens afterwards.
+  const Tensor ones =
+      ones_kernel({self.numel()}, DType::Float32, self.device(), false);
+  return Tensor::zeros({bins}, DType::Float32, self.device())
+      .scatter_add(0, self, ones)
+      .to(DType::Int64);
+}
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
@@ -2679,6 +2736,7 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, IndexingKernels) {
       &tensorplay::vulkan::ops::embedding_dense_backward_kernel);
   m.impl("index_select", &tensorplay::vulkan::ops::index_select_kernel);
   m.impl("take", &tensorplay::vulkan::ops::take_kernel);
+  m.impl("bincount", &tensorplay::vulkan::ops::bincount_kernel);
   m.impl("index.Tensor", &tensorplay::vulkan::ops::index_tensor_kernel);
   m.impl(
       "_index_put_impl_",

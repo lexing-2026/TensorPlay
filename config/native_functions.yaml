@@ -3741,6 +3741,7 @@
   dispatch:
     CPU: bincount_cpu
     CUDA: bincount_cuda
+    Vulkan: bincount_kernel
   tags: dynamic_output_shape
 
 - func: block_diag(Tensor[] tensors) -> Tensor

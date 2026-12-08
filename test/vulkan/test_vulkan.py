@@ -20792,5 +20792,81 @@ class TestVulkanMaxPoolingWithIndices(unittest.TestCase):
                     err_msg="a window past the tensor was not dropped")
 
 
+class TestVulkanCounts(unittest.TestCase):
+    """A tally counts whole-number occurrences and a histogram bins measurements.
+
+    The tally answers in whole numbers no matter what it counted; a weighted
+    tally adds the weights instead.  The histogram's length is settled before
+    the counting, and a value on the upper edge belongs to the last bin.
+    """
+
+    def test_bincount_tallies_each_value(self):
+        payload = np.array([0, 1, 1, 3, 7], dtype=np.int64)
+        for dtype in (np.int64, np.int32):
+            for minlength in (0, 5, 12):
+                with self.subTest(dtype=dtype, minlength=minlength):
+                    host = tensorplay.bincount(
+                        tensorplay.from_numpy(payload.astype(dtype)),
+                        minlength=minlength)
+                    device = tensorplay.bincount(
+                        tensorplay.from_numpy(payload.astype(dtype)).to(
+                            "vulkan"),
+                        minlength=minlength)
+                    self.assertEqual(tuple(device.shape), tuple(host.shape))
+                    self.assertEqual(device.dtype, tensorplay.int64)
+                    np.testing.assert_array_equal(
+                        device.cpu().numpy(), host.numpy())
+
+    def test_bincount_keeps_the_weighted_total(self):
+        rng = np.random.default_rng(71)
+        payload = np.array([0, 1, 1, 3, 7], dtype=np.int64)
+        weights = rng.uniform(0.5, 2.0, payload.shape).astype(np.float32)
+        host = tensorplay.bincount(
+            tensorplay.from_numpy(payload.copy()),
+            weights=tensorplay.from_numpy(weights.copy()), minlength=9)
+        device = tensorplay.bincount(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"),
+            weights=tensorplay.from_numpy(weights.copy()).to("vulkan"),
+            minlength=9)
+        self.assertEqual(device.dtype, tensorplay.float32)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.numpy(), rtol=1e-6, atol=1e-6,
+            err_msg="a weighted tally lost a weight")
+
+    def test_bincount_of_no_entries_is_all_zeros(self):
+        payload = np.array([], dtype=np.int64)
+        device = tensorplay.bincount(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"), minlength=3)
+        np.testing.assert_array_equal(
+            device.cpu().numpy(), np.zeros(3, dtype=np.int64))
+
+    def test_histc_bins_the_measurements(self):
+        rng = np.random.default_rng(72)
+        payload = rng.standard_normal((4, 8)).astype(np.float32)
+        for bins, lower, upper in ((10, 0.0, 0.0), (7, -2.0, 2.0)):
+            with self.subTest(bins=bins, lower=lower, upper=upper):
+                host = tensorplay.histc(
+                    tensorplay.from_numpy(payload.copy()), bins, lower, upper)
+                device = tensorplay.histc(
+                    tensorplay.from_numpy(payload.copy()).to("vulkan"),
+                    bins, lower, upper)
+                self.assertEqual(tuple(device.shape), (bins,))
+                self.assertEqual(device.dtype, tensorplay.float32)
+                np.testing.assert_array_equal(
+                    device.cpu().numpy(), host.numpy(),
+                    err_msg="a measurement landed in a different bin")
+
+    def test_histc_puts_the_upper_edge_in_the_last_bin(self):
+        payload = np.array([0.2, 0.7, 1.1, 1.9, 2.0], dtype=np.float32)
+        host = tensorplay.histc(
+            tensorplay.from_numpy(payload.copy()), 4, 0.0, 2.0)
+        device = tensorplay.histc(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"), 4, 0.0, 2.0)
+        np.testing.assert_array_equal(device.cpu().numpy(), host.numpy())
+        # The upper edge itself falls in the last bin instead of past it.
+        expected = np.array([1, 1, 1, 2], dtype=np.float32)
+        np.testing.assert_array_equal(device.cpu().numpy(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

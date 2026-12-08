@@ -405,11 +405,15 @@ Tensor histc_native(const Tensor& self, int64_t bins, const Scalar& min,
     const Tensor in_range = ops::logical_and(ops::ge(flat, Scalar(lo)),
                                              ops::le(flat, Scalar(hi)));
     const Tensor safe = Tensor::where(in_range, flat, Tensor::zeros_like(flat));
+    // The bin number stays in the input's own element type: a device that
+    // keeps only single-precision lanes has no integer gather to mask with,
+    // and clamping first keeps the entry inside the histogram either way.
     Tensor idx = ops::div(
         ops::mul(ops::sub(safe, Scalar(lo)), Scalar(bins)),
-        Scalar(hi - lo)).to(DType::Int64);
-    idx = ops::clamp(idx, Scalar(int64_t(0)), Scalar(bins - 1));
-    const Tensor counted = ops::masked_select(idx, in_range);
+        Scalar(hi - lo));
+    idx = ops::clamp(idx, Scalar(0.0), Scalar(static_cast<double>(bins - 1)));
+    const Tensor counted =
+        ops::masked_select(idx, in_range).to(DType::Int64);
     const Tensor counts = ops::bincount(counted, std::nullopt, bins);
     return counts.to(self.dtype());
 }
