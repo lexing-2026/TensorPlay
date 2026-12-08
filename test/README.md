@@ -39,7 +39,7 @@ component happens to implement it.
 | `numpy_compat/` | 3 | array-protocol and NumPy interop |
 | `export/` | 1 | exported-program surface |
 | `onnx/` | 2 | graph export and operator mapping |
-| `package/` | 2 | packaged programs and their loaders |
+| `package/` | 3 | packaged programs and their loaders |
 | `profiler/` | 2 | trace collection and event statistics |
 | `higher_order_ops/` | 1 | transforms over transforms |
 | `custom_operator/` | 2 | operator registration from Python |

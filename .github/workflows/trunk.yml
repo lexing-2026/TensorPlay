@@ -223,6 +223,7 @@ jobs:
         {"name":"module-contracts","test_files":"test/test_module_contracts.py test/test_optimizer_contracts.py"},
         {"name":"optim","test_files":"test/optim/test_optim.py test/optim/test_optim_algorithms.py test/optim/test_optim_stateless.py test/optim/test_optim_swa_utils.py test/optim/test_lr_scheduler.py"},
         {"name":"profiler","test_files":"test/profiler/test_profiler_native.py"},
+        {"name":"package","test_files":"test/package/test_package_internals.py"},
         {"name":"nn-api","test_files":"test/nn/test_init.py test/nn/test_linear_init.py test/nn/test_new_layers.py test/nn/test_nn_repr.py test/nn/test_parameter.py"},
         {"name":"mps","test_files":"test/mps/test_mps.py test/mps/test_mps_llm.py"}]
       # Main-branch pushes publish their smoke-tested wheels to the rolling
