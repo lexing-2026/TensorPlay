@@ -7,14 +7,20 @@ layout(std430) buffer;
 
 /*
  * Half variant of the linear running extremum.  The payload packs two 16-bit
- * lanes per word, and the two lanes of a word sit on neighbouring inner
+ * lanes per word, and the two lanes of a word can sit on neighbouring inner
  * positions, which belong to different scan rows.  The walk therefore runs
- * twice: a pass carries every row as usual but stores only the fields whose
- * flat index falls in that pass's word lane, so each destination word is
- * touched by exactly one invocation per pass.  The comparison widens a lane to
- * single precision, where every half value is held exactly, and the winner
- * narrows back without rounding.  The index is one word per element, so the
- * two passes write disjoint words.
+ * twice: a pass carries every row as usual but stores only the fields whose flat
+ * index falls in that pass's word lane, so each destination word is touched by
+ * exactly one invocation per pass.  The comparison widens a lane to single
+ * precision, where every half value is held exactly, and the winner narrows back
+ * without rounding.  The index is one word per element, so the two passes write
+ * disjoint slots.
+ *
+ * A workgroup owns one scan row and splits it into chunks, and every lane owns
+ * four consecutive positions of a chunk: the lane folds its own four positions
+ * into a segment winner, the workgroup folds the segment winners across the
+ * lanes, and every lane writes its positions with the winner of everything up to
+ * and including them.  The chunk winner carries into the next chunk.
  */
 layout(set = 0, binding = 0) buffer PRECISION restrict ValueBuffer {
   uint data[];
@@ -45,45 +51,118 @@ uBlock;
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 
+const int kLanes = 256;
+const int kPerLane = 4;
+const int kChunk = kLanes * kPerLane;
+
+float neg_inf_value() {
+  return uintBitsToFloat(0xff800000u);
+}
+
+float pos_inf_value() {
+  return uintBitsToFloat(0x7f800000u);
+}
+
+shared float s_value[kLanes];
+shared int s_index[kLanes];
+
+struct Winner {
+  float value;
+  int index;
+};
+
+Winner identity_winner() {
+  return Winner(uBlock.is_max != 0 ? neg_inf_value() : pos_inf_value(), -1);
+}
+
+bool takes_over(const float candidate, const float best) {
+  if (isnan(candidate)) {
+    return true;
+  }
+  if (isnan(best)) {
+    return false;
+  }
+  return uBlock.is_max != 0 ? candidate >= best : candidate <= best;
+}
+
+// Winner of two folds, the second one being the later part of the row.
+Winner join_winner(const Winner earlier, const Winner later) {
+  if (later.index < 0) {
+    return earlier;
+  }
+  if (earlier.index < 0) {
+    return later;
+  }
+  return takes_over(later.value, earlier.value) ? later : earlier;
+}
+
 void main() {
-  const int row = int(gl_GlobalInvocationID.x);
+  const int row = int(gl_WorkGroupID.x);
   if (row >= uBlock.rows) {
     return;
   }
+  const int tid = int(gl_LocalInvocationIndex);
   const int outer = row / uBlock.inner;
   const int inner_pos = row - outer * uBlock.inner;
   const int base = outer * (uBlock.axis_size * uBlock.inner);
 
-  const uint first = uint(base + inner_pos);
-  float best = unpackHalf2x16(uInput.data[first >> 1u])[first & 1u];
-  int best_index = 0;
-  if (uBlock.word_lane == int(first & 1u)) {
-    const uint shift = (first & 1u) * 16u;
-    const uint word = uValues.data[first >> 1u];
-    uValues.data[first >> 1u] = (word & ~(0xffffu << shift)) |
-        ((packHalf2x16(vec2(best, 0.0)) & 0xffffu) << shift);
-    uIndices.data[first] = 0;
-  }
+  Winner carry = identity_winner();
+  for (int chunk_start = 0; chunk_start < uBlock.axis_size;
+       chunk_start += kChunk) {
+    const int segment = chunk_start + tid * kPerLane;
 
-  for (int i = 1; i < uBlock.axis_size; ++i) {
-    const uint index = uint(base + i * uBlock.inner + inner_pos);
-    const float value = unpackHalf2x16(uInput.data[index >> 1u])[index & 1u];
-    bool take = isnan(value);
-    if (!take && !isnan(best)) {
-      take = uBlock.is_max != 0 ? value >= best : value <= best;
+    Winner prefix[kPerLane];
+    Winner running = identity_winner();
+    for (int j = 0; j < kPerLane; ++j) {
+      const int p = segment + j;
+      if (p < uBlock.axis_size) {
+        const uint slot = uint(base + p * uBlock.inner + inner_pos);
+        const float v = unpackHalf2x16(uInput.data[slot >> 1u])[slot & 1u];
+        if (running.index < 0 || takes_over(v, running.value)) {
+          running = Winner(v, p);
+        }
+      }
+      prefix[j] = running;
     }
-    if (take) {
-      best = value;
-      best_index = i;
+
+    s_value[tid] = running.value;
+    s_index[tid] = running.index;
+    barrier();
+    for (int stride = 1; stride < kLanes; stride <<= 1) {
+      const Winner earlier = tid >= stride
+          ? Winner(s_value[tid - stride], s_index[tid - stride])
+          : identity_winner();
+      barrier();
+      const Winner folded =
+          join_winner(earlier, Winner(s_value[tid], s_index[tid]));
+      s_value[tid] = folded.value;
+      s_index[tid] = folded.index;
+      barrier();
     }
-    if (int(index & 1u) != uBlock.word_lane) {
-      continue;
+    const Winner segment_base = tid == 0
+        ? carry
+        : join_winner(carry, Winner(s_value[tid - 1], s_index[tid - 1]));
+    const Winner chunk_winner = Winner(s_value[kLanes - 1], s_index[kLanes - 1]);
+
+    for (int j = 0; j < kPerLane; ++j) {
+      const int p = segment + j;
+      if (p >= uBlock.axis_size) {
+        break;
+      }
+      const uint slot = uint(base + p * uBlock.inner + inner_pos);
+      if (int(slot & 1u) != uBlock.word_lane) {
+        continue;
+      }
+      const Winner written = join_winner(segment_base, prefix[j]);
+      // Read-modify-write keeps the neighbouring field: the other pass owns it.
+      const uint shift = (slot & 1u) * 16u;
+      const uint word = uValues.data[slot >> 1u];
+      uValues.data[slot >> 1u] = (word & ~(0xffffu << shift)) |
+          ((packHalf2x16(vec2(written.value, 0.0)) & 0xffffu) << shift);
+      uIndices.data[slot] = written.index;
     }
-    // Read-modify-write keeps the neighbouring lane: the other pass owns it.
-    const uint shift = (index & 1u) * 16u;
-    const uint word = uValues.data[index >> 1u];
-    uValues.data[index >> 1u] = (word & ~(0xffffu << shift)) |
-        ((packHalf2x16(vec2(best, 0.0)) & 0xffffu) << shift);
-    uIndices.data[index] = best_index;
+
+    carry = join_winner(carry, chunk_winner);
+    barrier();
   }
 }

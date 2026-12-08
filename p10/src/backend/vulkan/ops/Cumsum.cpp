@@ -154,9 +154,11 @@ Tensor cumsum_linear(const Tensor& payload, const int64_t axis) {
 }
 
 /*
- * Row-walking log-sum-exp scan over linear storage.  One invocation owns one
- * scan row and carries the logarithm of the exponentiated prefix, so the walk
- * is serial only within a row and the launch covers the rows in parallel.
+ * Chunked log-sum-exp scan over linear storage.  A workgroup owns one scan row
+ * and its 256 lanes split the axis into four-position segments, so a workgroup
+ * folds a whole chunk at a time while the chunk total carries into the next
+ * chunk; the launch names one workgroup per row.
+ *
  * The walk always takes linear storage: a row's successive positions are then
  * adjacent words, and a payload that lives in a texture is copied into a
  * dense buffer first.  A half payload follows the same two-pass schedule as
@@ -204,7 +206,7 @@ Tensor logcumsumexp_linear(const Tensor& payload, const int64_t axis) {
         is_half ? VK_KERNEL_FROM_STR("logcumsumexp_buffer_half")
                 : VK_KERNEL_FROM_STR("logcumsumexp_buffer"),
         pipeline_barrier,
-        {static_cast<uint32_t>(rows), 1u, 1u},
+        {static_cast<uint32_t>(rows) * 256u, 1u, 1u},
         {256u, 1u, 1u},
         VK_NULL_HANDLE,
         v_output.buffer(
@@ -223,13 +225,13 @@ Tensor logcumsumexp_linear(const Tensor& payload, const int64_t axis) {
 }
 
 /*
- * Row-walking running extremum over linear storage.  One invocation owns one
- * scan row and carries the winning value together with the position that value
- * came from, so the walk is serial only within a row and the launch covers the
- * rows in parallel.  The values keep the payload's own width; the indices
- * answer in the backend's index width, a single word.  A half payload follows
- * the same two-pass schedule as the sum scan, since its two lanes per word
- * belong to different rows.
+ * Chunked running extremum over linear storage.  A workgroup owns one scan row
+ * and its 256 lanes split the axis into four-position segments, so a workgroup
+ * folds a whole chunk at a time; the chunk winner carries into the next chunk
+ * and the launch names one workgroup per row.  The values keep the payload's
+ * own width; the indices answer in the backend's index width, a single word.
+ * A half payload follows the same two-pass schedule as the sum scan, since its
+ * two lanes per word belong to different rows.
  */
 std::tuple<Tensor, Tensor> cum_extremum_linear(
     const Tensor& payload, const int64_t axis, const bool is_max) {
@@ -289,7 +291,7 @@ std::tuple<Tensor, Tensor> cum_extremum_linear(
     context->submit_compute_job(
         VK_KERNEL_FROM_STR(shader),
         pipeline_barrier,
-        {static_cast<uint32_t>(rows), 1u, 1u},
+        {static_cast<uint32_t>(rows) * 256u, 1u, 1u},
         {256u, 1u, 1u},
         VK_NULL_HANDLE,
         v_values.buffer(

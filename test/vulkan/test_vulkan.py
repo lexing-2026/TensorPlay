@@ -16531,9 +16531,13 @@ class TestVulkanLogCumsumExp(unittest.TestCase):
             np.random.default_rng(5).standard_normal(200003) * 3.0
         ).astype(np.float32)
         got = tensorplay.logcumsumexp(self._device(long_values), 0)
+        # A row this long is carried chunk by chunk, so the fold does not run in
+        # the row's own order; the width of the error is then what single
+        # precision leaves, not the rounding of one serial walk, and the value
+        # to compare against is the sum itself.
         np.testing.assert_allclose(
             got.cpu().numpy().astype(np.float64),
-            self._want(long_values, 0).astype(np.float64),
+            np.logaddexp.accumulate(long_values.astype(np.float64)),
             rtol=5e-5, atol=5e-5, equal_nan=True)
 
     def test_a_requested_width_sets_the_result(self):
