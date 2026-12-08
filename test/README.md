@@ -10,7 +10,7 @@ component happens to implement it.
 | Directory | Files | Covers |
 | --- | ---: | --- |
 | `autograd/` | 35 | reverse-mode rules, gradcheck, higher-order derivatives, saved-tensor behaviour |
-| `nn/` | 41 | modules, layers, functional forms, parameter and buffer contracts |
+| `nn/` | 42 | modules, layers, functional forms, parameter and buffer contracts |
 | `quantization/` | 27 | quantized dtypes, observers, packed parameters, quantized kernels |
 | `stax/` | 64 | the tracing front end: lowering, graph passes, code generation |
 | `cuda/` | 42 | device-side kernels and the CUDA runtime surface |
@@ -36,7 +36,7 @@ component happens to implement it.
 | `foreach/` | 2 | batched foreach entry points |
 | `optim/` | 2 | optimizer contracts and state dictionaries |
 | `distributions/` | 2 | distribution semantics and sampling |
-| `numpy_compat/` | 2 | array-protocol and NumPy interop |
+| `numpy_compat/` | 3 | array-protocol and NumPy interop |
 | `export/` | 1 | exported-program surface |
 | `onnx/` | 2 | graph export and operator mapping |
 | `package/` | 2 | packaged programs and their loaders |
