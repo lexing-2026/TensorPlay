@@ -1,0 +1,103 @@
+\input{common/theme.tex}
+
+\title[L03]{向量化}
+\subtitle{为什么同样的公式，快慢差几十倍}
+
+\begin{document}
+
+\titleslide
+
+\begin{frame}[t]{本讲回答}
+\begin{itemize}
+  \item 逐元素 Python 循环的开销具体花在哪？
+  \item 为什么「换成 NumPy」有时反而更慢？
+  \item 怎样才算一次可信的性能测量？
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{Python 循环的三个成本}
+每处理一个元素，都要付出：
+\begin{itemize}
+  \item 字节码分发：\texttt{FOR\_ITER}、\texttt{BINARY\_OP}
+  \item 对象装箱/拆箱：\texttt{float} 是堆对象
+  \item 边界检查与类型判断
+\end{itemize}
+
+\vspace{0.8em}
+NumPy 把这些搬到 C 层：一次调用处理整个数组，循环紧凑、可向量化、内存连续。
+\end{frame}
+
+\begin{frame}[t]{但 NumPy 不是无条件更快}
+单次调用有固定开销：参数解析、dtype 检查、分配结果数组，量级在微秒。
+
+\vspace{0.5em}
+\begin{keypoint}
+数组越小时，固定开销占比越高。长度 2 的向量做 10 次运算，NumPy 可能比 Python 还慢。
+\end{keypoint}
+
+真正的加速来自\textbf{批处理}：把 40 个样本堆成 $(40,2)$，一次矩阵乘摊薄调用开销。
+\end{frame}
+
+\begin{frame}[t]{算术强度决定优化方向}
+\[
+\text{算术强度}=\frac{\text{FLOPs}}{\text{访存字节数}}
+\]
+
+\begin{itemize}
+  \item 逐元素加法：每元素读 2 写 1，只算 1 次 $\Rightarrow$ 带宽受限
+  \item 矩阵乘：每个元素被复用 $O(n)$ 次 $\Rightarrow$ 计算受限
+\end{itemize}
+
+\vspace{0.5em}
+前者要减少内存往返、合并算子；后者要分块、提高缓存命中。方向错了，优化白做。
+\end{frame}
+
+\begin{frame}[t]{测量协议}
+报告必须写清楚：
+\begin{itemize}
+  \item CPU 型号、Python 与 NumPy 版本
+  \item 数组规模、dtype、是否连续内存
+  \item warmup 次数、repeat 次数
+  \item 中位数与极值，而不是单次最好成绩
+\end{itemize}
+
+\vspace{0.5em}
+\begin{keypoint}
+只报一次最优成绩的测量视为无效：它无法区分实现差异与系统噪声。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t]{一个可复用的 bench}
+\begin{keypoint}
+固定输入、先热身、重复采样、取中位数、同时记录最小值与最大值。
+\end{keypoint}
+
+\begin{itemize}
+  \item 对比实验只改一个变量：实现方式
+  \item 数值必须同时验证：快但算错，等于没做
+  \item 结果写进实验报告，附机器信息
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{常见误区}
+\begin{itemize}
+  \item 只测一次，把缓存冷启动当成实现差距
+  \item 拿不同算法比速度（全批梯度下降 vs 逐样本 SGD）
+  \item 非连续内存上运算，却归因于 NumPy 慢
+  \item 原地操作改掉前向保存的张量，反向拿到脏数据
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{检查题}
+\begin{enumerate}
+  \item 长度 1000 的逐元素加法，Python 与 NumPy 各约多少微秒？长度 2 呢？
+  \item 用算术强度解释：为什么矩阵乘的优化重点不是「少分配临时数组」？
+  \item 设计一个实验，证明加速来自批处理摊薄开销，而不是 NumPy 天生更快。
+\end{enumerate}
+\end{frame}
+
+\begin{frame}[t]{下一讲}
+L04 计算图与 VJP：反向到底在算什么。
+\end{frame}
+
+\end{document}

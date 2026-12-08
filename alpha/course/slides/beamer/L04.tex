@@ -1,0 +1,132 @@
+\input{common/theme.tex}
+
+\title[L04]{计算图与 VJP}
+\subtitle{反向传播不是「再算一遍」}
+
+\begin{document}
+
+\titleslide
+
+\begin{frame}[t]{本讲回答}
+\begin{itemize}
+  \item 链式法则在向量情形下长什么样？
+  \item 为什么反向与前向同阶代价？
+  \item 一个算子需要向引擎提供什么？
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{向量链式法则}
+\[
+y=f(x)\in\mathbb{R}^{m},\qquad x\in\mathbb{R}^{n},\qquad
+J=\frac{\partial y}{\partial x}\in\mathbb{R}^{m\times n}
+\]
+
+反向不构造 $J$，只算 Jacobian--向量积（VJP）：
+\[
+\bar x=J^{\top}\bar y,\qquad \bar y=\frac{\partial L}{\partial y}
+\]
+
+\begin{keypoint}
+$J$ 是 $m\times n$ 的稠密矩阵；VJP 只需一次矩阵--向量乘。这是反向模式省下的一切。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t]{复合函数：从输出走到输入}
+\[
+z=g(y),\quad y=f(x)\quad\Rightarrow\quad
+\bar x=J_f^{\top}J_g^{\top}\bar z
+\]
+
+每一步只做一件事：把上游梯度乘上本层局部 Jacobian 的转置。
+
+\begin{itemize}
+  \item 前向：$O(E)$，$E$ 为算子数
+  \item 反向：每个算子一次 VJP，仍 $O(E)$
+  \item 若要 $m$ 个输出各自的导数，需要 $m$ 次反向
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{为什么训练用反向模式}
+\begin{itemize}
+  \item 训练的目标是\textbf{一个标量}：损失
+  \item 输入是\textbf{百万级参数}
+  \item 反向模式一次走完就得到全部参数的梯度
+\end{itemize}
+
+\vspace{0.5em}
+前向模式适合「少输入、多输出」，反向模式适合「多输入、少输出」。深度学习恰好是后者。
+\end{frame}
+
+\begin{frame}[t]{前向必须记什么}
+\begin{enumerate}
+  \item 输入张量列表 \texttt{inp}
+  \item 输出张量 \texttt{out}
+  \item 输出上的算子引用 \texttt{op}（反向入口）
+  \item 算子深度 \texttt{rank}（L05 排序用）
+\end{enumerate}
+
+\vspace{0.5em}
+只有这四样。反向不重跑前向，所以随机算子（dropout）也不会前后不一致。
+\end{frame}
+
+\begin{frame}[t]{三个局部 VJP}
+\begin{itemize}
+  \item 加法：$\bar a=\bar y,\ \bar b=\bar y$
+  \item 乘法：$\bar a=\bar y\odot b,\ \bar b=\bar y\odot a$
+  \item 矩阵乘 $y=xW^{\top}$：$\bar x=\bar yW,\ \bar W=\bar y^{\top}x$
+\end{itemize}
+
+\vspace{0.5em}
+写代码前先对齐形状，再写公式。形状不对，公式一定错。
+\end{frame}
+
+\begin{frame}[t]{广播加法的 VJP}
+\[
+y=x+b,\qquad x:(B,n),\quad b:(n,)
+\]
+\[
+\bar x=\bar y,\qquad \bar b=\sum_{i=1}^{B}\bar y_{i}
+\]
+
+这就是 L02 的 \texttt{unbroadcast}：前向复制，反向求和。
+\end{frame}
+
+\begin{frame}[t]{算子接口约定}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+成员 & 约定 \\
+\midrule
+\texttt{forward(*arrays)} & 纯数值，返回 \texttt{ndarray} \\
+\texttt{backward(grad)} & 返回列表，顺序与 \texttt{inp} 一致 \\
+不参与求导的输入 & 返回 \texttt{None} \\
+梯度累加 & 归引擎，算子只给局部 VJP \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.6em}
+算子不碰全局状态，因此可以单独做梯度校验。
+\end{frame}
+
+\begin{frame}[t]{常见误区}
+\begin{itemize}
+  \item VJP 写成 JVP（转置乘反了方向）
+  \item 算子内部顺手 \texttt{+=}，与引擎累加重复
+  \item 漏 \texttt{unbroadcast}，梯度形状比输入大
+  \item 以为反向要重跑前向
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{检查题}
+\begin{enumerate}
+  \item 写出 $\mathrm{softmax}(xW^{\top}+b)$ 对 $W$ 的梯度链，标出每步形状。
+  \item 为什么反向代价与输入维度无关？
+  \item 举一个「前向形状对、反向形状错」的例子。
+\end{enumerate}
+\end{frame}
+
+\begin{frame}[t]{下一讲}
+L05 反向图算法：范围、顺序、种子。
+\end{frame}
+
+\end{document}

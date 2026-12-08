@@ -1,0 +1,117 @@
+\input{common/theme.tex}
+
+\title[L06]{算子与数值稳定}
+\subtitle{softmax 为什么要先减最大值}
+
+\begin{document}
+
+\titleslide
+
+\begin{frame}[t]{本讲回答}
+\begin{itemize}
+  \item 常见激活函数的导数为什么长那样？
+  \item softmax 的溢出从哪里来，怎么消掉？
+  \item 交叉熵的梯度为什么能化简成 $p-y$？
+  \item 怎么用数值梯度证明一个算子写对了？
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{三个激活函数与它们的导数}
+\begin{itemize}
+  \item ReLU：$\max(0,x)$，导数在 $x>0$ 时为 1，否则 0（$x=0$ 取 0）
+  \item Sigmoid：$\sigma(x)=\dfrac{1}{1+e^{-x}}$，$\sigma'=\sigma(1-\sigma)$
+  \item Tanh：$\tanh'=1-\tanh^{2}$
+\end{itemize}
+
+\vspace{0.5em}
+共同点：导数都能用\textbf{前向输出}表示。反向时复用 \texttt{out}，不必重算。
+\end{frame}
+
+\begin{frame}[t]{softmax 的溢出}
+朴素实现：
+\[
+p_i=\frac{e^{z_i}}{\sum_j e^{z_j}}
+\]
+$z_i=1000$ 时 $e^{1000}$ 溢出为 \texttt{inf}，$p$ 变成 \texttt{nan}。
+
+\vspace{0.5em}
+稳定写法——分子分母同乘 $e^{-m}$，$m=\max_j z_j$：
+\[
+p_i=\frac{e^{z_i-m}}{\sum_j e^{z_j-m}}
+\]
+最大项指数为 0，不会溢出；数学上完全等价。
+\end{frame}
+
+\begin{frame}[t]{log-sum-exp：把稳定性做成一个算子}
+\[
+\log\sum_i e^{z_i}=m+\log\sum_i e^{z_i-m}
+\]
+
+\begin{itemize}
+  \item 交叉熵直接在 log 域算，避免「先 softmax 再取 log」的两次精度损失
+  \item $m$ 取每行最大值，逐样本做，不跨 batch
+  \item 反向不需要显式构造 Jacobian
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{交叉熵的梯度：$p-y$}
+设 one-hot 标签 $y$，logits $z$：
+\[
+L=-\sum_i y_i\log p_i,\qquad p=\mathrm{softmax}(z)
+\]
+则
+\[
+\frac{\partial L}{\partial z}=p-y
+\]
+
+推导用两条事实：$\partial p_i/\partial z_j=p_i(\delta_{ij}-p_j)$，以及 $\sum_i y_i=1$。把 softmax 与交叉熵合成一个算子，反向就是一次减法。
+\end{frame}
+
+\begin{frame}[t]{为什么要合并成一个算子}
+\begin{itemize}
+  \item 数值：避免 $\log(0)$ 与两次归一化
+  \item 性能：一次前向、一次反向，少存中间结果
+  \item 正确性：梯度形式最简单，最难写错
+\end{itemize}
+
+\begin{keypoint}
+工程上常见的做法：\texttt{CrossEntropyWithLogits}，输入 logits，输出标量损失。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t]{梯度校验协议}
+\[
+\frac{\partial L}{\partial x_i}\approx
+\frac{L(x+\epsilon e_i)-L(x-\epsilon e_i)}{2\epsilon}
+\]
+
+\begin{itemize}
+  \item 用 \texttt{float64}，$\epsilon=10^{-5}$ 量级
+  \item 相对误差阈值 $10^{-5}$，不要用绝对误差
+  \item 覆盖：单算子、复合链、广播、批量 $B>1$
+  \item 失败先查形状，再查公式，最后查数值精度
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{常见误区}
+\begin{itemize}
+  \item softmax 反向漏掉「减去加权和」那一项
+  \item 在 \texttt{float32} 上做梯度校验，误差淹没信号
+  \item ReLU 在 0 点导数随意取，导致校验偶发失败
+  \item 对已经 softmax 的输出再算交叉熵，重复归一化
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{检查题}
+\begin{enumerate}
+  \item 手推 $\partial L/\partial z=p-y$，标出每一步用到的形状。
+  \item 若 logits 全部加上常数 $c$，softmax 与损失如何变化？梯度呢？
+  \item 设计一个梯度校验用例，能抓出「softmax 反向少减一项」的 bug。
+\end{enumerate}
+\end{frame}
+
+\begin{frame}[t]{下一讲}
+L07 层与初始化：为什么初始化能决定训练成败。
+\end{frame}
+
+\end{document}

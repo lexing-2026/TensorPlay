@@ -1,0 +1,117 @@
+\input{common/theme.tex}
+
+\title[L09]{优化器}
+\subtitle{动量与自适应步长各解决什么问题}
+
+\begin{document}
+
+\titleslide
+
+\begin{frame}[t]{本讲回答}
+\begin{itemize}
+  \item 动量为什么能加速穿过狭长谷底？
+  \item Adam 的一阶、二阶矩各在估什么？
+  \item 偏差修正修的是哪一段偏差？
+  \item AdamW 与 Adam 差在哪一步？
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{SGD 与条件数}
+\[
+\theta_{t+1}=\theta_t-\eta\,g_t
+\]
+
+损失面的 Hessian 条件数 $\kappa=\lambda_{\max}/\lambda_{\min}$ 很大时，梯度方向在两个正交方向上尺度差异巨大：学习率受最陡方向限制，最平方向几乎不动。
+
+\begin{keypoint}
+优化器的差别，本质上是\textbf{如何改写每一步的方向与步长}。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t]{动量：用历史方向平滑噪声}
+\[
+v_{t}=\beta v_{t-1}+g_t,\qquad
+\theta_{t+1}=\theta_t-\eta v_t
+\]
+
+\begin{itemize}
+  \item 连续同向的梯度被累加 $\Rightarrow$ 加速
+  \item 来回震荡的梯度相互抵消 $\Rightarrow$ 抑制抖动
+  \item 等效学习率约为 $\eta/(1-\beta)$，$\beta=0.9$ 时约放大 10 倍
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{自适应步长：按参数维度缩放}
+ RMSProp / Adam 的核心：用梯度平方的滑动平均估计尺度，
+\[
+s_t=\beta_2 s_{t-1}+(1-\beta_2)g_t^{2},\qquad
+\theta_{t+1}=\theta_t-\eta\frac{g_t}{\sqrt{s_t}+\epsilon}
+\]
+
+梯度长期很大的维度步长自动变小，梯度长期很小的维度步长自动变大。
+\end{frame}
+
+\begin{frame}[t]{Adam 与偏差修正}
+\[
+m_t=\beta_1m_{t-1}+(1-\beta_1)g_t,\qquad
+v_t=\beta_2v_{t-1}+(1-\beta_2)g_t^{2}
+\]
+初始化 $m_0=v_0=0$ 使前几步的估计偏小，除以 $1-\beta^t$ 修正：
+\[
+\hat m_t=\frac{m_t}{1-\beta_1^{t}},\qquad
+\hat v_t=\frac{v_t}{1-\beta_2^{t}}
+\]
+\[
+\theta_{t+1}=\theta_t-\eta\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}
+\]
+
+\begin{keypoint}
+$\beta_2=0.999$ 时，第 1 步的 $v$ 只有真实二阶矩的 $1/1000$；不修正，首步步长会被放大 $\sqrt{1000}\approx 31.6$ 倍。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t]{AdamW：把权重衰减从梯度里拿出来}
+\begin{itemize}
+  \item Adam + L2：把 $\lambda\theta$ 加进梯度，随后被自适应分母缩放，衰减强度依赖梯度尺度
+  \item AdamW：先做参数衰减，再做自适应更新
+\[
+\theta\leftarrow \theta-\eta\lambda\theta,\qquad
+\theta\leftarrow \theta-\eta\frac{\hat m}{\sqrt{\hat v}+\epsilon}
+\]
+\end{itemize}
+
+\vspace{0.4em}
+解耦后，衰减只与参数大小有关，与梯度尺度无关——这是 Transformer 训练的默认选择。
+\end{frame}
+
+\begin{frame}[t]{超参的直觉}
+\begin{itemize}
+  \item 学习率：最敏感的一个，先在对数尺度上扫
+  \item $\beta_1=0.9$，$\beta_2=0.999$ 是常用默认
+  \item $\epsilon=10^{-8}$ 主要防止除零，不影响正常步长
+  \item 权重衰减：正则强度，越大越保守
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{常见误区}
+\begin{itemize}
+  \item 忘记偏差修正，前几步直接发散
+  \item 把 $\epsilon$ 放在分母根号内/外不一致
+  \item 优化器状态没随参数一起序列化（L11）
+  \item 用 Adam 的学习率直接套到 SGD
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{检查题}
+\begin{enumerate}
+  \item 推导动量等效学习率 $\eta/(1-\beta)$ 的近似。
+  \item 第 1 步 Adam 的 $\hat v_1$ 等于多少？不修正会怎样？
+  \item 构造一个条件数很大的二次函数，比较 SGD 与 Adam 的收敛轨迹。
+\end{enumerate}
+\end{frame}
+
+\begin{frame}[t]{下一讲}
+L10 卷积与 im2col：把局部运算变成矩阵乘。
+\end{frame}
+
+\end{document}

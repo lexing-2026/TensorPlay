@@ -1,0 +1,104 @@
+\input{common/theme.tex}
+
+\title[L01]{框架解剖}
+\subtitle{从「能跑模型」到「能解释框架」}
+
+\begin{document}
+
+\titleslide
+
+\begin{frame}[t]{本讲回答}
+\begin{itemize}
+  \item 一个框架由哪几层组成？
+  \item 每层的不可替代性是什么？
+  \item 为什么先定结构，再写算子？
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{四层结构}
+\small
+\begin{tabular}{@{}p{0.14\textwidth}p{0.42\textwidth}p{0.28\textwidth}@{}}
+\toprule
+层 & 职责 & 本课对象 \\
+\midrule
+数据 & 存数值、形状、梯度 & \texttt{Tensor} \\
+算子 & 一次计算 + 局部导数 & \texttt{Operator} \\
+图与调度 & 记录依赖、定序、管生命周期 & \texttt{backward()} \\
+训练栈 & 层、损失、优化器、序列化 & \texttt{Module} \\
+\bottomrule
+\end{tabular}
+
+\vspace{1em}
+每层只做一件事：数据不负责求导，算子不知道整张图，调度不碰数值。
+\end{frame}
+
+\begin{frame}[t]{三个不变量}
+\begin{enumerate}
+  \item \textbf{形状一致}：输出可预测，梯度与输入同形
+  \item \textbf{梯度累加}：多路径共享同一张量时相加
+  \item \textbf{图无环}：前向只依赖已存在张量 $\Rightarrow$ DAG
+\end{enumerate}
+
+\vspace{1em}
+\begin{keypoint}
+后面每一讲都在维护这三条。任何「能跑但算错」的实现，都是某一条被悄悄破坏。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t,fragile]{接口骨架}
+\begin{lstlisting}[language=Python]
+class Tensor:
+    def __init__(self, data, op=None):
+        self.data = np.asarray(data, np.float32)
+        self.grad, self.op = None, op
+
+class Operator:
+    def __call__(self, *inputs):
+        out = Tensor(self.forward(*[x.data for x in inputs]), op=self)
+        self.inp, self.out = inputs, out
+        return out
+    def forward(self, *arrays): ...
+    def backward(self, grad): ...
+\end{lstlisting}
+骨架只固定「谁记录什么」，不预设反向怎么写——那是 L04–L05 的事。
+\end{frame}
+
+\begin{frame}[t]{一次前向留下了什么}
+\begin{itemize}
+  \item 张量：数值、形状、梯度槽、出身（\texttt{op}）
+  \item 算子：输入列表、输出张量、深度（\texttt{rank}）
+  \item 图：由 \texttt{op} $\to$ \texttt{inp} $\to$ \texttt{op} 串起来的依赖
+\end{itemize}
+
+\vspace{0.8em}
+反向只需要这三样，不需要重跑前向。
+\end{frame}
+
+\begin{frame}[t]{为什么不用现成库}
+NumPy 会算，但不记账；成熟框架会记账，但 \texttt{backward()} 是黑箱。
+
+\vspace{0.8em}
+本课要建的是\textbf{黑箱内部地图}：数字从哪来、每一步为什么这么走、错在哪一层。
+\end{frame}
+
+\begin{frame}[t]{常见误区}
+\begin{itemize}
+  \item 把「图」当成网络结构图（它是算子依赖图）
+  \item 以为反向要重算前向（它是 VJP，同阶代价）
+  \item 跳过形状约定直接写算子（大部分调试时间花在这里）
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{检查题}
+\begin{enumerate}
+  \item 用四层结构描述一个你熟悉的系统。
+  \item 没有 \texttt{Tensor.op}，反向还能做吗？要补什么？
+  \item 举一个「前向能跑、反向必错」的例子。
+\end{enumerate}
+\end{frame}
+
+\begin{frame}[t]{下一讲}
+L02 张量与形状：先把形状契约钉死。
+\end{frame}
+
+\end{document}

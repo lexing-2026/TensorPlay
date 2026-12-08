@@ -1,0 +1,108 @@
+\input{common/theme.tex}
+
+\title[L12]{工程化与走向生产}
+\subtitle{教学实现离生产还差什么}
+
+\begin{document}
+
+\titleslide
+
+\begin{frame}[t]{本讲回答}
+\begin{itemize}
+  \item 一个框架应该怎样分层，层间契约是什么？
+  \item 测试应该分几层，每层验证什么？
+  \item 性能问题怎么定位，而不是靠猜？
+  \item 教学实现与生产框架的真实差距在哪？
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{分层与契约}
+\begin{itemize}
+  \item 数值层：张量、dtype、设备、内存
+  \item 算子层：前向公式与局部 VJP
+  \item 图与调度层：依赖、顺序、生命周期
+  \item 训练栈：模块、损失、优化器、序列化
+\end{itemize}
+
+\begin{keypoint}
+每层只依赖下一层的契约，不反向调用。契约稳定，层内实现才能替换。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t]{测试分三层}
+\begin{itemize}
+  \item 单元测试：单算子梯度校验、形状、边界值
+  \item 集成测试：小网络端到端、单 batch 过拟合、序列化往返
+  \item 回归测试：固定随机种子，锁定损失曲线与基准数字
+\end{itemize}
+
+\vspace{0.4em}
+单元测试证明「公式对」，集成测试证明「接起来对」，回归测试证明「今天还对」。
+\end{frame}
+
+\begin{frame}[t]{性能：先测量，再优化}
+\begin{itemize}
+  \item 用 profiler 找热点，不靠直觉
+  \item 区分带宽受限与计算受限（L03 的算术强度）
+  \item 一次只改一个变量，保留基准脚本与机器信息
+  \item 优化后必须重跑正确性测试
+\end{itemize}
+
+\begin{keypoint}
+没有测量的优化，是把不确定性从「性能」转移到「正确性」。
+\end{keypoint}
+\end{frame}
+
+\begin{frame}[t]{教学实现与生产的差距}
+生产版在五个方向上多做了事：
+\begin{itemize}
+  \item \textbf{设备}：GPU/NPU 内核、显存管理、异步执行
+  \item \textbf{并行}：数据并行、张量并行、通信重叠
+  \item \textbf{数值}：混合精度、溢出保护、确定性开关
+  \item \textbf{兼容}：版本迁移、序列化向后兼容、ABI 稳定
+  \item \textbf{规模}：分布式检查点、容错、可观测性
+\end{itemize}
+
+\vspace{0.4em}
+教学版把每条都简化成一句话，但保留了它们的\textbf{位置}——知道该在哪加。
+\end{frame}
+
+\begin{frame}[t]{结课项目的标准}
+一份可复现的实验，至少包含：
+\begin{enumerate}
+  \item 问题：要验证什么假设
+  \item 方法：实现与对照
+  \item 结果：数字、曲线、误差棒
+  \item 误差分析：为什么有偏差，来自哪里
+  \item 复现：一条命令、固定种子、机器信息
+\end{enumerate}
+\end{frame}
+
+\begin{frame}[t]{常见误区}
+\begin{itemize}
+  \item 层间互相调用，改一处牵动全身
+  \item 只有端到端测试，出错无法定位
+  \item 优化不看 profiler，凭感觉改代码
+  \item 报告只写「更快了」，没有数字与条件
+\end{itemize}
+\end{frame}
+
+\begin{frame}[t]{检查题}
+\begin{enumerate}
+  \item 为你的引擎画出四层结构，标出每层对外契约。
+  \item 设计三个测试：分别能抓住形状错、公式错、集成错。
+  \item 选一个算子做 profiling，说明瓶颈是带宽还是计算。
+\end{enumerate}
+\end{frame}
+
+\begin{frame}[t]{课程之后}
+把引擎推到生产，有两条路：
+\begin{itemize}
+  \item 往下：内核与编译器（\texttt{p10/}）
+  \item 往横：分布式、混合精度、可观测性
+\end{itemize}
+
+本课给的是地图，不是终点。
+\end{frame}
+
+\end{document}
