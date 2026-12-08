@@ -9,7 +9,18 @@ from tensorplay.utils._dispatch import (
     TensorPlayDispatchMode,
     _disable_current_modes,
     _get_current_dispatch_mode,
+    _get_current_dispatch_mode_stack,
+    _len_dispatch_mode_stack,
+    _pop_mode_temporarily,
     is_in_tensorplay_dispatch_mode,
+)
+from tensorplay.overrides import (
+    TensorPlayFunctionMode,
+    _disable_tensorplay_function,
+    _get_current_function_mode,
+    handle_tensorplay_function,
+    has_tensorplay_function,
+    wrap_tensorplay_function,
 )
 
 ops = getattr(tp.ops, NATIVE_NAMESPACE)
@@ -259,3 +270,200 @@ def test_conversions_are_seen_whole_and_composites_keep_history():
     assert flat.grad_fn is not None
     flat.sum().backward()
     assert tp.equal(a.grad, tp.ones(2, 3, 2))
+
+
+# ---- function-hook protocol -------------------------------------------------
+
+class Hook:
+    """A non-tensor type that answers the function-hook protocol."""
+
+    def __init__(self, result="hooked"):
+        self.result = result
+        self.calls = []
+
+    def __tensorplay_function__(self, func, types_, args=(), kwargs=None):
+        self.calls.append((func, types_, args, kwargs))
+        return self.result
+
+
+class PassThroughMode(TensorPlayDispatchMode):
+    def __tensorplay_dispatch__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {}))
+
+
+def test_function_hook_receives_the_public_api():
+    hook = Hook()
+    assert tp.sum(hook) == "hooked"
+    func, types_, args, _kwargs = hook.calls[0]
+    assert func is tp.sum
+    assert types_ == (type(hook),)
+    assert args == (hook,)
+
+
+def test_function_hook_reports_the_overloaded_types():
+    hook = Hook()
+    handle_tensorplay_function(tp.sin, [hook], hook)
+    assert hook.calls[0][1] == (type(hook),)
+
+
+def test_function_hook_result_is_returned_unchanged():
+    sentinel = tp.tensor([-1.0])
+    hook = Hook(sentinel)
+    assert tp.sin(hook) is sentinel
+
+
+def test_notimplemented_falls_through_in_derivation_order():
+    class Base(Hook):
+        def __tensorplay_function__(self, func, types_, args=(), kwargs=None):
+            return "base"
+
+    class Derived(Base):
+        def __tensorplay_function__(self, func, types_, args=(), kwargs=None):
+            return "derived"
+
+    assert handle_tensorplay_function(tp.sin, [Base(), Derived()], Base()) == "derived"
+
+
+def test_notimplemented_from_every_hook_raises():
+    class Declining:
+        def __tensorplay_function__(self, func, types_, args=(), kwargs=None):
+            return NotImplemented
+
+    with pytest.raises(TypeError, match="no implementation found"):
+        handle_tensorplay_function(tp.sin, [Declining()], Declining())
+
+
+def test_has_tensorplay_function_ignores_plain_values():
+    assert not has_tensorplay_function([tp.ones(2), [1, 2], 3])
+    assert has_tensorplay_function([Hook()])
+
+
+def test_disabling_hook_discovery_hides_the_hooks():
+    assert has_tensorplay_function([Hook()])
+    with _disable_tensorplay_function():
+        assert not has_tensorplay_function([Hook()])
+    assert has_tensorplay_function([Hook()])
+
+
+def test_wrap_tensorplay_function_runs_the_dispatcher():
+    @wrap_tensorplay_function(lambda first, second: (first, second))
+    def combine(first, second):
+        return "plain"
+
+    hook = Hook("sentinel")
+    assert combine(hook, 1) == "sentinel"
+    func, _types, args, _kwargs = hook.calls[0]
+    # The hook sees the wrapped function, not the raw body.
+    assert func is combine
+    assert args == (hook, 1)
+    # Without a hook the body runs directly.
+    assert combine(tp.ones(1), tp.ones(1)) == "plain"
+
+
+def test_function_mode_is_consulted_before_object_hooks():
+    class Override(TensorPlayFunctionMode):
+        def __tensorplay_function__(self, func, types_, args=(), kwargs=None):
+            return "mode"
+
+    with Override():
+        assert tp.add(Hook(), tp.ones(1)) == "mode"
+
+
+def test_function_mode_forwards_by_default():
+    value = tp.tensor([0.0])
+    with TensorPlayFunctionMode():
+        assert tp.sin(value).tolist() == [0.0]
+
+
+def test_function_mode_stack_is_visible():
+    assert _get_current_function_mode() is None
+    with TensorPlayFunctionMode() as mode:
+        assert _get_current_function_mode() is mode
+    assert _get_current_function_mode() is None
+
+
+# ---- dispatch-mode stack ----------------------------------------------------
+
+def test_mode_stack_accessors():
+    outer, inner = PassThroughMode(), PassThroughMode()
+    with outer:
+        with inner:
+            assert _len_dispatch_mode_stack() == 2
+            assert _get_current_dispatch_mode() is inner
+            assert _get_current_dispatch_mode_stack() == [outer, inner]
+    assert _len_dispatch_mode_stack() == 0
+
+
+def test_pop_mode_temporarily_hides_the_innermost():
+    outer, inner = PassThroughMode(), PassThroughMode()
+    with outer:
+        with inner:
+            with _pop_mode_temporarily() as popped:
+                assert popped is inner
+                assert _get_current_dispatch_mode() is outer
+                assert _len_dispatch_mode_stack() == 1
+            assert _get_current_dispatch_mode() is inner
+
+
+def test_disable_current_modes_yields_the_popped_modes():
+    outer, inner = PassThroughMode(), PassThroughMode()
+    with outer:
+        with inner:
+            with _disable_current_modes() as popped:
+                assert popped == [outer, inner]
+                assert _len_dispatch_mode_stack() == 0
+            assert _len_dispatch_mode_stack() == 2
+
+
+def test_a_mode_that_declines_every_operator_reports_it():
+    class Declining(TensorPlayDispatchMode):
+        def __tensorplay_dispatch__(self, func, types, args=(), kwargs=None):
+            return NotImplemented
+
+    with pytest.raises(TypeError, match="NotImplemented"):
+        with Declining():
+            tp.tensor([1.0]).neg()
+
+
+def test_the_same_mode_instance_can_be_nested():
+    mode = PassThroughMode()
+    with mode:
+        with mode:
+            assert _len_dispatch_mode_stack() == 2
+        assert _len_dispatch_mode_stack() == 1
+    assert _len_dispatch_mode_stack() == 0
+
+
+def test_the_stack_is_clean_after_a_handler_failure():
+    class Boom(Exception):
+        pass
+
+    class Failing(TensorPlayDispatchMode):
+        def __tensorplay_dispatch__(self, func, types, args=(), kwargs=None):
+            raise Boom("handler failed")
+
+    with pytest.raises(Boom, match="handler failed"):
+        with Failing():
+            tp.tensor([1.0]).sin()
+    assert _get_current_dispatch_mode() is None
+    assert not is_in_tensorplay_dispatch_mode()
+
+
+def test_mode_receives_keyword_arguments():
+    class Capture(TensorPlayDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def __tensorplay_dispatch__(self, func, types, args=(), kwargs=None):
+            self.calls.append((func, args, kwargs))
+            return func(*args, **(kwargs or {}))
+
+    value = tp.tensor([1.0, 2.0])
+    with Capture() as mode:
+        out = tp.sum(value, dim=0, keepdim=True)
+    func, args, kwargs = mode.calls[0]
+    assert func.__name__ == "sum.dim_IntList"
+    assert args[0] is value and args[1] == [0] and args[2] is True
+    assert kwargs is not None
+    assert tuple(out.shape) == (1,)
