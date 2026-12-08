@@ -2397,8 +2397,9 @@ def test_nansum_nanmean_logcumsumexp():
     assert tuple(tp.nanmean(x, dim=0).shape) == (3,)
     assert tuple(tp.nanmean(x, dim=1, keepdim=True).shape) == (2, 1)
     assert tuple(tp.nanmean(x).shape) == ()
-    # narrow floating types accumulate at single precision
-    assert tp.nanmean(_meta(2, dtype=tp.float16)).dtype == tp.float32
+    # a narrow float accumulates wider but answers in its own width
+    assert tp.nanmean(_meta(2, dtype=tp.float16)).dtype == tp.float16
+    assert tp.nanmean(_meta(2, dtype=tp.bfloat16)).dtype == tp.bfloat16
     assert tp.nanmean(_meta(2, dtype=tp.float64)).dtype == tp.float64
     assert tp.nanmean(x, dim=0, dtype=tp.float64).dtype == tp.float64
     with pytest.raises(Exception):

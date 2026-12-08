@@ -625,9 +625,14 @@ Tensor nanmedian_cpu(const Tensor& self) {
         std::nth_element(values.begin(), middle, values.end());
         picked = Scalar(*middle);
     } else {
-        std::vector<int64_t> values(flat.numel());
+        // The whole-number reading is 64 bits wide whatever the operand is, so
+        // the elements are widened before they are read; reading the buffer
+        // through an int64 pointer would step over several narrow elements at
+        // a time and run past the end.
+        Tensor wide = self.to(DType::Int64).reshape({self.numel()});
+        std::vector<int64_t> values(static_cast<size_t>(wide.numel()));
         if (!values.empty()) {
-            const int64_t* data = flat.data_ptr<int64_t>();
+            const int64_t* data = wide.data_ptr<int64_t>();
             std::copy(data, data + values.size(), values.begin());
         }
         if (values.empty()) {
@@ -1270,11 +1275,12 @@ Tensor nanmean_cpu(const Tensor& self, std::optional<int64_t> dim_opt,
                                 dims, keepdim, DType::Int64);
     Tensor zero = count.eq(Scalar(0.0));
     Tensor quot = total.div(count);
+    // The quotient is formed in the accumulation lane; the answer returns in
+    // the operand's own width when the caller did not pin one, so a narrow
+    // float keeps its width the same way the plain mean does.
     return quot.masked_fill(
-        zero, Scalar(std::numeric_limits<double>::quiet_NaN()))
-        .to(acc_dt != DType::Undefined
-                ? acc_dt
-                : (isComplexType(self.dtype()) ? self.dtype() : total.dtype()));
+                zero, Scalar(std::numeric_limits<double>::quiet_NaN()))
+        .to(acc_dt != DType::Undefined ? acc_dt : self.dtype());
 }
 
 TENSORPLAY_LIBRARY_IMPL(CPU, ReduceKernels) {

@@ -348,11 +348,8 @@ Tensor nanmean_kernel(const Tensor& self, std::optional<int64_t> dim_opt,
     } else {
         for (int64_t i = 0; i < self.dim(); ++i) dims.push_back(i);
     }
-    // Narrow floating types accumulate in the single-precision lane.
-    const DType out_dt = acc_dt != DType::Undefined
-                             ? acc_dt
-                             : (isReducedFloatingType(self.dtype()) ? DType::Float32
-                                                                    : self.dtype());
+    // The answer keeps the operand's width unless the caller pins one.
+    const DType out_dt = acc_dt != DType::Undefined ? acc_dt : self.dtype();
     return empty_meta(reduce_out_shape(self, dims, keepdim), out_dt, self.device());
 }
 
