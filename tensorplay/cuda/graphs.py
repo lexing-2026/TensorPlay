@@ -73,8 +73,13 @@ def _resolve_pool(pool):
         return pool.pool_id
     if isinstance(pool, int):
         return pool
+    if isinstance(pool, (tuple, list)) and len(pool) >= 1 and isinstance(pool[0], int):
+        return pool[0]
+    pool_id_attr = getattr(pool, "id", None)
+    if isinstance(pool_id_attr, (tuple, list)) and len(pool_id_attr) >= 1 and isinstance(pool_id_attr[0], int):
+        return pool_id_attr[0]
     raise TypeError(
-        "pool must be None, an id from graph_pool_handle(), or another "
+        "pool must be None, an id from graph_pool_handle(), a MemPool, or another "
         f"CUDAGraph; got {type(pool).__name__}"
     )
 

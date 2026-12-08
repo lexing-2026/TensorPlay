@@ -10,6 +10,7 @@ see :func:`_record_memory_history` and :func:`_snapshot`.
 
 import collections
 import contextlib
+import ctypes
 import pickle
 import sys
 from typing import Any
@@ -674,34 +675,152 @@ def _set_allocator_settings(env: str) -> None:
     _lcuda.set_allocator_settings(env)
 
 
+_ACTIVE_PLUGGABLE_ALLOCATOR = None
+
+
 def get_allocator_backend() -> str:
-    r"""Returns the active allocator backend as a string. Always ``native`` here."""
-    return "native"
+    r"""Returns the active CUDA allocator backend: ``'native'`` or ``'pluggable'``."""
+    fn = getattr(tensorplay._C, "_cuda_getAllocatorBackend", None)
+    if fn is None:
+        return "native"
+    return fn()
 
 
-class CUDAPluggableAllocator:
-    r"""CUDA memory allocator plugin (not supported by this TensorPlay build)."""
+class _CUDAAllocator:
+    r"""Wrapper around a native CUDA allocator handle."""
 
-    def __init__(self, so_file: str, alloc_fn_name: str = "my_alloc", free_fn_name: str = "my_free"):
+    def __init__(self, allocator):
+        self._allocator = allocator
+
+    def allocator(self):
+        return self._allocator
+
+
+class CUDAPluggableAllocator(_CUDAAllocator):
+    r"""CUDA memory allocator dynamically loaded from a shared library.
+
+    The shared library must export C functions with signatures:
+      - ``void* alloc_fn(size_t size, int device, cudaStream_t stream)``
+      - ``void free_fn(void* ptr, size_t size, int device, cudaStream_t stream)``
+    """
+
+    def __init__(
+        self,
+        path_to_so_file: str,
+        alloc_fn_name: str = "my_alloc",
+        free_fn_name: str = "my_free",
+    ):
+        custom_fn = getattr(tensorplay._C, "_cuda_customAllocator", None)
+        if custom_fn is None:
+            raise RuntimeError(
+                "pluggable CUDA allocators are not supported by this TensorPlay build"
+            )
+        cdll = ctypes.CDLL(path_to_so_file)
+        alloc_sym = getattr(cdll, alloc_fn_name)
+        free_sym = getattr(cdll, free_fn_name)
+        alloc_ptr = ctypes.cast(alloc_sym, ctypes.c_void_p).value
+        free_ptr = ctypes.cast(free_sym, ctypes.c_void_p).value
+        if not alloc_ptr:
+            raise AssertionError(f"alloc_fn '{alloc_fn_name}' resolved to NULL")
+        if not free_ptr:
+            raise AssertionError(f"free_fn '{free_fn_name}' resolved to NULL")
+        self._cdll = cdll
+        self._allocator = custom_fn(alloc_ptr, free_ptr)
+
+
+def change_current_allocator(allocator) -> None:
+    r"""Replace the active process-wide CUDA memory allocator.
+
+    Must be called before any CUDA allocation has initialized the current
+    allocator; otherwise raises ``RuntimeError``.
+    """
+    global _ACTIVE_PLUGGABLE_ALLOCATOR
+    swap_fn = getattr(tensorplay._C, "_cuda_changeCurrentAllocator", None)
+    if swap_fn is None:
         raise RuntimeError(
             "pluggable CUDA allocators are not supported by this TensorPlay build"
         )
+    raw = allocator.allocator() if isinstance(allocator, _CUDAAllocator) else allocator
+    swap_fn(raw)
+    _ACTIVE_PLUGGABLE_ALLOCATOR = allocator
 
 
-def change_current_allocator(alloc):
-    r"""Change the currently used memory allocator (not supported by this build)."""
-    raise RuntimeError(
-        "pluggable CUDA allocators are not supported by this TensorPlay build"
-    )
+def _get_current_allocator() -> _CUDAAllocator:
+    r"""Return the currently active custom CUDA allocator handle, if any."""
+    get_fn = getattr(tensorplay._C, "_cuda_getAllocator", None)
+    if get_fn is None:
+        return _CUDAAllocator(None)
+    return _CUDAAllocator(get_fn())
 
 
 class MemPool:
-    r"""MemPool context (not supported by this TensorPlay build)."""
+    r"""Private memory pool managed by the CUDA caching allocator.
 
-    def __init__(self, *args, **kwargs):
+    Args:
+        allocator (optional): A :class:`CUDAPluggableAllocator` (or its
+            ``allocator()`` handle) used to service allocations routed to this
+            pool. If ``None``, uses the built-in caching allocator.
+        use_on_oom (bool): Allow default-pool allocations to reclaim unused
+            cached segments from this pool on out-of-memory before failing.
+        no_split (bool): Disable block splitting when reusing cached blocks
+            inside this pool.
+    """
+
+    def __init__(
+        self,
+        allocator=None,
+        use_on_oom: bool = False,
+        no_split: bool = False,
+    ):
+        pool_cls = getattr(tensorplay._C, "_MemPool", None)
+        if pool_cls is None:
+            raise RuntimeError("MemPool is not supported by this TensorPlay build")
+        raw = allocator.allocator() if isinstance(allocator, _CUDAAllocator) else allocator
+        self._keepalive = allocator
+        self._pool = pool_cls(raw, True, bool(use_on_oom), bool(no_split))
+
+    @property
+    def id(self) -> tuple[int, int]:
+        r"""Return the ``(pool_id, device_index)`` identifier of this pool."""
+        return self._pool.id
+
+    @property
+    def allocator(self):
+        r"""Return the custom allocator associated with this pool, or ``None``."""
+        return self._pool.allocator
+
+    def use_count(self) -> int:
+        r"""Return the live reference count of this memory pool."""
+        return self._pool.use_count()
+
+    def snapshot(self, include_traces: bool = True):
+        r"""Return the allocator segment snapshot filtered to this pool."""
+        return memory_snapshot(mempool_id=self.id, include_traces=include_traces)
+
+
+@contextlib.contextmanager
+def use_mem_pool(pool: MemPool, device=None):
+    r"""Context manager routing current-thread CUDA allocations to ``pool``.
+
+    Args:
+        pool (MemPool): Target memory pool.
+        device (Device or int, optional): Device index to route. Defaults to
+            the current CUDA device.
+    """
+    begin_fn = getattr(tensorplay._C, "_cuda_beginAllocateCurrentThreadToPool", None)
+    end_fn = getattr(tensorplay._C, "_cuda_endAllocateCurrentThreadToPool", None)
+    release_fn = getattr(tensorplay._C, "_cuda_releaseMemPool", None)
+    if begin_fn is None or end_fn is None or release_fn is None:
         raise RuntimeError("MemPool is not supported by this TensorPlay build")
-
-
-def use_mem_pool(pool):
-    r"""Route allocations to a MemPool (not supported by this build)."""
-    raise RuntimeError("MemPool is not supported by this TensorPlay build")
+    device_index = (
+        tensorplay.cuda.current_device()
+        if device is None
+        else _get_device_index(device)
+    )
+    pool_id = pool.id
+    begin_fn(device_index, pool_id)
+    try:
+        yield
+    finally:
+        end_fn(device_index, pool_id)
+        release_fn(device_index, pool_id)

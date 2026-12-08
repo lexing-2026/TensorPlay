@@ -1,5 +1,6 @@
 #include "Allocator.h"
 #include "CUDAGraph.h"
+#include "CUDAMemPool.h"
 #include "CUDARuntime.h"
 #include "Device.h"
 #include "Exception.h"
@@ -584,19 +585,54 @@ struct ActiveCapture {
 
 struct GraphPool {
     // Free blocks parked after release.  They stay exclusive to this pool so
-    // a later capture-time allocation can reuse them, but no eager path can.
+    // a later allocation routed to this pool can reuse them, while unrelated
+    // eager paths do not.
     std::map<size_t, std::vector<std::shared_ptr<Block>>> small;
     std::map<size_t, std::vector<std::shared_ptr<Block>>> large;
     // Address-ordered index of every parked block, enabling split-remainder
-    // coalescing so mixed-size captures sharing one pool cannot shred it into
-    // unusable slivers over time.
+    // coalescing so mixed-size allocations sharing one pool cannot shred it
+    // into unusable slivers over time.
     std::map<uintptr_t, std::shared_ptr<Block>> free_by_addr;
     // Segments cudaMalloc'd while this pool was the routing target.  Their
-    // backing memory is returned to CUDA only by releasePool().
+    // backing memory is returned to CUDA when the pool is released or emptied.
     std::vector<Segment*> segments;
-    // Set when the last referencing graph reset while captured tensors were
-    // still alive.  Segments are reclaimed lazily by the free path.
+    // Reference count covering MemPool handles, active use_mem_pool scopes,
+    // and CUDAGraph ownership.
+    int use_count = 0;
+    bool graph_owned = false;
+    bool use_on_oom = false;
+    bool no_split = false;
+    // Optional per-pool custom allocator (e.g. CUDAPluggableAllocator).
+    std::shared_ptr<CUDAPluggableAllocator> custom_allocator;
+    // Set when use_count reaches 0 while tensors from this pool are still
+    // alive. Segments are reclaimed lazily by the free path.
     bool pending_release = false;
+};
+
+struct ThreadMemPoolEntry {
+    int device = -1;
+    uint64_t pool_id = 0;
+};
+
+thread_local std::vector<ThreadMemPoolEntry> tls_mem_pool_stack;
+
+uint64_t currentThreadMemPool(int device) {
+    for (auto it = tls_mem_pool_stack.rbegin(); it != tls_mem_pool_stack.rend();
+         ++it) {
+        if (it->device == device) return it->pool_id;
+    }
+    return 0;
+}
+
+struct GlobalCustomAllocatorState {
+    std::mutex mutex;
+    std::shared_ptr<CUDAPluggableAllocator> allocator;
+    std::atomic<bool> initialized{false};
+
+    static GlobalCustomAllocatorState& instance() {
+        static auto* state = new GlobalCustomAllocatorState();
+        return *state;
+    }
 };
 
 struct alignas(64) DeviceAllocator {
@@ -669,6 +705,9 @@ public:
                     pool_target = capture.pool_id;
                     break;
                 }
+            }
+            if (pool_target == 0) {
+                pool_target = currentThreadMemPool(device);
             }
             if (pool_target == 0) {
                 if (global_active_captures_.load(std::memory_order_acquire) == 0) {
@@ -815,6 +854,12 @@ public:
                     }
                 }
                 error = cudaMalloc(&ptr, rounded);
+                if (error == cudaErrorMemoryAllocation && pool_target == 0) {
+                    (void)cudaGetLastError();
+                    if (reclaimUseOnOomPools(dev, device)) {
+                        error = cudaMalloc(&ptr, rounded);
+                    }
+                }
             }
         }
 
@@ -1157,6 +1202,11 @@ public:
             } else if (dev.pools.find(pool_id) == dev.pools.end()) {
                 dev.pools[pool_id] = GraphPool{};
             }
+            GraphPool& pool = dev.pools[pool_id];
+            if (!pool.graph_owned) {
+                pool.graph_owned = true;
+                pool.use_count++;
+            }
             dev.active_captures.push_back(ActiveCapture{pool_id, device, stream.stream()});
         }
         {
@@ -1243,6 +1293,15 @@ public:
                              "its capture is open");
                 }
             }
+            if (it->second.graph_owned) {
+                it->second.graph_owned = false;
+                if (it->second.use_count > 0) {
+                    it->second.use_count--;
+                }
+            }
+            if (it->second.use_count > 0) {
+                return;
+            }
             if (poolLiveRefsLocked(it->second) != 0) {
                 it->second.pending_release = true;
                 return;
@@ -1255,6 +1314,248 @@ public:
             pool_to_device_.erase(pool_id);
         }
         freeSegmentsUnlocked(segments_to_free);
+    }
+
+    uint64_t createOrIncrefPool(
+        int device,
+        uint64_t pool_id,
+        std::shared_ptr<CUDAPluggableAllocator> allocator,
+        bool use_on_oom,
+        bool no_split) {
+        device = normalizeDevice(device);
+        DeviceAllocator& dev = deviceAllocator(device);
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            if (pool_id == 0) {
+                pool_id = next_pool_id_.fetch_add(1, std::memory_order_relaxed);
+            }
+            auto it = dev.pools.find(pool_id);
+            if (it == dev.pools.end()) {
+                GraphPool pool;
+                pool.use_count = 1;
+                pool.use_on_oom = use_on_oom;
+                pool.no_split = no_split;
+                pool.custom_allocator = std::move(allocator);
+                dev.pools[pool_id] = std::move(pool);
+            } else {
+                it->second.use_count++;
+                if (allocator && !it->second.custom_allocator) {
+                    it->second.custom_allocator = std::move(allocator);
+                }
+                if (use_on_oom) it->second.use_on_oom = true;
+                if (no_split) it->second.no_split = true;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> reg_lock(pool_registry_mutex_);
+            pool_to_device_[pool_id] = device;
+        }
+        return pool_id;
+    }
+
+    int getPoolUseCount(int device, uint64_t pool_id) {
+        device = normalizeDevice(device);
+        DeviceAllocator& dev = deviceAllocator(device);
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        auto it = dev.pools.find(pool_id);
+        return it == dev.pools.end() ? 0 : it->second.use_count;
+    }
+
+    void setPoolUseOnOOM(int device, uint64_t pool_id, bool use_on_oom) {
+        device = normalizeDevice(device);
+        DeviceAllocator& dev = deviceAllocator(device);
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        auto it = dev.pools.find(pool_id);
+        if (it != dev.pools.end()) {
+            it->second.use_on_oom = use_on_oom;
+        }
+    }
+
+    void setPoolNoSplit(int device, uint64_t pool_id) {
+        device = normalizeDevice(device);
+        DeviceAllocator& dev = deviceAllocator(device);
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        auto it = dev.pools.find(pool_id);
+        if (it != dev.pools.end()) {
+            it->second.no_split = true;
+        }
+    }
+
+    void beginAllocateCurrentThreadToPool(int device, uint64_t pool_id) {
+        device = normalizeDevice(device);
+        DeviceAllocator& dev = deviceAllocator(device);
+        std::shared_ptr<CUDAPluggableAllocator> custom_alloc;
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            auto it = dev.pools.find(pool_id);
+            if (it == dev.pools.end()) {
+                GraphPool pool;
+                pool.use_count = 1;
+                dev.pools[pool_id] = std::move(pool);
+            } else {
+                it->second.use_count++;
+                custom_alloc = it->second.custom_allocator;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> reg_lock(pool_registry_mutex_);
+            pool_to_device_[pool_id] = device;
+        }
+        tls_mem_pool_stack.push_back(ThreadMemPoolEntry{device, pool_id});
+        if (custom_alloc) {
+            custom_alloc->beginAllocateToPool(device, pool_id);
+        }
+    }
+
+    void endAllocateCurrentThreadToPool(int device, uint64_t pool_id) {
+        device = normalizeDevice(device);
+        for (auto it = tls_mem_pool_stack.rbegin();
+             it != tls_mem_pool_stack.rend(); ++it) {
+            if (it->device == device && it->pool_id == pool_id) {
+                tls_mem_pool_stack.erase(std::next(it).base());
+                break;
+            }
+        }
+        DeviceAllocator& dev = deviceAllocator(device);
+        std::shared_ptr<CUDAPluggableAllocator> custom_alloc;
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            auto it = dev.pools.find(pool_id);
+            if (it != dev.pools.end()) {
+                custom_alloc = it->second.custom_allocator;
+            }
+        }
+        if (custom_alloc) {
+            custom_alloc->endAllocateToPool(device, pool_id);
+        }
+    }
+
+    void releaseMemPool(int device, uint64_t pool_id) {
+        if (pool_id == 0) return;
+        int resolved = device < 0 ? lookupPoolDevice(pool_id) : normalizeDevice(device);
+        if (resolved < 0) return;
+        DeviceAllocator& dev = deviceAllocator(resolved);
+        std::vector<std::tuple<void*, size_t, int>> segments_to_free;
+        std::shared_ptr<CUDAPluggableAllocator> custom_alloc;
+        bool erased = false;
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            auto it = dev.pools.find(pool_id);
+            if (it == dev.pools.end()) return;
+            custom_alloc = it->second.custom_allocator;
+            if (it->second.use_count > 0) {
+                it->second.use_count--;
+            }
+            if (it->second.use_count > 0) {
+                return;
+            }
+            for (const auto& capture : dev.active_captures) {
+                if (capture.pool_id == pool_id) {
+                    return;
+                }
+            }
+            it->second.pending_release = true;
+            if (poolLiveRefsLocked(it->second) == 0) {
+                erased = tryReleasePendingPoolLocked(dev, pool_id, segments_to_free);
+            }
+        }
+        if (erased) {
+            std::lock_guard<std::mutex> reg_lock(pool_registry_mutex_);
+            pool_to_device_.erase(pool_id);
+            if (custom_alloc) {
+                custom_alloc->releasePool(resolved, pool_id);
+            }
+        }
+        freeSegmentsUnlocked(segments_to_free);
+    }
+
+    bool emptyPoolCacheLocked(
+        DeviceAllocator& dev,
+        GraphPool& pool,
+        std::vector<std::tuple<void*, size_t, int>>& segments_to_free) {
+        bool freed_any = false;
+        std::vector<Segment*> remaining;
+        remaining.reserve(pool.segments.size());
+        for (Segment* segment : pool.segments) {
+            auto addr_it = pool.free_by_addr.find(
+                reinterpret_cast<uintptr_t>(segment->ptr));
+            const bool wholly_idle =
+                segment->block_count == 1 &&
+                addr_it != pool.free_by_addr.end() &&
+                addr_it->second->segment == segment &&
+                addr_it->second->size == segment->size;
+            if (!wholly_idle) {
+                remaining.push_back(segment);
+                continue;
+            }
+            auto block = addr_it->second;
+            eraseGraphCachedLocked(pool, block);
+            segments_to_free.emplace_back(segment->ptr, segment->size,
+                                          segment->device);
+            const StatPool pool_idx = segment->is_small ? kStatSmall : kStatLarge;
+            dev.stats.segment[kStatAll].decrease(1);
+            dev.stats.segment[pool_idx].decrease(1);
+            dev.stats.reserved_bytes[kStatAll].decrease(segment->size);
+            dev.stats.reserved_bytes[pool_idx].decrease(segment->size);
+            dev.stats.num_device_free++;
+            dev.segments.erase(segment->ptr);
+            freed_any = true;
+        }
+        pool.segments.swap(remaining);
+        return freed_any;
+    }
+
+    void emptyPoolCache(int device, uint64_t pool_id) {
+        if (pool_id == 0) return;
+        int resolved = device < 0 ? lookupPoolDevice(pool_id) : normalizeDevice(device);
+        if (resolved < 0) return;
+        DeviceAllocator& dev = deviceAllocator(resolved);
+        std::vector<std::tuple<void*, size_t, int>> segments_to_free;
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            auto it = dev.pools.find(pool_id);
+            if (it == dev.pools.end()) return;
+            emptyPoolCacheLocked(dev, it->second, segments_to_free);
+        }
+        freeSegmentsUnlocked(segments_to_free);
+    }
+
+    bool reclaimUseOnOomPools(DeviceAllocator& dev, int device) {
+        (void)device;
+        std::vector<std::tuple<void*, size_t, int>> segments_to_free;
+        bool freed_any = false;
+        {
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            for (auto& [pid, pool] : dev.pools) {
+                if (!pool.use_on_oom) continue;
+                if (emptyPoolCacheLocked(dev, pool, segments_to_free)) {
+                    freed_any = true;
+                }
+            }
+        }
+        freeSegmentsUnlocked(segments_to_free);
+        return freed_any;
+    }
+
+    std::shared_ptr<CUDAPluggableAllocator> activePoolCustomAllocator(
+        int device, cudaStream_t stream) {
+        device = normalizeDevice(device);
+        DeviceAllocator& dev = deviceAllocator(device);
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        uint64_t pool_target = 0;
+        for (const auto& capture : dev.active_captures) {
+            if (capture.stream == stream) {
+                pool_target = capture.pool_id;
+                break;
+            }
+        }
+        if (pool_target == 0) {
+            pool_target = currentThreadMemPool(device);
+        }
+        if (pool_target == 0) return nullptr;
+        auto it = dev.pools.find(pool_target);
+        if (it == dev.pools.end()) return nullptr;
+        return it->second.custom_allocator;
     }
 
     std::unordered_map<std::string, uint64_t> memoryStatsSnapshot(int device) {
@@ -1776,7 +2077,7 @@ private:
                 bucket.erase(bucket_it);
                 if (bucket.empty()) pmap.erase(it);
                 pool.free_by_addr.erase(reinterpret_cast<uintptr_t>(block->ptr));
-                if (block->size > rounded) {
+                if (!pool.no_split && block->size > rounded) {
                     auto remainder = std::make_shared<Block>();
                     remainder->ptr = static_cast<char*>(block->ptr) + rounded;
                     remainder->size = block->size - rounded;
@@ -2451,6 +2752,254 @@ void annotate_allocation(void* address, const std::string& metadata) {
     AllocatorState::instance().annotateBlock(address, metadata);
 }
 
+// ---------------------------------------------------------------------------
+// CUDAPluggableAllocator & CUDAMemPool
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct PluggableAllocCtx {
+    std::shared_ptr<CUDAPluggableAllocator> allocator;
+    void* ptr = nullptr;
+};
+
+void pluggableReleaseCtx(void* raw) noexcept {
+    if (!raw) return;
+    auto* ctx = static_cast<PluggableAllocCtx*>(raw);
+    if (ctx->allocator && ctx->ptr) {
+        ctx->allocator->freePtr(ctx->ptr);
+    }
+    delete ctx;
+}
+
+}  // namespace
+
+CUDAPluggableAllocator::CUDAPluggableAllocator(AllocFn alloc_fn, FreeFn free_fn)
+    : alloc_fn_(std::move(alloc_fn)), free_fn_(std::move(free_fn)) {
+    TP_CHECK(static_cast<bool>(alloc_fn_),
+             "CUDAPluggableAllocator requires a non-null alloc function");
+    TP_CHECK(static_cast<bool>(free_fn_),
+             "CUDAPluggableAllocator requires a non-null free function");
+}
+
+std::shared_ptr<CUDAPluggableAllocator>
+CUDAPluggableAllocator::createFromPointers(uintptr_t alloc_fn_ptr,
+                                           uintptr_t free_fn_ptr) {
+    TP_CHECK(alloc_fn_ptr != 0,
+             "CUDAPluggableAllocator: alloc_fn pointer must be non-null");
+    TP_CHECK(free_fn_ptr != 0,
+             "CUDAPluggableAllocator: free_fn pointer must be non-null");
+    using RawAllocFn = void* (*)(size_t, int, cudaStream_t);
+    using RawFreeFn = void (*)(void*, size_t, int, cudaStream_t);
+    auto raw_alloc = reinterpret_cast<RawAllocFn>(alloc_fn_ptr);
+    auto raw_free = reinterpret_cast<RawFreeFn>(free_fn_ptr);
+    return std::make_shared<CUDAPluggableAllocator>(
+        [raw_alloc](size_t size, int device, cudaStream_t stream) -> void* {
+            return raw_alloc(size, device, stream);
+        },
+        [raw_free](void* ptr, size_t size, int device, cudaStream_t stream) {
+            raw_free(ptr, size, device, stream);
+        });
+}
+
+void CUDAPluggableAllocator::set_init_fn(InitFn fn) { init_fn_ = std::move(fn); }
+void CUDAPluggableAllocator::set_reset_fn(ResetFn fn) { reset_fn_ = std::move(fn); }
+void CUDAPluggableAllocator::set_memory_fraction_fn(MemoryFractionFn fn) {
+    memory_fraction_fn_ = std::move(fn);
+}
+void CUDAPluggableAllocator::set_base_alloc_fn(BaseAllocFn fn) {
+    base_alloc_fn_ = std::move(fn);
+}
+void CUDAPluggableAllocator::set_record_stream_fn(RecordStreamFn fn) {
+    record_stream_fn_ = std::move(fn);
+}
+void CUDAPluggableAllocator::set_begin_allocate_to_pool_fn(BeginPoolFn fn) {
+    begin_pool_fn_ = std::move(fn);
+}
+void CUDAPluggableAllocator::set_end_allocate_to_pool_fn(EndPoolFn fn) {
+    end_pool_fn_ = std::move(fn);
+}
+void CUDAPluggableAllocator::set_release_pool_fn(ReleasePoolFn fn) {
+    release_pool_fn_ = std::move(fn);
+}
+
+void CUDAPluggableAllocator::init(int device_count) {
+    if (init_fn_) init_fn_(device_count);
+    initialized_.store(true, std::memory_order_release);
+}
+
+bool CUDAPluggableAllocator::initialized() const {
+    return initialized_.load(std::memory_order_acquire);
+}
+
+void CUDAPluggableAllocator::setMemoryFraction(double fraction, int device) {
+    if (memory_fraction_fn_) memory_fraction_fn_(fraction, device);
+}
+
+void* CUDAPluggableAllocator::getBaseAllocation(void* ptr, size_t* size) {
+    if (base_alloc_fn_) return base_alloc_fn_(ptr, size);
+    return ptr;
+}
+
+void CUDAPluggableAllocator::recordStream(void* ptr, cudaStream_t stream) {
+    if (record_stream_fn_) record_stream_fn_(ptr, stream);
+}
+
+void CUDAPluggableAllocator::beginAllocateToPool(int device, uint64_t pool_id) {
+    if (begin_pool_fn_) begin_pool_fn_(device, pool_id);
+}
+
+void CUDAPluggableAllocator::endAllocateToPool(int device, uint64_t pool_id) {
+    if (end_pool_fn_) end_pool_fn_(device, pool_id);
+}
+
+void CUDAPluggableAllocator::releasePool(int device, uint64_t pool_id) {
+    if (release_pool_fn_) release_pool_fn_(device, pool_id);
+}
+
+void CUDAPluggableAllocator::emptyCache() {
+    if (reset_fn_) reset_fn_();
+}
+
+DataPtr CUDAPluggableAllocator::allocate(size_t nbytes, int device,
+                                         cudaStream_t stream) {
+    if (nbytes == 0) {
+        return DataPtr(nullptr, nullptr, Device(DeviceType::CUDA, device));
+    }
+    CUDAGuard guard(device);
+    void* ptr = alloc_fn_(nbytes, device, stream);
+    TP_CHECK(ptr != nullptr,
+             "CUDAPluggableAllocator alloc_fn returned nullptr for ", nbytes,
+             " bytes on cuda:", device);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        metadata_[ptr] = PluggableAllocationMetadata{nbytes, device, stream};
+    }
+    prof::mem_record_alloc(ptr, static_cast<int64_t>(nbytes), /*cuda=*/true,
+                           static_cast<int32_t>(device),
+                           reinterpret_cast<int64_t>(stream));
+    auto* ctx = new PluggableAllocCtx{shared_from_this(), ptr};
+    return DataPtr(ptr, ctx, &pluggableReleaseCtx,
+                   Device(DeviceType::CUDA, device));
+}
+
+void CUDAPluggableAllocator::freePtr(void* ptr) noexcept {
+    if (!ptr) return;
+    PluggableAllocationMetadata meta;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = metadata_.find(ptr);
+        if (it != metadata_.end()) {
+            meta = it->second;
+            metadata_.erase(it);
+            found = true;
+        }
+    }
+    if (!found) return;
+    try {
+        prof::mem_record_free(ptr, static_cast<int64_t>(meta.size),
+                              /*cuda=*/true, static_cast<int32_t>(meta.device),
+                              reinterpret_cast<int64_t>(meta.stream));
+        CUDAGuard guard(meta.device);
+        free_fn_(ptr, meta.size, meta.device, meta.stream);
+    } catch (...) {
+        // Deleters must remain noexcept.
+    }
+}
+
+void changeCurrentCUDAAllocator(
+    std::shared_ptr<CUDAPluggableAllocator> allocator) {
+    TP_CHECK(allocator != nullptr,
+             "change_current_allocator: allocator must not be None");
+    auto& state = GlobalCustomAllocatorState::instance();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.initialized.load(std::memory_order_acquire)) {
+        TP_THROW(RuntimeError,
+                 "Can't swap an already initialized CUDA allocator");
+    }
+    state.allocator = std::move(allocator);
+    state.allocator->init(deviceCount());
+}
+
+std::shared_ptr<CUDAPluggableAllocator> getCurrentCUDAPluggableAllocator() {
+    auto& state = GlobalCustomAllocatorState::instance();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.allocator;
+}
+
+std::string getCUDAAllocatorBackend() {
+    auto& state = GlobalCustomAllocatorState::instance();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.allocator ? "pluggable" : "native";
+}
+
+uint64_t createOrIncrefPool(
+    int device,
+    uint64_t pool_id,
+    std::shared_ptr<CUDAPluggableAllocator> allocator,
+    bool use_on_oom,
+    bool no_split) {
+    return AllocatorState::instance().createOrIncrefPool(
+        device, pool_id, std::move(allocator), use_on_oom, no_split);
+}
+
+int getPoolUseCount(int device, uint64_t pool_id) {
+    return AllocatorState::instance().getPoolUseCount(device, pool_id);
+}
+
+void setPoolUseOnOOM(int device, uint64_t pool_id, bool use_on_oom) {
+    AllocatorState::instance().setPoolUseOnOOM(device, pool_id, use_on_oom);
+}
+
+void setPoolNoSplit(int device, uint64_t pool_id) {
+    AllocatorState::instance().setPoolNoSplit(device, pool_id);
+}
+
+void beginAllocateCurrentThreadToPool(int device, uint64_t pool_id) {
+    AllocatorState::instance().beginAllocateCurrentThreadToPool(device, pool_id);
+}
+
+void endAllocateCurrentThreadToPool(int device, uint64_t pool_id) {
+    AllocatorState::instance().endAllocateCurrentThreadToPool(device, pool_id);
+}
+
+void releaseMemPool(int device, uint64_t pool_id) {
+    AllocatorState::instance().releaseMemPool(device, pool_id);
+}
+
+void emptyPoolCache(int device, uint64_t pool_id) {
+    AllocatorState::instance().emptyPoolCache(device, pool_id);
+}
+
+CUDAMemPool::CUDAMemPool(
+    std::shared_ptr<CUDAPluggableAllocator> allocator,
+    bool is_user_created,
+    bool use_on_oom,
+    bool no_split,
+    int device)
+    : is_user_created_(is_user_created),
+      device_(device < 0 ? currentDevice() : device),
+      allocator_(allocator) {
+    pool_id_ = createOrIncrefPool(
+        device_, /*pool_id=*/0, std::move(allocator), use_on_oom, no_split);
+}
+
+CUDAMemPool::~CUDAMemPool() {
+    if (pool_id_ == 0) return;
+    try {
+        setPoolUseOnOOM(device_, pool_id_, false);
+        releaseMemPool(device_, pool_id_);
+        emptyPoolCache(device_, pool_id_);
+    } catch (...) {
+        // Destructors must remain noexcept.
+    }
+}
+
+int CUDAMemPool::use_count() const {
+    return getPoolUseCount(device_, pool_id_);
+}
+
 } // namespace tensorplay::cuda
 
 namespace {
@@ -2479,6 +3028,20 @@ public:
             : static_cast<int>(requested_device.index());
         if (nbytes == 0) {
             return DataPtr(nullptr, nullptr, Device(DeviceType::CUDA, device));
+        }
+        cuda::GlobalCustomAllocatorState::instance().initialized.store(
+            true, std::memory_order_release);
+        const cudaStream_t stream = cuda::getCurrentCUDAStream(device).stream();
+        // Per-pool custom allocator takes precedence when active on this thread
+        // or capturing stream.
+        if (auto pool_alloc =
+                cuda::AllocatorState::instance().activePoolCustomAllocator(
+                    device, stream)) {
+            return pool_alloc->allocate(nbytes, device, stream);
+        }
+        // Global pluggable allocator (set via change_current_allocator).
+        if (auto global_alloc = cuda::getCurrentCUDAPluggableAllocator()) {
+            return global_alloc->allocate(nbytes, device, stream);
         }
         auto block = cuda::AllocatorState::instance().allocate(nbytes, device);
         // Allocator-level memory capture (profile_memory sessions).  The

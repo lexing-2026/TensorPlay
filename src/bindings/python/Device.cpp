@@ -16,7 +16,13 @@
 #include <unistd.h>
 #endif
 
+#ifdef USE_VULKAN
+#include "VulkanMemory.h"
+#include "VulkanRuntime.h"
+#endif
+
 #ifdef USE_CUDA
+#include "CUDAMemPool.h"
 #include "CUDARuntime.h"
 #include "CUDAGenerator.h"
 #include <cuda_runtime.h>
@@ -865,6 +871,80 @@ void init_device(py::module_& m) {
     });
 
     cuda.def("_sleep", &tensorplay::cuda::sleep, "cycles"_a);
+
+    py::class_<tensorplay::cuda::CUDAPluggableAllocator,
+               std::shared_ptr<tensorplay::cuda::CUDAPluggableAllocator>>(
+        m, "_cuda_CUDAAllocator")
+        .def("initialized", &tensorplay::cuda::CUDAPluggableAllocator::initialized);
+
+    m.def(
+        "_cuda_customAllocator",
+        [](uintptr_t alloc_fn, uintptr_t free_fn) {
+            return tensorplay::cuda::CUDAPluggableAllocator::createFromPointers(
+                alloc_fn, free_fn);
+        },
+        "alloc_fn"_a, "free_fn"_a);
+
+    m.def(
+        "_cuda_changeCurrentAllocator",
+        [](std::shared_ptr<tensorplay::cuda::CUDAPluggableAllocator> alloc) {
+            tensorplay::cuda::changeCurrentCUDAAllocator(std::move(alloc));
+        },
+        "allocator"_a);
+
+    m.def("_cuda_getAllocator",
+          &tensorplay::cuda::getCurrentCUDAPluggableAllocator);
+
+    m.def("_cuda_getAllocatorBackend",
+          &tensorplay::cuda::getCUDAAllocatorBackend);
+
+    py::class_<tensorplay::cuda::CUDAMemPool,
+               std::shared_ptr<tensorplay::cuda::CUDAMemPool>>(m, "_MemPool")
+        .def(py::init([](std::shared_ptr<tensorplay::cuda::CUDAPluggableAllocator>
+                             allocator,
+                         bool is_user_created,
+                         bool use_on_oom,
+                         bool no_split) {
+                 return std::make_shared<tensorplay::cuda::CUDAMemPool>(
+                     std::move(allocator), is_user_created, use_on_oom,
+                     no_split);
+             }),
+             "allocator"_a = nullptr,
+             "is_user_created"_a = true,
+             "use_on_oom"_a = false,
+             "no_split"_a = false)
+        .def_property_readonly("id", &tensorplay::cuda::CUDAMemPool::id)
+        .def_property_readonly("allocator",
+                               &tensorplay::cuda::CUDAMemPool::allocator)
+        .def("use_count", &tensorplay::cuda::CUDAMemPool::use_count);
+
+    m.def(
+        "_cuda_beginAllocateCurrentThreadToPool",
+        [](int device, std::pair<uint64_t, int> id) {
+            tensorplay::cuda::beginAllocateCurrentThreadToPool(device, id.first);
+        },
+        "device"_a, "mempool_id"_a);
+
+    m.def(
+        "_cuda_endAllocateCurrentThreadToPool",
+        [](int device, std::pair<uint64_t, int> id) {
+            tensorplay::cuda::endAllocateCurrentThreadToPool(device, id.first);
+        },
+        "device"_a, "mempool_id"_a);
+
+    m.def(
+        "_cuda_releaseMemPool",
+        [](int device, std::pair<uint64_t, int> id) {
+            tensorplay::cuda::releaseMemPool(device, id.first);
+        },
+        "device"_a, "mempool_id"_a);
+
+    m.def(
+        "_cuda_emptyPoolCache",
+        [](int device, std::pair<uint64_t, int> id) {
+            tensorplay::cuda::emptyPoolCache(device, id.first);
+        },
+        "device"_a, "mempool_id"_a);
 #endif
 
     py::module_ mps_mod = m.def_submodule("_mps", "Apple MPS (Metal) computation backend");
@@ -920,6 +1000,83 @@ void init_device(py::module_& m) {
     mps_mod.def("memory_allocated", [](int) { return 0; }, "device"_a = 0);
     mps_mod.def("memory_reserved", [](int) { return 0; }, "device"_a = 0);
     mps_mod.def("empty_cache", []() {});
+#endif
+
+    py::module_ vulkan_mod =
+        m.def_submodule("_vulkan", "Vulkan computation backend");
+
+#ifdef USE_VULKAN
+    vulkan_mod.def("memory_allocated", [](int64_t device) {
+        return tensorplay::vulkan::memory_allocated(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("memory_reserved", [](int64_t device) {
+        return tensorplay::vulkan::memory_reserved(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("memory_cached", [](int64_t device) {
+        return tensorplay::vulkan::memory_cached(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("max_memory_allocated", [](int64_t device) {
+        return tensorplay::vulkan::max_memory_allocated(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("max_memory_reserved", [](int64_t device) {
+        return tensorplay::vulkan::max_memory_reserved(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("max_memory_cached", [](int64_t device) {
+        return tensorplay::vulkan::max_memory_cached(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("memory_stats", [](int64_t device) -> py::dict {
+        py::dict out;
+        for (const auto& [key, value] :
+             tensorplay::vulkan::memory_stats(device)) {
+            out[key.c_str()] = py::cast(value);
+        }
+        return out;
+    }, "device"_a = -1,
+       "Vulkan allocator accounting (allocated/reserved/cached bytes, peaks, "
+       "allocation and reuse counters)");
+
+    vulkan_mod.def("reset_peak_memory_stats", [](int64_t device) {
+        tensorplay::vulkan::reset_peak_memory_stats(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("reset_accumulated_memory_stats", [](int64_t device) {
+        tensorplay::vulkan::reset_accumulated_memory_stats(device);
+    }, "device"_a = -1);
+
+    vulkan_mod.def("empty_cache", []() {
+        tensorplay::vulkan::empty_cache();
+    });
+
+    vulkan_mod.def("synchronize", [](int64_t device) {
+        tensorplay::vulkan::synchronize(static_cast<int>(device));
+    }, "device"_a = -1,
+       "Block until every command submitted by this thread has completed");
+#else
+    vulkan_mod.def("memory_allocated", [](int64_t) { return uint64_t{0}; },
+                   "device"_a = -1);
+    vulkan_mod.def("memory_reserved", [](int64_t) { return uint64_t{0}; },
+                   "device"_a = -1);
+    vulkan_mod.def("memory_cached", [](int64_t) { return uint64_t{0}; },
+                   "device"_a = -1);
+    vulkan_mod.def("max_memory_allocated", [](int64_t) { return uint64_t{0}; },
+                   "device"_a = -1);
+    vulkan_mod.def("max_memory_reserved", [](int64_t) { return uint64_t{0}; },
+                   "device"_a = -1);
+    vulkan_mod.def("max_memory_cached", [](int64_t) { return uint64_t{0}; },
+                   "device"_a = -1);
+    vulkan_mod.def("memory_stats", [](int64_t) { return py::dict(); },
+                   "device"_a = -1);
+    vulkan_mod.def("reset_peak_memory_stats", [](int64_t) {}, "device"_a = -1);
+    vulkan_mod.def("reset_accumulated_memory_stats", [](int64_t) {},
+                   "device"_a = -1);
+    vulkan_mod.def("empty_cache", []() {});
+    vulkan_mod.def("synchronize", [](int64_t) {}, "device"_a = -1);
 #endif
 
     py::module_ cpu = m.def_submodule("_cpu", "Host computation backend");
