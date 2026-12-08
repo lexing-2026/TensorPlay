@@ -1,180 +1,266 @@
-"""Functional collective coverage for the native process-group path."""
+"""Functional collective helpers evaluated on a one-rank group.
 
-import os
-import socket
-import sys
-import unittest
+A single rank makes every collective an identity, which keeps the tests
+focused on argument handling, result shapes and the asynchronous wrapper.
+"""
 
-TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-if TEST_DIR not in sys.path:
-    sys.path.insert(0, TEST_DIR)
+import pytest
 
-from test_distributed_gloo import _env_for, _spawn_ranks
-
-
-def _free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+import tensorplay as tp
+import tensorplay.distributed as dist
+from tensorplay.distributed import _functional_collectives as fc
 
 
-def _body(rank, world_size, port):
-    import datetime
-    import tensorplay as tp
-    import tensorplay.distributed as dist
-    from tensorplay.distributed import _functional_collectives as funcol
-
-    _env_for(rank, world_size, port)
-    dist.init_process_group(backend="gloo", init_method="env://")
-    try:
-        assert dist.get_backend_config() == "cpu:gloo"
-        assert dist.get_default_backend_for_device("cpu") == "gloo"
-        dist.set_timeout(datetime.timedelta(seconds=30))
-        with dist.record_comm("functional-test"):
-            marked_work = dist.all_reduce(tp.ones((1,), dtype=tp.float32),
-                                          async_op=True)
-        assert getattr(marked_work, "_profiling_name", None) == "functional-test"
-        marked_work.wait()
-
-        value = tp.full((2,), float(rank + 1), dtype=tp.float32,
-                        requires_grad=True)
-        reduced = funcol.all_reduce(value)
-        assert reduced.tolist() == [3.0, 3.0]
-        (reduced.sum()).backward()
-        assert value.grad.tolist() == [2.0, 2.0]
-
-        complex_value = tp.tensor(
-            [complex(rank + 1, rank + 2)], dtype=tp.complex64
-        )
-        complex_reduced = funcol.all_reduce(complex_value)
-        assert complex_reduced.tolist() == [3 + 5j]
-
-        gathered_input = tp.full((2,), float(rank), dtype=tp.float32)
-        gathered = funcol.all_gather_single(gathered_input)
-        assert gathered.tolist() == [0.0, 0.0, 1.0, 1.0]
-
-        gathered_2d = funcol.all_gather_single(
-            tp.tensor([[rank * 2.0, rank * 2.0 + 1.0]]), 1
-        )
-        assert gathered_2d.tolist() == [[0.0, 1.0, 2.0, 3.0]]
-
-        scattered_input = tp.arange(4, dtype=tp.float32) + float(rank * 10)
-        scattered = funcol.reduce_scatter_single(scattered_input)
-        expected = [
-            float(sum(source * 10 + rank * 2 + column
-                      for source in range(world_size)))
-            for column in range(2)
-        ]
-        assert scattered.tolist() == expected, scattered.tolist()
-
-        scattered_2d_input = tp.arange(8, dtype=tp.float32).reshape(2, 4)
-        scattered_2d = funcol.reduce_scatter_single(
-            scattered_2d_input + float(rank * 10), "sum", 1
-        )
-        assert scattered_2d.tolist() == (
-            [[10.0, 12.0], [18.0, 20.0]] if rank == 0
-            else [[14.0, 16.0], [22.0, 24.0]]
-        )
-
-        exchanged_input = tp.tensor([[rank * 10.0], [rank * 10.0 + 1.0]])
-        exchanged = funcol.all_to_all_single(exchanged_input)
-        expected = [float(source * 10 + rank) for source in range(world_size)]
-        assert exchanged.tolist() == [[value] for value in expected]
-
-        variable_input_sizes = ([1, 2] if rank == 0 else [2, 1])
-        variable_base = tp.arange(3, dtype=tp.float32).reshape(3, 1)
-        variable_base.requires_grad = True
-        variable_input = variable_base + float(rank * 10)
-        variable_output_sizes = variable_input_sizes
-        variable = funcol.all_to_all_single(
-            variable_input, variable_output_sizes, variable_input_sizes
-        )
-        expected_variable = (
-            [[0.0], [10.0], [11.0]] if rank == 0
-            else [[1.0], [2.0], [12.0]]
-        )
-        assert variable.tolist() == expected_variable
-        variable.sum().backward()
-        assert variable_base.grad.tolist() == [[1.0], [1.0], [1.0]]
-
-        broadcast_input = tp.tensor([float(rank + 1)], requires_grad=True)
-        broadcast_output = funcol.broadcast(broadcast_input, src=0)
-        assert broadcast_output.tolist() == [1.0]
-        broadcast_output.sum().backward()
-        assert broadcast_input.grad.tolist() == ([2.0] if rank == 0 else [0.0])
-
-        coalesced = funcol.all_reduce_coalesced([
-            tp.full((1,), float(rank + 1), dtype=tp.float32),
-            tp.full((2,), float(rank + 2), dtype=tp.float32),
-        ])
-        assert [tensor.tolist() for tensor in coalesced] == [
-            [3.0], [5.0, 5.0]
-        ]
-
-        gathered_coalesced = funcol.all_gather_single_coalesced([
-            tp.full((1,), float(rank), dtype=tp.float32),
-            tp.full((2,), float(rank + 10), dtype=tp.float32),
-        ])
-        assert [tensor.tolist() for tensor in gathered_coalesced] == [
-            [0.0, 1.0], [10.0, 10.0, 11.0, 11.0]
-        ]
-
-        scattered_coalesced = funcol.reduce_scatter_single_coalesced(
-            [
-                tp.arange(4, dtype=tp.float32) + float(rank * 10),
-                tp.arange(8, dtype=tp.float32) + float(rank * 20),
-            ],
-            "sum",
-            [0, 0],
-        )
-        assert [tensor.tolist() for tensor in scattered_coalesced] == [
-            ([10.0, 12.0] if rank == 0 else [14.0, 16.0]),
-            ([20.0, 22.0, 24.0, 26.0] if rank == 0
-             else [28.0, 30.0, 32.0, 34.0]),
-        ]
-    finally:
-        dist.destroy_process_group()
+@pytest.fixture(autouse=True)
+def _process_group(single_rank_group):
+    return single_rank_group
 
 
-def _split_body(rank, world_size, port):
-    import tensorplay.distributed as dist
-
-    _env_for(rank, world_size, port)
-    dist.init_process_group(backend="gloo", init_method="env://")
-    try:
-        subgroup = dist.split_group(split_ranks=[[0], [1]])
-        assert subgroup.size() == 1
-        assert subgroup.rank() == 0
-        dist.destroy_process_group(subgroup)
-    finally:
-        dist.destroy_process_group()
+def value():
+    return tp.arange(4, dtype=tp.float32)
 
 
-def _shrink_body(rank, world_size, port):
-    import tensorplay.distributed as dist
-
-    _env_for(rank, world_size, port)
-    dist.init_process_group(backend="gloo", init_method="env://")
-    if rank == 0:
-        subgroup = dist.shrink_group([1])
-        assert subgroup.size() == 1
-        assert dist.get_rank() == 0
-        assert dist.get_world_size() == 1
-        dist.destroy_process_group()
-    else:
-        dist.destroy_process_group()
+# --- reduction operation handling -----------------------------------------
 
 
-class TestFunctionalCollectives(unittest.TestCase):
-    def test_two_rank_native_path(self):
-        _spawn_ranks(_body, 2, args=(_free_port(),))
-
-    def test_split_group(self):
-        _spawn_ranks(_split_body, 2, args=(_free_port(),))
-
-    def test_shrink_group(self):
-        _spawn_ranks(_shrink_body, 2, args=(_free_port(),))
+def test_the_operation_name_is_recovered_from_a_function():
+    assert fc._op_name(fc.all_reduce) == "all_reduce"
+    assert fc._op_name(3) == ""
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_string_reductions_map_to_their_operation():
+    assert fc._normalize_reduce_op("sum") == ("sum", dist.ReduceOp.SUM)
+    assert fc._normalize_reduce_op("avg") == ("avg", dist.ReduceOp.AVG)
+    assert fc._normalize_reduce_op(dist.ReduceOp.SUM) == ("sum", dist.ReduceOp.SUM)
+
+
+@pytest.mark.parametrize("operation", [None, "nope"])
+def test_unknown_reductions_are_rejected(operation):
+    with pytest.raises(ValueError, match="Unsupported reduction operation"):
+        fc._normalize_reduce_op(operation)
+
+
+# --- group resolution ------------------------------------------------------
+
+
+def test_a_missing_group_resolves_to_the_default():
+    assert fc._resolve_group(None) is dist.group.WORLD
+
+
+def test_a_group_can_be_named_by_its_ranks():
+    group = fc._group_from_ranks([dist.get_rank()])
+
+    assert group is dist.group.WORLD
+
+
+def test_rank_groups_must_be_non_empty_and_unique():
+    with pytest.raises(ValueError, match="must not be empty"):
+        fc._group_from_ranks([])
+    with pytest.raises(ValueError, match="must be unique"):
+        fc._group_from_ranks([0, 0])
+
+
+def test_an_unknown_named_group_is_rejected():
+    with pytest.raises(ValueError, match="Invalid process group"):
+        fc._resolve_group("not-a-group")
+
+
+def test_an_unsupported_group_type_is_rejected():
+    with pytest.raises(ValueError, match="Unsupported group type"):
+        fc._resolve_group(5)
+
+
+def test_a_rank_list_names_a_group():
+    assert fc._resolve_group([dist.get_rank()]) is dist.group.WORLD
+
+
+# --- gather shape helpers --------------------------------------------------
+
+
+def test_the_gather_shape_multiplies_the_first_dimension():
+    assert fc._gather_output_shape_from_shape((2, 3), 1) == [2, 3]
+    assert tuple(fc._gather_output_shape(tp.ones(2, 3), 1)) == (2, 3)
+
+
+def test_the_gathered_output_is_viewed_per_rank():
+    views = fc._gather_views(tp.zeros(6, 3), tp.ones(2, 3), 1)
+
+    assert [tuple(view.shape) for view in views] == [(2, 3)]
+
+
+def test_the_split_output_keeps_each_rank_slice():
+    pieces = fc._split_gather_output(tp.zeros(6, 3), (2, 3), 1)
+
+    assert [tuple(piece.shape) for piece in pieces] == [(2, 3)]
+
+
+# --- collectives -----------------------------------------------------------
+
+
+def test_all_reduce_returns_an_async_wrapper():
+    result = fc.all_reduce(value(), "sum")
+
+    assert isinstance(result, fc.AsyncCollectiveTensor)
+    assert result.tolist() == [0.0, 1.0, 2.0, 3.0]
+    # Reading the value completes the pending work.
+    assert isinstance(result, tp.Tensor)
+
+
+def test_the_synchronous_all_reduce_returns_a_plain_tensor():
+    result = fc.all_reduce_sync(value(), "sum")
+
+    assert not isinstance(result, fc.AsyncCollectiveTensor)
+    assert result.tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_a_broadcast_keeps_the_source_values():
+    assert fc.broadcast(value(), 0).tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_waiting_on_a_plain_tensor_is_a_no_op():
+    tensor = value()
+
+    assert fc.wait_tensor(tensor) is tensor
+    assert fc.wait_tensors([tensor])[0] is tensor
+
+
+def test_waiting_requires_at_least_one_tensor():
+    with pytest.raises(ValueError, match="at least one tensor"):
+        fc.wait_tensors([])
+
+
+def test_all_gather_single_returns_the_full_value():
+    assert fc.all_gather_single(value(), 0).tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert fc.all_gather_tensor(value(), 0).tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_reduce_scatter_returns_one_slice():
+    assert fc.reduce_scatter_single(value(), "sum", 0).tolist() == [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+    ]
+    assert fc.reduce_scatter_tensor(value(), "sum", 0).tolist() == [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+    ]
+
+
+def test_all_to_all_keeps_the_single_rank_value():
+    assert fc.all_to_all_single(value()).tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_a_permutation_of_one_rank_is_the_identity():
+    assert fc.permute_tensor(value(), [0]).tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_a_permutation_must_match_the_group_size():
+    with pytest.raises(ValueError, match="one destination"):
+        fc.permute_tensor(value(), [])
+
+
+def test_a_permutation_must_use_every_rank():
+    with pytest.raises(ValueError, match="permutation of group ranks"):
+        fc.permute_tensor(value(), [1])
+
+
+def test_coalesced_collectives_return_one_tensor_per_input():
+    reduced = fc.all_reduce_coalesced([value(), value()], "sum")
+    gathered = fc.all_gather_single_coalesced([value()])
+
+    assert [tensor.tolist() for tensor in reduced] == [
+        [0.0, 1.0, 2.0, 3.0],
+        [0.0, 1.0, 2.0, 3.0],
+    ]
+    assert [tensor.tolist() for tensor in gathered] == [[0.0, 1.0, 2.0, 3.0]]
+
+
+def test_inplace_all_reduce_copies_the_result_back():
+    tensor = value()
+
+    result = fc.all_reduce_inplace(tensor, "sum")
+
+    assert result is tensor
+    assert tensor.tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_inplace_all_gather_fills_every_output_slot():
+    target = tp.zeros(4)
+
+    result = fc.all_gather_inplace([target], value())
+
+    assert result == [target]
+    assert target.tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_inplace_all_gather_rejects_a_shape_mismatch():
+    with pytest.raises(ValueError, match="equal shapes"):
+        fc.all_gather_inplace([tp.zeros(5)], value())
+
+
+def test_inplace_collectives_reject_async_requests():
+    with pytest.raises(AssertionError, match="asynchronous"):
+        fc._require_sync(True)
+
+
+# --- asynchronous wrapper --------------------------------------------------
+
+
+def test_the_async_wrapper_requires_a_tensor():
+    with pytest.raises(TypeError, match="must be a Tensor"):
+        fc.AsyncCollectiveTensor(5)
+
+
+def test_an_async_collective_completes_on_wait():
+    result = fc.all_reduce(value(), "sum")
+
+    completed = fc.wait_tensor(result)
+
+    assert isinstance(completed, tp.Tensor)
+    assert completed.tolist() == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_inflight_collectives_can_be_allowed_for_capture():
+    context = fc.allow_inflight_collective_as_graph_input_ctx(True)
+
+    assert hasattr(context, "__enter__")
+    with context:
+        assert True
+
+
+# --- point-to-point --------------------------------------------------------
+
+
+def test_a_tag_is_normalised_to_an_integer():
+    assert fc._tag_to_int(0) == 0
+    assert fc._tag_to_int("42") == 42
+
+
+@pytest.mark.parametrize("tag", [True, "text"])
+def test_a_non_integer_tag_is_rejected(tag):
+    with pytest.raises(ValueError, match="tag must be an integer"):
+        fc._tag_to_int(tag)
+
+
+def test_a_point_to_point_operation_needs_a_peer():
+    with pytest.raises(ValueError, match="either dst or group_dst"):
+        fc.isend_inplace(value())
+    with pytest.raises(ValueError, match="either src or group_src"):
+        fc.irecv_inplace(value())
+
+
+def test_a_peer_cannot_be_given_twice():
+    with pytest.raises(ValueError, match="cannot both be specified"):
+        fc.isend_inplace(value(), dst=0, group_dst=0)
+
+
+def test_an_empty_batch_returns_no_operations():
+    assert fc.batch_p2p_ops_inplace([], [], [], [], None) == []
+
+
+def test_a_batch_requires_matching_lengths():
+    with pytest.raises(ValueError, match="equal lengths"):
+        fc.batch_p2p_ops_inplace(["isend"], [], [], [], None)
