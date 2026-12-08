@@ -291,8 +291,12 @@ Tensor max_pool2d_backward_kernel(
 
   api::Context* const context = api::context();
 
+  // The gradient may arrive from a pass whose answer the allocator kept in
+  // words (a matrix product feeding a reshape), so it crosses into an image
+  // first and stays named until the job is recorded.
+  const Tensor grad_image = to_image_storage(context, grad_output);
   api::vTensor v_input = convert(input);
-  api::vTensor v_grad = convert(grad_output);
+  api::vTensor v_grad = convert(grad_image);
 
   api::vTensor v_output{
       context,
@@ -375,8 +379,12 @@ Tensor avg_pool2d_backward_kernel(
 
   api::Context* const context = api::context();
 
+  // The gradient may arrive from a pass whose answer the allocator kept in
+  // words (a matrix product feeding a reshape), so it crosses into an image
+  // first and stays named until the job is recorded.
+  const Tensor grad_image = to_image_storage(context, grad_output);
   api::vTensor v_input = convert(input);
-  api::vTensor v_grad = convert(grad_output);
+  api::vTensor v_grad = convert(grad_image);
 
   api::vTensor v_output{
       context,
@@ -482,6 +490,68 @@ Tensor adaptive_avg_pool2d_kernel(
           api::PipelineStage::COMPUTE,
           api::MemoryAccessType::WRITE),
       v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  return convert(v_output);
+}
+
+// Gradient of the adaptive average pool: a position keeps the share of every
+// window that covers it, and a window shares its own area among its positions.
+Tensor adaptive_avg_pool2d_backward_kernel(
+    const Tensor& grad_output,
+    const Tensor& input) {
+  validate_pool_input(input);
+  TP_CHECK(
+      grad_output.dim() == 4,
+      "Vulkan adaptive_avg_pool2d_backward requires a 4d grad_output");
+  TP_CHECK(
+      grad_output.dtype() == input.dtype(),
+      "Vulkan adaptive_avg_pool2d_backward: the gradient must match the "
+      "operand type");
+  TP_CHECK(
+      grad_output.size(0) == input.size(0) &&
+          grad_output.size(1) == input.size(1),
+      "Vulkan adaptive_avg_pool2d_backward: the gradient must agree on the "
+      "sample and channel axes");
+
+  api::Context* const context = api::context();
+
+  // The walk samples both payloads, so a gradient the allocator kept in words
+  // -- a small plane reaches this pass through a reshape -- crosses into an
+  // image first, and stays named until the job is recorded.  The answer is
+  // reserved as one.
+  const Tensor grad_image = to_image_storage(context, grad_output);
+  api::vTensor v_grad = convert(grad_image);
+  api::vTensor v_input = convert(input);
+
+  api::vTensor v_output = allocate_output(
+      context, api::StorageType::TEXTURE_3D, v_input.sizes(),
+      v_input.dtype());
+
+  const struct AdaptivePool2DBackwardBlock final {
+    ivec4 in_sizes;
+    ivec4 out_sizes;
+    int c_depth;
+    int fill0;
+  } block{
+      make_whcn_ivec4(v_input.sizes()),
+      make_whcn_ivec4(v_grad.sizes()),
+      c_depth_of(v_input.sizes()),
+      0,
+  };
+
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+
+  context->submit_compute_job(
+      VK_KERNEL(adaptive_avg_pool2d_backward), pipeline_barrier,
+      v_output.extents(), adaptive_work_group_size(v_output.extents()),
+      VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_grad.image(pipeline_barrier, api::PipelineStage::COMPUTE),
       params.buffer());
 
   return convert(v_output);
@@ -967,6 +1037,9 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, PoolingKernels) {
   m.impl("max_pool2d_backward", &tensorplay::vulkan::ops::max_pool2d_backward_kernel);
   m.impl("avg_pool2d_backward", &tensorplay::vulkan::ops::avg_pool2d_backward_kernel);
   m.impl("adaptive_avg_pool2d", &tensorplay::vulkan::ops::adaptive_avg_pool2d_kernel);
+  m.impl(
+      "adaptive_avg_pool2d_backward",
+      &tensorplay::vulkan::ops::adaptive_avg_pool2d_backward_kernel);
   m.impl(
       "adaptive_max_pool2d_with_indices",
       &tensorplay::vulkan::ops::adaptive_max_pool2d_with_indices_kernel);

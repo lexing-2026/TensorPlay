@@ -67,8 +67,10 @@ void main() {
       ih_ok[i] = ih[i] >= 0 && ih[i] < uBlock.in_sizes.y;
     }
     for (int kx = 0; kx < uBlock.weight_sizes.w; ++kx) {
-      // Four consecutive channels of one kernel tap.
-      const vec4 w = texelFetch(uWeight, ivec3(kx, ky, pos.z), 0);
+      // Four consecutive channels of one kernel tap.  The packed weight has
+      // one layer per channel group and no batch axis, so the layer index is
+      // the group of this invocation, not the (batch-dependent) output layer.
+      const vec4 w = texelFetch(uWeight, ivec3(kx, ky, c4), 0);
       int iw[TILE];
       bool iw_ok[TILE];
       for (int j = 0; j < TILE; ++j) {
@@ -100,10 +102,13 @@ void main() {
 
   for (int i = 0; i < TILE; ++i) {
     for (int j = 0; j < TILE; ++j) {
-      imageStore(
-          uOutput,
-          ivec3(pos.x * TILE + j, pos.y * TILE + i, pos.z),
-          acc[i][j]);
+      // A tile that reaches past the last output row/column would store into
+      // the next layer, so the trailing positions are skipped.
+      const ivec3 out_pos =
+          ivec3(pos.x * TILE + j, pos.y * TILE + i, pos.z);
+      if (out_pos.x < uBlock.out_sizes.x && out_pos.y < uBlock.out_sizes.y) {
+        imageStore(uOutput, out_pos, acc[i][j]);
+      }
     }
   }
 }

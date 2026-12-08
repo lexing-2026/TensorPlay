@@ -3,6 +3,7 @@
 #include "Blocks.h"
 #include "Common.h"
 #include "Convert.h"
+#include "Dispatcher.h"
 #include "ParamCache.h"
 #include "Utils.h"
 #include "../impl/Packing.h"
@@ -10,12 +11,23 @@
 #include <cstring>
 #include <functional>
 #include <optional>
+#include <string>
+#include <utility>
 
 namespace tensorplay {
 namespace vulkan {
 namespace ops {
 
 namespace {
+
+// Call an op by its registered spelling on this backend, so a formula that
+// needs no kernel of its own reaches the entries that already read either
+// storage.
+template <typename Return, typename... Args>
+Return dispatch_vk(const char* op, Args... args) {
+  return DispatchStub<Return, Args...>::call(
+      std::string(op), DispatchKey::Vulkan, std::forward<Args>(args)...);
+}
 
 void validate_conv_input(const Tensor& input) {
   TP_CHECK(
@@ -242,6 +254,15 @@ void validate_conv_args(
       "Vulkan conv2d: stride and dilation must be positive");
 }
 
+// A spatial parameter arrives one value per axis in {height, width} order,
+// while every 2D shader block reads .x on the width axis and .y on the
+// height axis.  Swapping here keeps the shaders from having to know the
+// calling convention.
+ivec2 width_first(const std::vector<int64_t>& param) {
+  return ivec2(
+      static_cast<int32_t>(param[1u]), static_cast<int32_t>(param[0u]));
+}
+
 } // namespace
 
 Tensor conv2d_kernel(
@@ -287,9 +308,9 @@ Tensor conv2d_kernel(
   const int64_t KW = weight_arg.size(3);
 
   const int64_t OH =
-      (H + 2 * padding[1] - dilation[1] * (KH - 1) - 1) / stride[1] + 1;
+      (H + 2 * padding[0] - dilation[0] * (KH - 1) - 1) / stride[0] + 1;
   const int64_t OW =
-      (W + 2 * padding[0] - dilation[0] * (KW - 1) - 1) / stride[0] + 1;
+      (W + 2 * padding[1] - dilation[1] * (KW - 1) - 1) / stride[1] + 1;
 
   TP_CHECK(OH > 0 && OW > 0, "Vulkan conv2d: computed output size is empty");
 
@@ -366,14 +387,14 @@ Tensor conv2d_kernel(
             static_cast<int32_t>(KH),
             static_cast<int32_t>(KW)),
         ivec2(
-            static_cast<int32_t>(stride[0]),
-            static_cast<int32_t>(stride[1])),
+            static_cast<int32_t>(stride[1]),
+            static_cast<int32_t>(stride[0])),
         ivec2(
-            static_cast<int32_t>(padding[0]),
-            static_cast<int32_t>(padding[1])),
+            static_cast<int32_t>(padding[1]),
+            static_cast<int32_t>(padding[0])),
         ivec2(
-            static_cast<int32_t>(dilation[0]),
-            static_cast<int32_t>(dilation[1])),
+            static_cast<int32_t>(dilation[1]),
+            static_cast<int32_t>(dilation[0])),
         c_depth_of(v_input.sizes()),
     };
 
@@ -564,14 +585,14 @@ Tensor conv2d_kernel(
             static_cast<int32_t>(KH),
             static_cast<int32_t>(KW)),
         ivec2(
-            static_cast<int32_t>(stride[0]),
-            static_cast<int32_t>(stride[1])),
+            static_cast<int32_t>(stride[1]),
+            static_cast<int32_t>(stride[0])),
         ivec2(
-            static_cast<int32_t>(padding[0]),
-            static_cast<int32_t>(padding[1])),
+            static_cast<int32_t>(padding[1]),
+            static_cast<int32_t>(padding[0])),
         ivec2(
-            static_cast<int32_t>(dilation[0]),
-            static_cast<int32_t>(dilation[1])),
+            static_cast<int32_t>(dilation[1]),
+            static_cast<int32_t>(dilation[0])),
         C4,
         O4,
     };
@@ -649,9 +670,9 @@ Tensor conv_transpose2d_kernel(
   const int64_t KW = weight_arg.size(3);
 
   const int64_t OH =
-      (H - 1) * stride[1] - 2 * padding[1] + KH + output_padding[1];
+      (H - 1) * stride[0] - 2 * padding[0] + KH + output_padding[0];
   const int64_t OW =
-      (W - 1) * stride[0] - 2 * padding[0] + KW + output_padding[0];
+      (W - 1) * stride[1] - 2 * padding[1] + KW + output_padding[1];
 
   TP_CHECK(
       OH > 0 && OW > 0,
@@ -732,14 +753,14 @@ Tensor conv_transpose2d_kernel(
           static_cast<int32_t>(KH),
           static_cast<int32_t>(KW)),
       ivec2(
-          static_cast<int32_t>(stride[0]),
-          static_cast<int32_t>(stride[1])),
+          static_cast<int32_t>(stride[1]),
+          static_cast<int32_t>(stride[0])),
       ivec2(
-          static_cast<int32_t>(padding[0]),
-          static_cast<int32_t>(padding[1])),
+          static_cast<int32_t>(padding[1]),
+          static_cast<int32_t>(padding[0])),
       ivec2(
-          static_cast<int32_t>(output_padding[0]),
-          static_cast<int32_t>(output_padding[1])),
+          static_cast<int32_t>(output_padding[1]),
+          static_cast<int32_t>(output_padding[0])),
       c_depth_of(v_input.sizes()),
       c_depth_of(v_output.sizes()),
       static_cast<int32_t>(O4),
@@ -942,7 +963,7 @@ Tensor conv_transpose1d_kernel(
         // so the length value fills the width slot while the single row keeps
         // the value that leaves it untouched on the height axis.
         return std::vector<int64_t>{
-            param.empty() ? identity : param[0u], identity};
+            identity, param.empty() ? identity : param[0u]};
       };
   const Tensor widened = conv_transpose2d_kernel(
       input_arg.unsqueeze(2),
@@ -956,6 +977,416 @@ Tensor conv_transpose1d_kernel(
   return widened.squeeze(2);
 }
 
+// Gradient of the operand of a 2D correlation.  The input position is the
+// one the forward pass read; every output position whose receptive field
+// reaches it contributes its incoming gradient against the matching weight
+// tap, so the kernel walks the taps backwards from the position.
+Tensor conv2d_grad_input_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
+    const std::vector<int64_t>& dilation_arg,
+    int64_t groups) {
+  validate_conv_input(input);
+  TP_CHECK(
+      grad_output.dim() == 4 && input.dim() == 4 && weight.dim() == 4,
+      "Vulkan conv2d_grad_input expects 4d operands");
+  TP_CHECK(
+      groups > 0 && input.size(1) % groups == 0 &&
+          grad_output.size(1) % groups == 0,
+      "Vulkan conv2d_grad_input: groups must divide both channel axes");
+  TP_CHECK(
+      weight.size(0) == grad_output.size(1),
+      "Vulkan conv2d_grad_input: the weight must have one filter per output "
+      "channel");
+  TP_CHECK(
+      weight.size(1) == input.size(1) / groups,
+      "Vulkan conv2d_grad_input: the weight channel count disagrees with the "
+      "operand");
+
+  const std::vector<int64_t> stride =
+      expand_axis_pair(stride_arg, "conv2d_grad_input stride");
+  const std::vector<int64_t> padding =
+      expand_axis_pair(padding_arg, "conv2d_grad_input padding");
+  const std::vector<int64_t> dilation =
+      expand_axis_pair(dilation_arg, "conv2d_grad_input dilation");
+  validate_conv_args(stride, padding, dilation);
+
+  api::Context* const context = api::context();
+
+  // The walk samples both payloads, so an operand the allocator kept in words
+  // crosses into an image first and stays named until the job is recorded.
+  const Tensor grad_image = to_image_storage(context, grad_output);
+  const Tensor weight_image = to_image_storage(context, weight);
+  api::vTensor v_grad = convert(grad_image);
+  api::vTensor v_weight = convert(weight_image);
+  api::vTensor v_output = allocate_output(
+      context, api::StorageType::TEXTURE_3D, shape_of(input), input.dtype());
+
+  const struct Conv2DGradInputBlock final {
+    ivec4 out_sizes;    // (W, H, C, N) of the answer
+    ivec4 gout_sizes;   // (OW, OH, O, N) of the incoming gradient
+    ivec4 weight_sizes; // (KW, KH, C/g, O)
+    ivec2 stride;
+    ivec2 padding;
+    ivec2 dilation;
+    int out_c_depth;
+    int gout_c_depth;
+    int weight_c_depth;
+    int groups;
+  } block{
+      make_whcn_ivec4(v_output.sizes()),
+      make_whcn_ivec4(v_grad.sizes()),
+      make_whcn_ivec4(v_weight.sizes()),
+      ivec2(
+          static_cast<int32_t>(stride[1]),
+          static_cast<int32_t>(stride[0])),
+      ivec2(
+          static_cast<int32_t>(padding[1]),
+          static_cast<int32_t>(padding[0])),
+      ivec2(
+          static_cast<int32_t>(dilation[1]),
+          static_cast<int32_t>(dilation[0])),
+      static_cast<int32_t>(c_depth_of(v_output.sizes())),
+      static_cast<int32_t>(c_depth_of(v_grad.sizes())),
+      static_cast<int32_t>(c_depth_of(v_weight.sizes())),
+      static_cast<int32_t>(groups),
+  };
+
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+
+  context->submit_compute_job(
+      VK_KERNEL(conv2d_grad_input), pipeline_barrier, v_output.extents(),
+      adaptive_work_group_size(v_output.extents()), VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier, api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_grad.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      v_weight.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  return convert(v_output);
+}
+
+// Gradient of the weight of a 2D correlation: every position of the incoming
+// gradient contributes against the input position its receptive field read.
+Tensor conv2d_grad_weight_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride_arg,
+    const std::vector<int64_t>& padding_arg,
+    const std::vector<int64_t>& dilation_arg,
+    int64_t groups) {
+  validate_conv_input(input);
+  validate_conv_input(weight);
+  TP_CHECK(
+      grad_output.dim() == 4 && input.dim() == 4 && weight.dim() == 4,
+      "Vulkan conv2d_grad_weight expects 4d operands");
+  TP_CHECK(
+      groups > 0 && input.size(1) % groups == 0 &&
+          grad_output.size(1) % groups == 0,
+      "Vulkan conv2d_grad_weight: groups must divide both channel axes");
+  TP_CHECK(
+      weight.size(0) == grad_output.size(1),
+      "Vulkan conv2d_grad_weight: the weight must have one filter per "
+      "output channel");
+  TP_CHECK(
+      weight.size(1) == input.size(1) / groups,
+      "Vulkan conv2d_grad_weight: the weight channel count disagrees with "
+      "the operand");
+
+  const std::vector<int64_t> stride =
+      expand_axis_pair(stride_arg, "conv2d_grad_weight stride");
+  const std::vector<int64_t> padding =
+      expand_axis_pair(padding_arg, "conv2d_grad_weight padding");
+  const std::vector<int64_t> dilation =
+      expand_axis_pair(dilation_arg, "conv2d_grad_weight dilation");
+  validate_conv_args(stride, padding, dilation);
+
+  api::Context* const context = api::context();
+
+  const Tensor grad_image = to_image_storage(context, grad_output);
+  const Tensor input_image = to_image_storage(context, input);
+  api::vTensor v_grad = convert(grad_image);
+  api::vTensor v_input = convert(input_image);
+  api::vTensor v_output = allocate_output(
+      context, api::StorageType::TEXTURE_3D, shape_of(weight), weight.dtype());
+
+  const struct Conv2DGradWeightBlock final {
+    ivec4 gout_sizes;   // (OW, OH, O, N) of the incoming gradient
+    ivec4 in_sizes;     // (W, H, C, N) of the forward operand
+    ivec4 weight_sizes; // (KW, KH, C/g, O)
+    ivec2 stride;
+    ivec2 padding;
+    ivec2 dilation;
+    int gout_c_depth;
+    int in_c_depth;
+    int weight_c_depth;
+    int groups;
+  } block{
+      make_whcn_ivec4(v_grad.sizes()),
+      make_whcn_ivec4(v_input.sizes()),
+      make_whcn_ivec4(v_output.sizes()),
+      ivec2(
+          static_cast<int32_t>(stride[1]),
+          static_cast<int32_t>(stride[0])),
+      ivec2(
+          static_cast<int32_t>(padding[1]),
+          static_cast<int32_t>(padding[0])),
+      ivec2(
+          static_cast<int32_t>(dilation[1]),
+          static_cast<int32_t>(dilation[0])),
+      static_cast<int32_t>(c_depth_of(v_grad.sizes())),
+      static_cast<int32_t>(c_depth_of(v_input.sizes())),
+      static_cast<int32_t>(c_depth_of(v_output.sizes())),
+      static_cast<int32_t>(groups),
+  };
+
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+
+  context->submit_compute_job(
+      VK_KERNEL(conv2d_grad_weight), pipeline_barrier, v_output.extents(),
+      adaptive_work_group_size(v_output.extents()), VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier, api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_grad.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  return convert(v_output);
+}
+
+// The shift's gradient collects the incoming gradient over every position.
+Tensor conv2d_grad_bias_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups) {
+  (void)input;
+  (void)weight;
+  (void)groups;
+  (void)stride;
+  (void)padding;
+  (void)dilation;
+  validate_conv_input(grad_output);
+  TP_CHECK(
+      grad_output.dim() == 4,
+      "Vulkan conv2d_grad_bias expects a 4d incoming gradient");
+  const std::vector<int64_t> dims{0, 2, 3};
+  return dispatch_vk<Tensor>(
+      "sum.dim_IntList", grad_output, dims, false, DType::Float32);
+}
+
+// A length axis is the width axis of a one-row image, so every 1d gradient
+// reuses the 2d kernel on operands lifted to four dimensions.
+Tensor conv1d_grad_input_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups) {
+  TP_CHECK(
+      grad_output.dim() == 3 && input.dim() == 3 && weight.dim() == 3,
+      "Vulkan conv1d_grad_input expects 3d operands");
+  const auto along_length =
+      [](const std::vector<int64_t>& param, int64_t identity) {
+        return std::vector<int64_t>{
+            identity, param.empty() ? identity : param[0u]};
+      };
+  const Tensor widened = conv2d_grad_input_kernel(
+      grad_output.unsqueeze(2), input.unsqueeze(2), weight.unsqueeze(2),
+      along_length(stride, 1), along_length(padding, 0),
+      along_length(dilation, 1), groups);
+  return widened.squeeze(2);
+}
+
+Tensor conv1d_grad_weight_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups) {
+  TP_CHECK(
+      grad_output.dim() == 3 && input.dim() == 3 && weight.dim() == 3,
+      "Vulkan conv1d_grad_weight expects 3d operands");
+  const auto along_length =
+      [](const std::vector<int64_t>& param, int64_t identity) {
+        return std::vector<int64_t>{
+            identity, param.empty() ? identity : param[0u]};
+      };
+  const Tensor widened = conv2d_grad_weight_kernel(
+      grad_output.unsqueeze(2), input.unsqueeze(2), weight.unsqueeze(2),
+      along_length(stride, 1), along_length(padding, 0),
+      along_length(dilation, 1), groups);
+  return widened.squeeze(2);
+}
+
+Tensor conv1d_grad_bias_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups) {
+  (void)input;
+  (void)weight;
+  (void)groups;
+  (void)stride;
+  (void)padding;
+  (void)dilation;
+  validate_conv_input(grad_output);
+  TP_CHECK(
+      grad_output.dim() == 3,
+      "Vulkan conv1d_grad_bias expects a 3d incoming gradient");
+  const std::vector<int64_t> dims{0, 2};
+  return dispatch_vk<Tensor>(
+      "sum.dim_IntList", grad_output, dims, false, DType::Float32);
+}
+
+// The transpose's gradient in its operand is the plain correlation of the
+// incoming gradient against the same kernel, and its weight gradient is the
+// correlation's weight gradient with the two payloads exchanged.
+Tensor conv_transpose2d_grad_input_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& output_padding,
+    int64_t groups,
+    const std::vector<int64_t>& dilation) {
+  (void)input;
+  (void)output_padding;
+  return conv2d_kernel(
+      grad_output, weight, Tensor(), stride, padding, dilation, groups);
+}
+
+Tensor conv_transpose2d_grad_weight_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& output_padding,
+    int64_t groups,
+    const std::vector<int64_t>& dilation) {
+  (void)output_padding;
+  return conv2d_grad_weight_kernel(
+      input, grad_output, weight, stride, padding, dilation, groups);
+}
+
+Tensor conv_transpose2d_grad_bias_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& output_padding,
+    int64_t groups,
+    const std::vector<int64_t>& dilation) {
+  (void)input;
+  (void)weight;
+  (void)stride;
+  (void)padding;
+  (void)output_padding;
+  (void)groups;
+  (void)dilation;
+  validate_conv_input(grad_output);
+  TP_CHECK(
+      grad_output.dim() == 4,
+      "Vulkan conv_transpose2d_grad_bias expects a 4d incoming gradient");
+  const std::vector<int64_t> dims{0, 2, 3};
+  return dispatch_vk<Tensor>(
+      "sum.dim_IntList", grad_output, dims, false, DType::Float32);
+}
+
+Tensor conv_transpose1d_grad_input_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& output_padding,
+    int64_t groups,
+    const std::vector<int64_t>& dilation) {
+  TP_CHECK(
+      grad_output.dim() == 3 && input.dim() == 3 && weight.dim() == 3,
+      "Vulkan conv_transpose1d_grad_input expects 3d operands");
+  const auto along_length =
+      [](const std::vector<int64_t>& param, int64_t identity) {
+        return std::vector<int64_t>{
+            identity, param.empty() ? identity : param[0u]};
+      };
+  const Tensor widened = conv_transpose2d_grad_input_kernel(
+      grad_output.unsqueeze(2), input.unsqueeze(2), weight.unsqueeze(2),
+      along_length(stride, 1), along_length(padding, 0),
+      along_length(output_padding, 0), groups, along_length(dilation, 1));
+  return widened.squeeze(2);
+}
+
+Tensor conv_transpose1d_grad_weight_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& output_padding,
+    int64_t groups,
+    const std::vector<int64_t>& dilation) {
+  TP_CHECK(
+      grad_output.dim() == 3 && input.dim() == 3 && weight.dim() == 3,
+      "Vulkan conv_transpose1d_grad_weight expects 3d operands");
+  const auto along_length =
+      [](const std::vector<int64_t>& param, int64_t identity) {
+        return std::vector<int64_t>{
+            identity, param.empty() ? identity : param[0u]};
+      };
+  const Tensor widened = conv_transpose2d_grad_weight_kernel(
+      grad_output.unsqueeze(2), input.unsqueeze(2), weight.unsqueeze(2),
+      along_length(stride, 1), along_length(padding, 0),
+      along_length(output_padding, 0), groups, along_length(dilation, 1));
+  return widened.squeeze(2);
+}
+
+Tensor conv_transpose1d_grad_bias_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const Tensor& weight,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& output_padding,
+    int64_t groups,
+    const std::vector<int64_t>& dilation) {
+  (void)input;
+  (void)weight;
+  (void)stride;
+  (void)padding;
+  (void)output_padding;
+  (void)groups;
+  (void)dilation;
+  validate_conv_input(grad_output);
+  TP_CHECK(
+      grad_output.dim() == 3,
+      "Vulkan conv_transpose1d_grad_bias expects a 3d incoming gradient");
+  const std::vector<int64_t> dims{0, 2};
+  return dispatch_vk<Tensor>(
+      "sum.dim_IntList", grad_output, dims, false, DType::Float32);
+}
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
@@ -967,6 +1398,42 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, ConvKernels) {
   m.impl(
       "conv_transpose1d",
       &tensorplay::vulkan::ops::conv_transpose1d_kernel);
+  m.impl(
+      "conv1d_grad_input",
+      &tensorplay::vulkan::ops::conv1d_grad_input_kernel);
+  m.impl(
+      "conv1d_grad_weight",
+      &tensorplay::vulkan::ops::conv1d_grad_weight_kernel);
+  m.impl(
+      "conv1d_grad_bias",
+      &tensorplay::vulkan::ops::conv1d_grad_bias_kernel);
+  m.impl(
+      "conv2d_grad_input",
+      &tensorplay::vulkan::ops::conv2d_grad_input_kernel);
+  m.impl(
+      "conv2d_grad_weight",
+      &tensorplay::vulkan::ops::conv2d_grad_weight_kernel);
+  m.impl(
+      "conv2d_grad_bias",
+      &tensorplay::vulkan::ops::conv2d_grad_bias_kernel);
+  m.impl(
+      "conv_transpose1d_grad_input",
+      &tensorplay::vulkan::ops::conv_transpose1d_grad_input_kernel);
+  m.impl(
+      "conv_transpose1d_grad_weight",
+      &tensorplay::vulkan::ops::conv_transpose1d_grad_weight_kernel);
+  m.impl(
+      "conv_transpose1d_grad_bias",
+      &tensorplay::vulkan::ops::conv_transpose1d_grad_bias_kernel);
+  m.impl(
+      "conv_transpose2d_grad_input",
+      &tensorplay::vulkan::ops::conv_transpose2d_grad_input_kernel);
+  m.impl(
+      "conv_transpose2d_grad_weight",
+      &tensorplay::vulkan::ops::conv_transpose2d_grad_weight_kernel);
+  m.impl(
+      "conv_transpose2d_grad_bias",
+      &tensorplay::vulkan::ops::conv_transpose2d_grad_bias_kernel);
 }
 
 #endif /* USE_VULKAN */

@@ -56,13 +56,18 @@ void main() {
   float val_z = uBuffer.data[buf_indices.z];
   float val_w = uBuffer.data[buf_indices.w];
 
-  vec4 texel = ivec4(val_x, val_y, val_z, val_w);
+  vec4 texel = vec4(val_x, val_y, val_z, val_w);
 
+  // The texel's trailing lanes of the last channel group have no source
+  // element.  Their buffer offsets run past the payload into the next batch
+  // (or into the staging tail), so they must be zeroed rather than stored:
+  // a consumer that reduces over a full texel would otherwise mix in another
+  // batch's values.
   if (c_index + 3 >= uBlock.c_info.y) {
-    ivec4 c_ind = ivec4(c_index) + ivec4(0, 1, 2, 3);
-    vec4 valid_c = vec4(lessThan(c_ind, ivec4(uBlock.c_info.y)));
-    texel = texel * valid_c;
+    const ivec4 c_ind = ivec4(c_index) + ivec4(0, 1, 2, 3);
+    const vec4 valid_c = vec4(lessThan(c_ind, ivec4(uBlock.c_info.y)));
+    texel *= valid_c;
   }
 
-  imageStore(uImage, pos, vec4(val_x, val_y, val_z, val_w));
+  imageStore(uImage, pos, texel);
 }

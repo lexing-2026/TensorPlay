@@ -21354,5 +21354,234 @@ class TestVulkanBatchNormTraining(unittest.TestCase):
             err_msg="the cumulative spread counted a different batch")
 
 
+class TestVulkanConvGradient(unittest.TestCase):
+    """A convolution's operand, weight and shift gradients agree with the host.
+
+    The regular, pointwise and depthwise paths keep their weights in different
+    packed layouts, and a shader block names the width axis on .x, so
+    asymmetric strides, paddings and kernel extents exercise the axis order
+    along with the accumulation walk.
+    """
+
+    def _derivatives(self, label, call, operand, weight, shift):
+        rng = np.random.default_rng(sum(map(ord, label)) + 70)
+        host_input = tensorplay.from_numpy(
+            operand.copy()).requires_grad_(True)
+        host_weight = tensorplay.from_numpy(
+            weight.copy()).requires_grad_(True)
+        host_shift = (
+            tensorplay.from_numpy(shift.copy()).requires_grad_(True)
+            if shift is not None else None)
+        device_input = tensorplay.from_numpy(operand.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_weight = tensorplay.from_numpy(weight.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_shift = (
+            tensorplay.from_numpy(shift.copy()).to(
+                "vulkan").requires_grad_(True)
+            if shift is not None else None)
+
+        host_out = call(host_input, host_weight, host_shift)
+        device_out = call(device_input, device_weight, device_shift)
+        self.assertEqual(
+            tuple(device_out.shape), tuple(host_out.shape),
+            f"{label}: the answer changed shape")
+        np.testing.assert_allclose(
+            device_out.detach().cpu().numpy(), host_out.detach().numpy(),
+            rtol=1e-5, atol=1e-5,
+            err_msg=f"{label}: the forward pass swept a different window")
+
+        incoming = rng.standard_normal(
+            tuple(host_out.shape)).astype(np.float32)
+        host_out.backward(tensorplay.from_numpy(incoming.copy()))
+        device_out.backward(
+            tensorplay.from_numpy(incoming.copy()).to("vulkan"))
+
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.numpy(),
+            rtol=3e-4, atol=3e-4,
+            err_msg=f"{label}: the operand gradient disagrees")
+        np.testing.assert_allclose(
+            device_weight.grad.cpu().numpy(), host_weight.grad.numpy(),
+            rtol=3e-4, atol=3e-4,
+            err_msg=f"{label}: the weight gradient disagrees")
+        if shift is not None:
+            np.testing.assert_allclose(
+                device_shift.grad.cpu().numpy(), host_shift.grad.numpy(),
+                rtol=3e-4, atol=3e-4,
+                err_msg=f"{label}: the shift gradient disagrees")
+
+    def test_the_regular_path_walks_the_spatial_axes(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(70)
+        cases = (
+            ("square window", (2, 3, 8, 8), (4, 3, 3, 3),
+             dict(stride=(1, 1), padding=(1, 1), dilation=(1, 1), groups=1)),
+            ("asymmetric stride", (2, 3, 9, 11), (4, 3, 3, 2),
+             dict(stride=(2, 3), padding=(1, 0), dilation=(1, 1), groups=1)),
+            ("asymmetric spacing", (2, 3, 9, 7), (4, 3, 3, 3),
+             dict(stride=(1, 1), padding=(2, 1), dilation=(2, 1), groups=1)),
+            ("even window without a shift", (2, 3, 6, 3), (4, 3, 2, 2),
+             dict(stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)),
+        )
+        for label, operand_shape, weight_shape, options in cases:
+            operand = rng.standard_normal(operand_shape).astype(np.float32)
+            weight = (
+                rng.standard_normal(weight_shape) * 0.3).astype(np.float32)
+            shift = (
+                None if "without a shift" in label
+                else rng.standard_normal(
+                    (weight_shape[0],)).astype(np.float32))
+            with self.subTest(label=label):
+                self._derivatives(
+                    label,
+                    lambda x, w, b, o=options: nnF.conv2d(x, w, b, **o),
+                    operand, weight, shift)
+
+    def test_the_channel_grouped_paths_keep_their_packed_layouts(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(71)
+        cases = (
+            ("pointwise narrow channels", (2, 5, 6, 6), (7, 5, 1, 1),
+             dict(stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)),
+            ("pointwise odd extent", (3, 3, 4, 5), (2, 3, 1, 1),
+             dict(stride=(1, 1), padding=(0, 0), dilation=(1, 1), groups=1)),
+            ("depthwise odd extent", (2, 5, 7, 9), (5, 1, 3, 3),
+             dict(stride=(2, 1), padding=(1, 2), dilation=(1, 1), groups=5)),
+            ("depthwise even channels", (2, 4, 8, 8), (4, 1, 3, 3),
+             dict(stride=(1, 1), padding=(1, 1), dilation=(1, 1), groups=4)),
+        )
+        for label, operand_shape, weight_shape, options in cases:
+            operand = rng.standard_normal(operand_shape).astype(np.float32)
+            weight = (
+                rng.standard_normal(weight_shape) * 0.3).astype(np.float32)
+            shift = rng.standard_normal((weight_shape[0],)).astype(np.float32)
+            with self.subTest(label=label):
+                self._derivatives(
+                    label,
+                    lambda x, w, b, o=options: nnF.conv2d(x, w, b, **o),
+                    operand, weight, shift)
+
+    def test_the_scattering_paths_cover_both_orders_of_axes(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(72)
+        cases = (
+            ("transposed square", (2, 3, 5, 5), (3, 4, 3, 3),
+             dict(stride=(1, 1), padding=(1, 1), output_padding=(0, 0),
+                  dilation=(1, 1), groups=1)),
+            ("transposed asymmetric", (2, 3, 5, 6), (3, 4, 3, 2),
+             dict(stride=(2, 3), padding=(1, 0), output_padding=(1, 0),
+                  dilation=(1, 1), groups=1)),
+            ("transposed without a shift", (2, 4, 4, 4), (4, 3, 3, 3),
+             dict(stride=(2, 2), padding=(1, 1), output_padding=(0, 0),
+                  dilation=(1, 1), groups=1)),
+        )
+        for label, operand_shape, weight_shape, options in cases:
+            operand = rng.standard_normal(operand_shape).astype(np.float32)
+            weight = (
+                rng.standard_normal(weight_shape) * 0.3).astype(np.float32)
+            shift = (
+                None if "without a shift" in label
+                else rng.standard_normal(
+                    (weight_shape[1],)).astype(np.float32))
+            with self.subTest(label=label):
+                self._derivatives(
+                    label,
+                    lambda x, w, b, o=options: nnF.conv_transpose2d(
+                        x, w, b, **o),
+                    operand, weight, shift)
+
+    def test_the_length_axis_paths_lift_into_the_same_walk(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(73)
+        cases = (
+            ("length window", (2, 3, 9), (4, 3, 3),
+             dict(stride=(1,), padding=(1,), dilation=(1,), groups=1)),
+            ("length stride", (2, 3, 10), (4, 3, 3),
+             dict(stride=(2,), padding=(0,), dilation=(1,), groups=1)),
+            ("length spacing", (2, 3, 11), (4, 3, 3),
+             dict(stride=(1,), padding=(2,), dilation=(2,), groups=1)),
+        )
+        for label, operand_shape, weight_shape, options in cases:
+            operand = rng.standard_normal(operand_shape).astype(np.float32)
+            weight = (
+                rng.standard_normal(weight_shape) * 0.3).astype(np.float32)
+            shift = rng.standard_normal((weight_shape[0],)).astype(np.float32)
+            with self.subTest(label=label):
+                self._derivatives(
+                    label,
+                    lambda x, w, b, o=options: nnF.conv1d(x, w, b, **o),
+                    operand, weight, shift)
+
+        transposed = (
+            ("transposed length stride", (2, 3, 5), (3, 4, 3),
+             dict(stride=(2,), padding=(1,), output_padding=(1,),
+                  dilation=(1,), groups=1)),
+            ("transposed length window", (2, 3, 6), (3, 4, 3),
+             dict(stride=(1,), padding=(1,), output_padding=(0,),
+                  dilation=(1,), groups=1)),
+        )
+        for label, operand_shape, weight_shape, options in transposed:
+            operand = rng.standard_normal(operand_shape).astype(np.float32)
+            weight = (
+                rng.standard_normal(weight_shape) * 0.3).astype(np.float32)
+            shift = rng.standard_normal((weight_shape[1],)).astype(np.float32)
+            with self.subTest(label=label):
+                self._derivatives(
+                    label,
+                    lambda x, w, b, o=options: nnF.conv_transpose1d(
+                        x, w, b, **o),
+                    operand, weight, shift)
+
+
+class TestVulkanAdaptiveAveragePooling(unittest.TestCase):
+    """An adaptive average pool spreads each window evenly over its positions.
+
+    The backward pass credits every position with the share of the windows
+    that cover it, so overlapping windows (an extent that is not a multiple of
+    the output one) hand a position more than one contribution.
+    """
+
+    def _agree(self, operand_shape, output_size):
+        rng = np.random.default_rng(74)
+        operand = rng.standard_normal(operand_shape).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(
+            operand.copy()).requires_grad_(True)
+        host_out = tensorplay.nn.functional.adaptive_avg_pool2d(
+            host_input, output_size)
+        device_input = tensorplay.from_numpy(operand.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_out = tensorplay.nn.functional.adaptive_avg_pool2d(
+            device_input, output_size)
+        self.assertEqual(
+            tuple(device_out.shape), tuple(host_out.shape),
+            "the answer changed shape")
+        np.testing.assert_allclose(
+            device_out.detach().cpu().numpy(), host_out.detach().numpy(),
+            rtol=1e-5, atol=1e-6,
+            err_msg="a window averaged a different span")
+
+        incoming = rng.standard_normal(
+            tuple(host_out.shape)).astype(np.float32)
+        host_out.backward(tensorplay.from_numpy(incoming.copy()))
+        device_out.backward(
+            tensorplay.from_numpy(incoming.copy()).to("vulkan"))
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.numpy(),
+            rtol=1e-5, atol=1e-6,
+            err_msg="the backward pass credited a different share")
+
+    def test_overlapping_windows_share_the_gradient(self):
+        for operand_shape, output_size in (
+                ((2, 3, 9, 8), (4, 3)),
+                ((1, 5, 7, 7), (3, 2)),
+                ((3, 2, 5, 6), (5, 6)),
+                ((2, 4, 8, 8), (1, 1))):
+            with self.subTest(shape=operand_shape,
+                              output_size=output_size):
+                self._agree(operand_shape, output_size)
+
+
 if __name__ == "__main__":
     unittest.main()

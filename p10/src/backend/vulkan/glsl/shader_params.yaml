@@ -1094,6 +1094,10 @@ adaptive_avg_pool2d:
   parameter_names_with_default_values: {}
   shader_variants:
   - NAME: adaptive_avg_pool2d
+adaptive_avg_pool2d_backward:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: adaptive_avg_pool2d_backward
 upsample_nearest2d:
   parameter_names_with_default_values: {}
   shader_variants:
@@ -1704,6 +1708,14 @@ conv_transpose2d:
     HAS_BIAS: true
   - NAME: conv_transpose2d_nobias
     HAS_BIAS: false
+conv2d_grad_input:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: conv2d_grad_input
+conv2d_grad_weight:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: conv2d_grad_weight
 pack_weight_depthwise:
   parameter_names_with_default_values: {}
   shader_variants:

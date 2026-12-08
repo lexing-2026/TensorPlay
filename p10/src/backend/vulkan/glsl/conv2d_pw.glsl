@@ -50,6 +50,13 @@ void main() {
   const int x0 = pos.x * 2;
   const int y0 = pos.y * 2;
 
+  // An output extent that is not a multiple of the tile leaves the trailing
+  // row/column of the tile outside the image.  Those positions are skipped,
+  // both on the read (an out-of-range fetch is undefined) and on the store
+  // (writing past the layer's last row spills into the next layer).
+  const bool x1_ok = x0 + 1 < uBlock.out_sizes.x;
+  const bool y1_ok = y0 + 1 < uBlock.out_sizes.y;
+
   vec4 acc00 = vec4(0.0f);
   vec4 acc01 = vec4(0.0f);
   vec4 acc10 = vec4(0.0f);
@@ -58,9 +65,13 @@ void main() {
   for (int ic4 = 0; ic4 < uBlock.in_c_depth; ++ic4) {
     const int in_z = n * uBlock.in_c_depth + ic4;
     const vec4 v00 = texelFetch(uInput, ivec3(x0, y0, in_z), 0);
-    const vec4 v01 = texelFetch(uInput, ivec3(x0 + 1, y0, in_z), 0);
-    const vec4 v10 = texelFetch(uInput, ivec3(x0, y0 + 1, in_z), 0);
-    const vec4 v11 = texelFetch(uInput, ivec3(x0 + 1, y0 + 1, in_z), 0);
+    const vec4 v01 =
+        x1_ok ? texelFetch(uInput, ivec3(x0 + 1, y0, in_z), 0) : vec4(0.0f);
+    const vec4 v10 =
+        y1_ok ? texelFetch(uInput, ivec3(x0, y0 + 1, in_z), 0) : vec4(0.0f);
+    const vec4 v11 = (x1_ok && y1_ok)
+        ? texelFetch(uInput, ivec3(x0 + 1, y0 + 1, in_z), 0)
+        : vec4(0.0f);
     for (int lane = 0; lane < 4; ++lane) {
       const vec4 w = texelFetch(uWeight, ivec3(ic4, o4, lane), 0);
       acc00 += v00[lane] * w;
@@ -80,7 +91,13 @@ void main() {
   // clang-format on
 
   imageStore(uOutput, ivec3(x0, y0, pos.z), acc00);
-  imageStore(uOutput, ivec3(x0 + 1, y0, pos.z), acc01);
-  imageStore(uOutput, ivec3(x0, y0 + 1, pos.z), acc10);
-  imageStore(uOutput, ivec3(x0 + 1, y0 + 1, pos.z), acc11);
+  if (x1_ok) {
+    imageStore(uOutput, ivec3(x0 + 1, y0, pos.z), acc01);
+  }
+  if (y1_ok) {
+    imageStore(uOutput, ivec3(x0, y0 + 1, pos.z), acc10);
+  }
+  if (x1_ok && y1_ok) {
+    imageStore(uOutput, ivec3(x0 + 1, y0 + 1, pos.z), acc11);
+  }
 }
