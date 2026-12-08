@@ -307,7 +307,7 @@ Tensor transformer_encoder_layer_fwd_impl(
     const Tensor& norm_bias_1, const Tensor& norm_weight_2,
     const Tensor& norm_bias_2, const Tensor& ffn_weight_1,
     const Tensor& ffn_bias_1, const Tensor& ffn_weight_2,
-    const Tensor& ffn_bias_2, std::optional<Tensor> mask,
+    const Tensor& ffn_bias_2, const std::optional<Tensor>& mask,
     std::optional<int64_t> mask_type) {
     if (src.numel() == 0) {
         return ops::clone(src);
