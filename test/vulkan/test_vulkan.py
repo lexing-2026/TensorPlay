@@ -21251,5 +21251,108 @@ class TestVulkanCosineSimilarity(unittest.TestCase):
             err_msg="the second row received a different gradient")
 
 
+class TestVulkanBatchNormTraining(unittest.TestCase):
+    """A training batch normalizes by its own moments, not the tracked pair.
+
+    The moments pool the sample and spatial axes into one count per channel,
+    the tracked pair advances toward them, and the gradient removes the two
+    channel-wide averages the transform folds away.
+    """
+
+    def _modules(self, shape, **options):
+        constructor = (
+            tensorplay.nn.BatchNorm2d if len(shape) == 4
+            else tensorplay.nn.BatchNorm1d)
+        host = constructor(shape[1], **options)
+        device = constructor(shape[1], **options)
+        device.load_state_dict(host.state_dict())
+        device.to("vulkan")
+        host.train()
+        device.train()
+        return host, device
+
+    def test_the_batch_moments_advance_the_tracked_pair(self):
+        rng = np.random.default_rng(60)
+        for shape in ((4, 3, 5, 6), (2, 4, 7), (8, 2)):
+            with self.subTest(shape=shape):
+                host, device = self._modules(shape)
+                for _ in range(2):
+                    sample = (
+                        rng.standard_normal(shape).astype(np.float32) * 3 + 1)
+                    host_out = host(tensorplay.from_numpy(sample.copy()))
+                    device_out = device(
+                        tensorplay.from_numpy(sample.copy()).to("vulkan"))
+                    np.testing.assert_allclose(
+                        device_out.detach().cpu().numpy(),
+                        host_out.detach().numpy(), rtol=1e-5, atol=1e-5,
+                        err_msg="the normalized value came from elsewhere")
+                np.testing.assert_allclose(
+                    device.running_mean.cpu().numpy(),
+                    host.running_mean.numpy(), rtol=1e-5, atol=1e-6,
+                    err_msg="the tracked mean advanced differently")
+                np.testing.assert_allclose(
+                    device.running_var.cpu().numpy(),
+                    host.running_var.numpy(), rtol=1e-5, atol=1e-6,
+                    err_msg="the tracked variance advanced differently")
+
+    def test_the_gradient_reaches_every_operand(self):
+        rng = np.random.default_rng(61)
+        shape = (3, 4, 5, 6)
+        host, device = self._modules(shape)
+        sample = rng.standard_normal(shape).astype(np.float32) * 2 + 1
+        incoming = rng.standard_normal(shape).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(
+            sample.copy()).requires_grad_(True)
+        host(host_input).backward(tensorplay.from_numpy(incoming.copy()))
+
+        device_input = tensorplay.from_numpy(sample.copy()).to(
+            "vulkan").requires_grad_(True)
+        device(device_input).backward(
+            tensorplay.from_numpy(incoming.copy()).to("vulkan"))
+
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.numpy(),
+            rtol=2e-4, atol=2e-5,
+            err_msg="the operand gradient kept a channel-wide average")
+        np.testing.assert_allclose(
+            device.weight.grad.cpu().numpy(),
+            host.weight.grad.numpy(), rtol=2e-4, atol=2e-5,
+            err_msg="the scale collected a different sum")
+        np.testing.assert_allclose(
+            device.bias.grad.cpu().numpy(), host.bias.grad.numpy(),
+            rtol=2e-4, atol=2e-5,
+            err_msg="the shift collected a different sum")
+
+    def test_untracked_batches_still_normalize(self):
+        rng = np.random.default_rng(62)
+        shape = (4, 3, 5, 6)
+        host, device = self._modules(shape, track_running_stats=False)
+        sample = rng.standard_normal(shape).astype(np.float32) * 2 + 1
+        host_out = host(tensorplay.from_numpy(sample.copy()))
+        device_out = device(tensorplay.from_numpy(sample.copy()).to("vulkan"))
+        np.testing.assert_allclose(
+            device_out.detach().cpu().numpy(), host_out.detach().numpy(),
+            rtol=1e-5, atol=1e-5,
+            err_msg="an untracked batch normalized differently")
+
+    def test_cumulative_averaging_walks_the_batches_seen(self):
+        rng = np.random.default_rng(63)
+        shape = (4, 3, 5, 6)
+        host, device = self._modules(shape, momentum=None)
+        for _ in range(3):
+            sample = rng.standard_normal(shape).astype(np.float32) * 2 + 1
+            host(tensorplay.from_numpy(sample.copy()))
+            device(tensorplay.from_numpy(sample.copy()).to("vulkan"))
+        np.testing.assert_allclose(
+            device.running_mean.cpu().numpy(), host.running_mean.numpy(),
+            rtol=1e-5, atol=1e-6,
+            err_msg="the cumulative average counted a different batch")
+        np.testing.assert_allclose(
+            device.running_var.cpu().numpy(), host.running_var.numpy(),
+            rtol=1e-5, atol=1e-6,
+            err_msg="the cumulative spread counted a different batch")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -314,19 +314,85 @@ Tensor batch_norm_kernel(
     bool training,
     double momentum,
     double eps) {
-  (void)momentum;
-  TP_CHECK(
-      !training,
-      "Vulkan batch_norm only supports inference (training=false)");
   TP_CHECK(
       input.dtype() == DType::Float32,
       "Vulkan batch_norm supports Float32 tensors only");
   TP_CHECK(
       input.dim() >= 2 && input.dim() <= 4,
       "Vulkan batch_norm supports 2d to 4d tensors");
+  const bool has_running =
+      running_mean_opt.has_value() && running_mean_opt->defined() &&
+      running_var_opt.has_value() && running_var_opt->defined();
   TP_CHECK(
-      running_mean_opt.has_value() && running_var_opt.has_value(),
-      "Vulkan batch_norm requires running statistics");
+      has_running || (!running_mean_opt.has_value() &&
+                      !running_var_opt.has_value()),
+      "Vulkan batch_norm: the two running statistics belong together");
+  TP_CHECK(
+      training || has_running,
+      "Vulkan batch_norm requires running statistics in inference");
+
+  const int64_t channels = input.size(1);
+
+  // The statistics the transform reads: the batch moments in training, the
+  // tracked pair otherwise.  Both are one lane per channel.
+  Tensor mean_source;
+  Tensor var_source;
+  if (training) {
+    // The moments pool every axis but the channel axis: the sample and the
+    // spatial span contract into one count per channel.
+    std::vector<int64_t> dims;
+    for (int64_t axis = 0; axis < input.dim(); ++axis) {
+      if (axis != 1) {
+        dims.push_back(axis);
+      }
+    }
+    const int64_t count = channels == 0 ? 0 : input.numel() / channels;
+    if (count == 0) {
+      return Tensor::empty(
+          static_cast<std::vector<int64_t>>(input.shape()), input.dtype(),
+          input.device());
+    }
+    // The spread is read from the deviations, not from a difference of two
+    // large sums, so a payload that sits far from zero keeps its spread.
+    const Tensor moments = dispatch_vk<Tensor>(
+        "mean.dim", input, dims, true, DType::Float32);
+    const Tensor deviations = dispatch_vk<Tensor>(
+        "sub.Tensor", input, moments, Scalar(1.0));
+    const Tensor spread = dispatch_vk<Tensor>(
+        "mean.dim", dispatch_vk<Tensor>("mul.Tensor", deviations, deviations),
+        dims, true, DType::Float32);
+    mean_source = dispatch_vk<Tensor>(
+        "reshape", moments, std::vector<int64_t>{channels});
+    var_source = dispatch_vk<Tensor>(
+        "reshape", spread, std::vector<int64_t>{channels});
+    if (has_running) {
+      // The tracked pair advances toward the batch moments; its variance is
+      // reported without the bias of the sample it was pooled from.
+      const double unbiased =
+          count > 1 ? static_cast<double>(count) /
+                          static_cast<double>(count - 1)
+                    : 1.0;
+      Tensor tracked_mean = running_mean_opt.value();
+      tracked_mean.copy_(dispatch_vk<Tensor>(
+          "add.Tensor",
+          dispatch_vk<Tensor>(
+              "mul.Scalar", tracked_mean, Scalar(1.0 - momentum)),
+          dispatch_vk<Tensor>(
+              "mul.Scalar", mean_source, Scalar(momentum)),
+          Scalar(1.0)));
+      Tensor tracked_var = running_var_opt.value();
+      tracked_var.copy_(dispatch_vk<Tensor>(
+          "add.Tensor",
+          dispatch_vk<Tensor>(
+              "mul.Scalar", tracked_var, Scalar(1.0 - momentum)),
+          dispatch_vk<Tensor>(
+              "mul.Scalar", var_source, Scalar(momentum * unbiased)),
+          Scalar(1.0)));
+    }
+  } else {
+    mean_source = running_mean_opt.value();
+    var_source = running_var_opt.value();
+  }
 
   api::Context* const context = api::context();
 
@@ -334,21 +400,23 @@ Tensor batch_norm_kernel(
 
   // The choice belongs to the operand, not to the result: this branch never
   // releases an allocation of its own, and an input already stored as words
-  // cannot be sampled by the fused image kernel below.
-  if (v_input.storage_type() == api::StorageType::BUFFER) {
+  // cannot be sampled by the fused image kernel below.  The fused walk carries
+  // the four-axis texel mapping, so a payload of any other rank takes the
+  // linear composite even when it arrived as an image.
+  if (v_input.storage_type() == api::StorageType::BUFFER || input.dim() != 4) {
     // Linear composite: (x - mean) / sqrt(var + eps) * weight + bias with
-    // per-channel statistics reshaped to broadcast over the spatial axes.
-    // Every step routes through a buffer-capable elementwise kernel.
-    const int64_t channels = get_dim<Dim4D::Channel>(v_input.sizes());
-    const std::vector<int64_t> stat_shape{1, channels, 1, 1};
-    Tensor mean = dispatch_vk<Tensor>(
-        "reshape", running_mean_opt.value(), stat_shape);
-    Tensor var = dispatch_vk<Tensor>(
-        "reshape", running_var_opt.value(), stat_shape);
-    Tensor rstd = dispatch_vk<Tensor>(
+    // per-channel statistics reshaped to broadcast over the axes the walk
+    // keeps whole.
+    std::vector<int64_t> stat_shape(static_cast<size_t>(input.dim()), 1);
+    stat_shape[1] = channels;
+    const Tensor mean = dispatch_vk<Tensor>(
+        "reshape", mean_source, stat_shape);
+    const Tensor var = dispatch_vk<Tensor>(
+        "reshape", var_source, stat_shape);
+    const Tensor rstd = dispatch_vk<Tensor>(
         "rsqrt",
         dispatch_vk<Tensor>("add.Scalar", var, Scalar(eps), Scalar(1)));
-    Tensor centered = dispatch_vk<Tensor>(
+    const Tensor centered = dispatch_vk<Tensor>(
         "sub.Tensor", input, mean, Scalar(1.0));
     Tensor out = dispatch_vk<Tensor>("mul.Tensor", centered, rstd);
     if (weight_opt.has_value()) {
@@ -422,16 +490,142 @@ Tensor batch_norm_kernel(
                 context, bias_opt.value(), kTagTexelAffineBias))
                 .image(pipeline_barrier, api::PipelineStage::COMPUTE)
           : v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
-      convert(texel_form_of_param(
-          context, running_mean_opt.value(), kTagTexelRunningMean))
+      // A tracked statistic is read by every call that runs the walk, so its
+      // crossing to an image is kept; a batch moment changes with every call
+      // and crosses without that memory.
+      convert(training ? to_image_storage(context, mean_source)
+                       : texel_form_of_param(
+                             context, mean_source, kTagTexelRunningMean))
           .image(pipeline_barrier, api::PipelineStage::COMPUTE),
-      convert(texel_form_of_param(
-          context, running_var_opt.value(), kTagTexelRunningVar))
+      convert(training ? to_image_storage(context, var_source)
+                       : texel_form_of_param(
+                             context, var_source, kTagTexelRunningVar))
           .image(pipeline_barrier, api::PipelineStage::COMPUTE),
       // params buffer
       params.buffer());
 
   return convert(v_output);
+}
+
+// Gradient of a batch normalization.  The channel's moments are rebuilt from
+// the operand in training mode and read from the tracked pair otherwise; both
+// feed the same three answers.  The input gradient removes the two channel-wide
+// averages the normalization folds away, and the affine terms collect the
+// per-channel sums their own gradient is.
+std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const std::optional<Tensor>& weight_opt,
+    const std::optional<Tensor>& running_mean_opt,
+    const std::optional<Tensor>& running_var_opt,
+    bool training,
+    double eps) {
+  TP_CHECK(
+      grad_output.dtype() == DType::Float32 &&
+          input.dtype() == DType::Float32,
+      "Vulkan batch_norm_backward supports Float32 tensors only");
+  TP_CHECK(
+      input.dim() >= 2 && input.dim() <= 4,
+      "Vulkan batch_norm_backward supports 2d to 4d tensors");
+  TP_CHECK(
+      static_cast<std::vector<int64_t>>(grad_output.shape()) ==
+          static_cast<std::vector<int64_t>>(input.shape()),
+      "Vulkan batch_norm_backward: the gradient matches the operand shape");
+
+  const int64_t channels = input.size(1);
+  const int64_t count = channels == 0 ? 0 : input.numel() / channels;
+  TP_CHECK(count > 0, "Vulkan batch_norm_backward: the operand is empty");
+
+  std::vector<int64_t> dims;
+  for (int64_t axis = 0; axis < input.dim(); ++axis) {
+    if (axis != 1) {
+      dims.push_back(axis);
+    }
+  }
+  std::vector<int64_t> stat_shape(static_cast<size_t>(input.dim()), 1);
+  stat_shape[1] = channels;
+
+  // The two channel-wide averages the transform removes: the mean and the
+  // reciprocal deviation.  Training rebuilds them from the operand, so the
+  // pair reports the same moments the forward walk normalized with.
+  Tensor moments;
+  Tensor spread;
+  if (training) {
+    moments = dispatch_vk<Tensor>(
+        "mean.dim", input, dims, true, DType::Float32);
+    const Tensor deviations = dispatch_vk<Tensor>(
+        "sub.Tensor", input, moments, Scalar(1.0));
+    spread = dispatch_vk<Tensor>(
+        "mean.dim", dispatch_vk<Tensor>("mul.Tensor", deviations, deviations),
+        dims, true, DType::Float32);
+  } else {
+    const bool has_running =
+        running_mean_opt.has_value() && running_mean_opt->defined() &&
+        running_var_opt.has_value() && running_var_opt->defined();
+    moments = has_running
+        ? dispatch_vk<Tensor>(
+              "reshape", running_mean_opt.value(), stat_shape)
+        : dispatch_vk<Tensor>(
+              "zeros", stat_shape,
+              std::optional<DType>(DType::Float32),
+              std::optional<Device>(input.device()), false);
+    spread = has_running
+        ? dispatch_vk<Tensor>(
+              "reshape", running_var_opt.value(), stat_shape)
+        : moments;
+  }
+  const Tensor invstd = dispatch_vk<Tensor>(
+      "rsqrt",
+      dispatch_vk<Tensor>("add.Scalar", spread, Scalar(eps), Scalar(1.0)));
+
+  const Tensor deviations = dispatch_vk<Tensor>(
+      "sub.Tensor", input, moments, Scalar(1.0));
+  const Tensor normalized =
+      dispatch_vk<Tensor>("mul.Tensor", deviations, invstd);
+
+  const Tensor grad_sum = dispatch_vk<Tensor>(
+      "sum.dim_IntList", grad_output, dims, true, DType::Float32);
+  const Tensor grad_normalized = dispatch_vk<Tensor>(
+      "mul.Tensor", grad_output, normalized);
+  const Tensor dot = dispatch_vk<Tensor>(
+      "sum.dim_IntList", grad_normalized, dims, true, DType::Float32);
+
+  Tensor grad_input;
+  if (training) {
+    // Both averages are removed: the flat one from the gradient itself and the
+    // one that follows the operand's own deviation.
+    const double inverse_count = 1.0 / static_cast<double>(count);
+    const Tensor centered = dispatch_vk<Tensor>(
+        "mul.Scalar", normalized, Scalar(inverse_count));
+    grad_input = dispatch_vk<Tensor>(
+        "sub.Tensor", grad_output,
+        dispatch_vk<Tensor>("mul.Scalar", grad_sum, Scalar(inverse_count)),
+        Scalar(1.0));
+    grad_input = dispatch_vk<Tensor>(
+        "sub.Tensor", grad_input,
+        dispatch_vk<Tensor>("mul.Tensor", centered, dot), Scalar(1.0));
+    grad_input = dispatch_vk<Tensor>("mul.Tensor", grad_input, invstd);
+  } else {
+    grad_input = dispatch_vk<Tensor>("mul.Tensor", grad_output, invstd);
+  }
+
+  // The affine terms collect the per-channel sums their own gradient is.
+  Tensor grad_weight;
+  Tensor grad_bias;
+  if (weight_opt.has_value() && weight_opt->defined()) {
+    grad_input = dispatch_vk<Tensor>(
+        "mul.Tensor", grad_input,
+        dispatch_vk<Tensor>("reshape", weight_opt.value(), stat_shape));
+    grad_weight = dispatch_vk<Tensor>(
+        "sum.dim_IntList", grad_normalized, dims, false, DType::Float32);
+    grad_weight = dispatch_vk<Tensor>(
+        "reshape", grad_weight, std::vector<int64_t>{channels});
+    grad_bias = dispatch_vk<Tensor>(
+        "sum.dim_IntList", grad_output, dims, false, DType::Float32);
+    grad_bias = dispatch_vk<Tensor>(
+        "reshape", grad_bias, std::vector<int64_t>{channels});
+  }
+  return std::make_tuple(grad_input, grad_weight, grad_bias);
 }
 
 // The width a normalization keeps its moments in.  The affine walk and the
@@ -3009,6 +3203,9 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, NormalizationKernels) {
   m.impl("layer_norm", &tensorplay::vulkan::ops::layer_norm_kernel);
   m.impl("native_layer_norm", &tensorplay::vulkan::ops::native_layer_norm_kernel);
   m.impl("batch_norm", &tensorplay::vulkan::ops::batch_norm_kernel);
+  m.impl(
+      "batch_norm_backward",
+      &tensorplay::vulkan::ops::batch_norm_backward_kernel);
   m.impl("rms_norm", &tensorplay::vulkan::ops::rms_norm_kernel);
   m.impl("group_norm", &tensorplay::vulkan::ops::group_norm_kernel);
   m.impl("renorm", &tensorplay::vulkan::ops::renorm_kernel);
