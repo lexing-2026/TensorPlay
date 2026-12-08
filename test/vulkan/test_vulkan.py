@@ -20279,6 +20279,58 @@ class TestVulkanResamplingFactors(unittest.TestCase):
             (image,))
 
 
+class TestVulkanResamplingModes(unittest.TestCase):
+    """The finer resampling modes follow their own source mapping.
+
+    The exact-nearest mode centers the sampling window on the source pixel, so
+    it shifts by half a pixel against the plain nearest mode once the factor is
+    fractional.  The bicubic mode blends the four-by-four neighborhood with the
+    cubic weights and repeats the border element past an edge.  Both have to
+    land on the host's values for an upscale and a downscale alike.
+    """
+
+    def test_exact_nearest_and_bicubic_follow_the_host(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(12)
+        image = rng.random((2, 3, 9, 11)).astype(np.float32)
+        cases = (
+            ("nearest-exact", 2, False),
+            ("bicubic", 2, False),
+            ("bicubic", 2, True),
+            ("bicubic", 1.5, False),
+        )
+        for mode, factor, align in cases:
+            with self.subTest(mode=mode, factor=factor, align=align):
+                host = nnF.interpolate(
+                    tensorplay.from_numpy(image.copy()), scale_factor=factor,
+                    mode=mode, align_corners=align if mode == "bicubic" else None)
+                device = nnF.interpolate(
+                    tensorplay.from_numpy(image.copy()).to("vulkan"),
+                    scale_factor=factor, mode=mode,
+                    align_corners=align if mode == "bicubic" else None)
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.cpu().numpy(),
+                    rtol=1e-5, atol=1e-6,
+                    err_msg=f"{mode} sampled a different lattice")
+
+    def test_the_modes_also_reduce_an_extent(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(121)
+        image = rng.random((2, 3, 9, 11)).astype(np.float32)
+        for mode in ("nearest-exact", "bicubic"):
+            with self.subTest(mode=mode):
+                host = nnF.interpolate(
+                    tensorplay.from_numpy(image.copy()), size=(5, 6),
+                    mode=mode)
+                device = nnF.interpolate(
+                    tensorplay.from_numpy(image.copy()).to("vulkan"),
+                    size=(5, 6), mode=mode)
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.cpu().numpy(),
+                    rtol=1e-5, atol=1e-6,
+                    err_msg=f"{mode} reduced the extent differently")
+
+
 class TestVulkanLengthAxisOperands(unittest.TestCase):
     """A length axis is resampled and transposed as a one-row image.
 

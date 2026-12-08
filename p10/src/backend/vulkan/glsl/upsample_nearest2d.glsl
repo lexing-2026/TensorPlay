@@ -16,6 +16,9 @@ layout(set = 0, binding = 2) uniform PRECISION restrict Block {
   float scale_w; // in_w / out_w
   float scale_h; // in_h / out_h
   int c_depth; // ceil(C / 4)
+  // 1: center the sampling window on the source pixel, so the source index is
+  // floor(scale * (dst + 0.5)) instead of floor(scale * dst).
+  int exact;
 }
 uBlock;
 
@@ -34,10 +37,14 @@ void main() {
     return;
   }
 
-  const int in_x = min(
-      int(pos.x * uBlock.scale_w), uBlock.in_sizes.x - 1);
-  const int in_y = min(
-      int(pos.y * uBlock.scale_h), uBlock.in_sizes.y - 1);
+  const int in_x = uBlock.exact != 0
+      ? min(int(floor(uBlock.scale_w * (float(pos.x) + 0.5))),
+            uBlock.in_sizes.x - 1)
+      : min(int(pos.x * uBlock.scale_w), uBlock.in_sizes.x - 1);
+  const int in_y = uBlock.exact != 0
+      ? min(int(floor(uBlock.scale_h * (float(pos.y) + 0.5))),
+            uBlock.in_sizes.y - 1)
+      : min(int(pos.y * uBlock.scale_h), uBlock.in_sizes.y - 1);
 
   const vec4 v =
       texelFetch(uInput, ivec3(in_x, in_y, pos.z), 0);

@@ -49,7 +49,8 @@ struct Nearest2DBlock final {
   float scale_w;
   float scale_h;
   int c_depth;
-  int fill0;
+  // Whether the sampling window is centered on the source pixel.
+  int exact;
 };
 
 struct BilinearBlock final {
@@ -61,16 +62,27 @@ struct BilinearBlock final {
   int out_c_depth;
 };
 
+struct BicubicBlock final {
+  ivec4 in_sizes;
+  ivec4 out_sizes;
+  float rwidth;
+  float rheight;
+  int align_corners;
+  int c_depth;
+};
+
 } // namespace
 
-Tensor upsample_nearest2d_kernel(
+Tensor upsample_nearest2d_impl(
     const Tensor& self,
     const std::vector<int64_t>& output_size,
     std::optional<double> scales_h,
-    std::optional<double> scales_w) {
-  validate_resample_operand(self, "upsample_nearest2d");
+    std::optional<double> scales_w,
+    bool exact,
+    const char* name) {
+  validate_resample_operand(self, name);
   const std::vector<int64_t> out_size =
-      expand_axis_pair(output_size, "upsample_nearest2d output size");
+      expand_axis_pair(output_size, name);
 
   api::Context* const context = api::context();
 
@@ -79,7 +91,7 @@ Tensor upsample_nearest2d_kernel(
   // The output size list is (H, W), matching the CPU convention.
   const int64_t OH = out_size[0];
   const int64_t OW = out_size[1];
-  TP_CHECK(OH > 0 && OW > 0, "Vulkan upsample_nearest2d: empty output");
+  TP_CHECK(OH > 0 && OW > 0, std::string("Vulkan ") + name + ": empty output");
 
   api::vTensor v_output{context, {self.size(0), self.size(1), OH, OW},
                         self.dtype()};
@@ -92,7 +104,7 @@ Tensor upsample_nearest2d_kernel(
       static_cast<float>(
           sampling_step(self.size(2), OH, scales_h, /*align_corners=*/false)),
       c_depth_of(v_input.sizes()),
-      0,
+      exact ? 1 : 0,
   };
 
   api::UniformParamsBuffer params(context, block);
@@ -109,6 +121,26 @@ Tensor upsample_nearest2d_kernel(
       params.buffer());
 
   return convert(v_output);
+}
+
+Tensor upsample_nearest2d_kernel(
+    const Tensor& self,
+    const std::vector<int64_t>& output_size,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  return upsample_nearest2d_impl(
+      self, output_size, scales_h, scales_w, /*exact=*/false,
+      "upsample_nearest2d");
+}
+
+Tensor upsample_nearest_exact2d_kernel(
+    const Tensor& self,
+    const std::vector<int64_t>& output_size,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  return upsample_nearest2d_impl(
+      self, output_size, scales_h, scales_w, /*exact=*/true,
+      "_upsample_nearest_exact2d");
 }
 
 Tensor upsample_bilinear2d_kernel(
@@ -157,6 +189,60 @@ Tensor upsample_bilinear2d_kernel(
       v_output.extents(),
       adaptive_work_group_size(v_output.extents()),
       VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  return convert(v_output);
+}
+
+/*
+ * Bicubic resampling reads the four-by-four neighborhood around each source
+ * coordinate and blends it with the cubic weights on both spatial axes.  The
+ * neighborhood is clamped to the tensor, so the taps past an edge repeat the
+ * border element; a corner-aligned output spans the first and last input
+ * positions and an output of one position collapses onto the first one.
+ */
+Tensor upsample_bicubic2d_kernel(
+    const Tensor& self,
+    const std::vector<int64_t>& output_size,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  validate_resample_operand(self, "upsample_bicubic2d");
+  const std::vector<int64_t> out_size =
+      expand_axis_pair(output_size, "upsample_bicubic2d output size");
+
+  api::Context* const context = api::context();
+  api::vTensor v_input = convert(self);
+
+  const int64_t OH = out_size[0];
+  const int64_t OW = out_size[1];
+  TP_CHECK(OH > 0 && OW > 0, "Vulkan upsample_bicubic2d: empty output");
+
+  api::vTensor v_output{context, {self.size(0), self.size(1), OH, OW},
+                        self.dtype()};
+
+  const struct BicubicBlock block{
+      make_whcn_ivec4(v_input.sizes()),
+      make_whcn_ivec4(v_output.sizes()),
+      static_cast<float>(
+          sampling_step(self.size(3), OW, scales_w, align_corners)),
+      static_cast<float>(
+          sampling_step(self.size(2), OH, scales_h, align_corners)),
+      align_corners ? 1 : 0,
+      c_depth_of(v_input.sizes()),
+  };
+
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+
+  context->submit_compute_job(
+      VK_KERNEL(upsample_bicubic2d), pipeline_barrier, v_output.extents(),
+      adaptive_work_group_size(v_output.extents()), VK_NULL_HANDLE,
       v_output.image(
           pipeline_barrier,
           api::PipelineStage::COMPUTE,
@@ -226,6 +312,12 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, UpsampleKernels) {
   m.impl(
       "upsample_bilinear2d",
       &tensorplay::vulkan::ops::upsample_bilinear2d_kernel);
+  m.impl(
+      "_upsample_nearest_exact2d",
+      &tensorplay::vulkan::ops::upsample_nearest_exact2d_kernel);
+  m.impl(
+      "upsample_bicubic2d",
+      &tensorplay::vulkan::ops::upsample_bicubic2d_kernel);
 }
 
 #endif /* USE_VULKAN */

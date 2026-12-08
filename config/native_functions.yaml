@@ -3666,6 +3666,7 @@
   dispatch:
     CPU: upsample_bicubic2d_cpu
     CUDA: upsample_bicubic2d_cuda
+    Vulkan: upsample_bicubic2d_kernel
 
 - func: upsample_bicubic2d_backward(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, bool align_corners, float? scales_h=None, float? scales_w=None) -> Tensor
   variants: function
@@ -10648,6 +10649,7 @@
   dispatch:
     CPU: upsample_nearest_exact2d_cpu
     CUDA: upsample_nearest_exact2d_cuda
+    Vulkan: upsample_nearest_exact2d_kernel
 - func: upsample_nearest2d_backward.grad_input(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, float? scales_h=None, float? scales_w=None, *, Tensor(a!) grad_input) -> Tensor(a!)
   variants: function
 - func: _upsample_nearest_exact2d_backward.grad_input(Tensor grad_output, SymInt[2] output_size, SymInt[4] input_size, float? scales_h=None, float? scales_w=None, *, Tensor(a!) grad_input) -> Tensor(a!)
