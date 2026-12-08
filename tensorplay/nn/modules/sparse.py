@@ -25,7 +25,7 @@ class Embedding(Module):
     def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: Optional[int] = None,
                  max_norm: Optional[float] = None, norm_type: float = 2.0, scale_grad_by_freq: bool = False,
                  sparse: bool = False, _weight: Optional[Tensor] = None,
-                 device=None, dtype=None) -> None:
+                 _freeze: bool = False, device=None, dtype=None) -> None:
         super().__init__()
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
@@ -47,13 +47,16 @@ class Embedding(Module):
                 factory_kwargs['device'] = device
             if dtype is not None:
                 factory_kwargs['dtype'] = dtype
-            self.weight = Parameter(tp.empty(num_embeddings, embedding_dim, **factory_kwargs))
+            self.weight = Parameter(
+                tp.empty(num_embeddings, embedding_dim, **factory_kwargs),
+                requires_grad=not _freeze,
+            )
             self.reset_parameters()
         else:
             assert list(_weight.shape) == [num_embeddings, embedding_dim], \
                 'Shape of weight does not match num_embeddings and embedding_dim'
-            self.weight = Parameter(_weight)
-            
+            self.weight = Parameter(_weight, requires_grad=not _freeze)
+
         self.register_parameter('weight', self.weight)
 
     def reset_parameters(self):
@@ -80,6 +83,46 @@ class Embedding(Module):
         if self.sparse is not False:
             s += ', sparse=True'
         return s.format(**self.__dict__)
+
+    @classmethod
+    def from_pretrained(cls, embeddings, freeze: bool = True,
+                        padding_idx: Optional[int] = None,
+                        max_norm: Optional[float] = None,
+                        norm_type: float = 2.0,
+                        scale_grad_by_freq: bool = False,
+                        sparse: bool = False) -> "Embedding":
+        r"""Create an Embedding instance from a 2-dimensional tensor.
+
+        Args:
+            embeddings (Tensor): the rows are the embeddings and the columns
+                are the embedding dimension.
+            freeze (bool, optional): If ``True`` the weight does not receive
+                gradient updates. Default: ``True``
+            padding_idx (int, optional): the row that never contributes to the
+                gradient. Default: ``None``
+            max_norm (float, optional): maximum norm of each embedding vector.
+                Default: ``None``
+            norm_type (float, optional): the norm used by ``max_norm``.
+                Default: ``2``
+            scale_grad_by_freq (bool, optional): scale the gradient by the
+                inverse of the frequency of each index. Default: ``False``
+            sparse (bool, optional): whether the gradient is sparse.
+                Default: ``False``
+        """
+        if embeddings.dim() != 2:
+            raise AssertionError("Embeddings parameter is expected to be 2-dimensional")
+        rows, cols = embeddings.shape
+        return cls(
+            num_embeddings=rows,
+            embedding_dim=cols,
+            _weight=embeddings,
+            _freeze=freeze,
+            padding_idx=padding_idx,
+            max_norm=max_norm,
+            norm_type=norm_type,
+            scale_grad_by_freq=scale_grad_by_freq,
+            sparse=sparse,
+        )
 
 
 class EmbeddingBag(Module):
