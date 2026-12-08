@@ -40,7 +40,7 @@ component happens to implement it.
 | `export/` | 1 | exported-program surface |
 | `onnx/` | 2 | graph export and operator mapping |
 | `package/` | 2 | packaged programs and their loaders |
-| `profiler/` | 1 | trace collection and event statistics |
+| `profiler/` | 2 | trace collection and event statistics |
 | `higher_order_ops/` | 1 | transforms over transforms |
 | `custom_operator/` | 2 | operator registration from Python |
 | `data/`, `expect/`, `cpp/` | — | fixtures, expected-output data and C++ sources |

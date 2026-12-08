@@ -258,6 +258,7 @@ class profile:
         self.device_trace = bool(device_trace)
 
         self.step_num = 0
+        self._last_action = None
         self.events = None
         self.gpu_activities = []
         self.mem_events = []
@@ -288,6 +289,7 @@ class profile:
         if self._entered:
             raise RuntimeError("profiler context manager is not reentrant")
         self._entered = True
+        self._last_action = None
         self._t0 = time.perf_counter_ns()
         try:
             if self.enabled and self.with_modules:
@@ -361,12 +363,18 @@ class profile:
             raise RuntimeError("profiler.step() called outside its context")
         action = self.schedule(self.step_num)
         self.step_num += 1
+        previous = self._last_action
+        self._last_action = action
+        # A cycle ends on the transition after its record-and-save step, so
+        # the work of the active steps is complete before the trace is closed.
+        if previous == ProfilerAction.RECORD_AND_SAVE:
+            was_recording = self._recording
+            self._stop_session()
+            if was_recording:
+                self._notify_trace_ready()
         if action in (ProfilerAction.RECORD, ProfilerAction.RECORD_AND_SAVE):
             if not self._recording:
                 self._start_session()
-            if action == ProfilerAction.RECORD_AND_SAVE:
-                self._stop_session()
-                self._notify_trace_ready()
         else:
             was_recording = self._recording
             self._stop_session()

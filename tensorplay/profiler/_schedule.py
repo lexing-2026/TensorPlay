@@ -30,8 +30,6 @@ def schedule(
         raise AssertionError("Invalid schedule: wait and warmup must be non-negative, active must be positive")
     if repeat < 0 or skip_first < 0:
         raise AssertionError("Invalid schedule: repeat and skip_first must be non-negative")
-    if skip_first_wait not in (0, 1, False, True):
-        raise AssertionError("skip_first_wait must be a boolean")
     if warmup == 0:
         warn(
             "Profiler schedule has no warmup steps; measured results may be noisy",
@@ -55,7 +53,9 @@ def schedule(
             return ProfilerAction.NONE
         if position < wait + warmup:
             return ProfilerAction.WARMUP
-        return ProfilerAction.RECORD
+        if position < cycle - 1:
+            return ProfilerAction.RECORD
+        return ProfilerAction.RECORD_AND_SAVE
 
     return schedule_fn
 

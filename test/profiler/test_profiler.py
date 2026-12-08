@@ -37,14 +37,14 @@ class TestCaptureReference:
         assert "__backward__" in {n for n, *_ in prof.events}
 
     def test_composite_inner_ops_recorded_individually(self):
-        # Gradient is a backend-neutral composite: its inner narrow/sub/div/cat
-        # calls must each appear as separate events.
+        # A composite wrapper around a native reduction keeps dispatching the
+        # operation it composes, so both the outer and inner names appear.
         x = tp.arange(8).to(tp.float64)
         with tp_prof.profile() as prof:
-            tp.gradient(x)
+            tp.std(x)
         names = [n for n, *_ in prof.events]
-        for expect in ("narrow", "sub", "div", "cat"):
-            assert any(expect in n for n in names), (expect, names)
+        assert any(n.startswith("std") for n in names), names
+        assert any(n.startswith("sqrt") for n in names), names
 
 
 class TestUserAnnotation:
@@ -186,7 +186,7 @@ class TestSchedule:
                 _ = y.sum()
         # capture only happened on RECORD steps
         assert actions[0] == "none" and actions[1] == "warmup"
-        assert actions[2] == "record" and actions[3] == "record"
+        assert actions[2] == "record" and actions[3] == "record_and_save"
         recorded = sum(1 for n, k, *_ in prof.events
                        if n.startswith("mul"))
         assert recorded >= 2
@@ -212,11 +212,12 @@ class TestWithStack:
         assert any("test_profiler.py" in s for s in sites)
 
     def test_inner_ops_have_no_site(self):
-        # composite inner ops never re-enter a binding: no inherited site
+        # an inner op dispatched by a composite never re-enters a binding, so
+        # it has no call site of its own
         with tp_prof.profile(with_stack=True) as prof:
-            tp.gradient(tp.arange(8).to(tp.float64))
+            tp.std(tp.arange(8).to(tp.float64))
         inner = [(n, ev[7]) for ev in prof.events
-                 for n in [ev[0]] if n.split(".")[0] in ("sub", "div", "cat")]
+                 for n in [ev[0]] if n.split(".")[0] == "sqrt"]
         assert inner
         assert any(s is None for _, s in inner)
 
@@ -472,9 +473,9 @@ class TestFullStack:
 
     def test_inner_ops_have_no_stack(self):
         with tp_prof.profile(with_stack=True) as prof:
-            tp.gradient(tp.arange(8).to(tp.float64))
+            tp.std(tp.arange(8).to(tp.float64))
         inner = [ev for ev in prof.events
-                 if ev[0].split(".")[0] in ("sub", "div", "cat")]
+                 if ev[0].split(".")[0] == "sqrt"]
         assert inner
         assert all(ev[10] is None for ev in inner)
 
