@@ -20697,5 +20697,100 @@ class TestVulkanAdaptiveMaxPooling(unittest.TestCase):
             err_msg="the backward pass did not sum every selecting window")
 
 
+class TestVulkanMaxPoolingWithIndices(unittest.TestCase):
+    """A max pool can return the winning position with the value.
+
+    The window sweeps the fixed stride, padding and dilation the caller asked
+    for, and the recorded position is the flat input coordinate of the winner.
+    Overlapping windows may select the same position more than once, so the
+    backward pass sums every gradient that reaches it.
+    """
+
+    def _pair(self, payload, **kwargs):
+        host = tensorplay.nn.functional.max_pool2d_with_indices(
+            tensorplay.from_numpy(payload.copy()), **kwargs)
+        device = tensorplay.nn.functional.max_pool2d_with_indices(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"), **kwargs)
+        self.assertEqual(tuple(device[0].shape), tuple(host[0].shape))
+        self.assertEqual(tuple(device[1].shape), tuple(host[1].shape))
+        self.assertEqual(device[1].dtype, tensorplay.int64)
+        np.testing.assert_allclose(
+            device[0].cpu().numpy(), host[0].cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="a window took a different winning value")
+        np.testing.assert_array_equal(
+            device[1].cpu().numpy(), host[1].cpu().numpy(),
+            err_msg="a window named a different winning position")
+
+    def test_values_and_positions_follow_the_host(self):
+        rng = np.random.default_rng(61)
+        cases = (
+            dict(kernel_size=2, stride=2),
+            dict(kernel_size=3, stride=1, padding=1),
+            dict(kernel_size=3, stride=1, padding=1, dilation=2),
+            dict(kernel_size=2, stride=2, ceil_mode=True),
+            # A stride wider than the window is the case where a ceil-mode
+            # step would otherwise point past the tensor.
+            dict(kernel_size=2, stride=3, ceil_mode=True),
+        )
+        for shape in ((2, 3, 8, 8), (2, 3, 9, 7)):
+            payload = rng.standard_normal(shape).astype(np.float32)
+            for kwargs in cases:
+                with self.subTest(shape=shape, **kwargs):
+                    self._pair(payload, **kwargs)
+
+    def test_a_three_axis_operand_is_one_batch(self):
+        rng = np.random.default_rng(62)
+        self._pair(
+            rng.standard_normal((4, 6, 5)).astype(np.float32),
+            kernel_size=2, stride=2)
+
+    def test_a_nan_wins_its_window(self):
+        payload = np.array(
+            [[[[1.0, np.nan], [3.0, 2.0]]]], dtype=np.float32)
+        self._pair(payload, kernel_size=2)
+
+    def test_the_backward_sums_overlapping_windows(self):
+        rng = np.random.default_rng(63)
+        # Unit stride with a three-wide window selects most positions more
+        # than once, so the gradient has to accumulate at every winner.
+        payload = rng.standard_normal((2, 3, 8, 8)).astype(np.float32)
+        grad = rng.standard_normal((2, 3, 8, 8)).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(payload.copy()).requires_grad_(
+            True)
+        host_out, _ = tensorplay.nn.functional.max_pool2d_with_indices(
+            host_input, 3, stride=1, padding=1)
+        host_out.backward(tensorplay.from_numpy(grad.copy()))
+
+        device_input = tensorplay.from_numpy(payload.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_out, _ = tensorplay.nn.functional.max_pool2d_with_indices(
+            device_input, 3, stride=1, padding=1)
+        device_out.backward(tensorplay.from_numpy(grad.copy()).to("vulkan"))
+
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="the backward pass did not sum overlapping windows")
+
+    def test_a_ceil_mode_step_past_the_tensor_is_dropped(self):
+        rng = np.random.default_rng(64)
+        payload = rng.standard_normal((2, 3, 6, 6)).astype(np.float32)
+        for call in (
+                tensorplay.nn.functional.max_pool2d,
+                tensorplay.nn.functional.avg_pool2d):
+            with self.subTest(call=call.__name__):
+                host = call(tensorplay.from_numpy(payload.copy()),
+                            2, stride=3, ceil_mode=True)
+                device = call(tensorplay.from_numpy(payload.copy()).to(
+                    "vulkan"), 2, stride=3, ceil_mode=True)
+                self.assertEqual(tuple(device.shape), tuple(host.shape))
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.cpu().numpy(),
+                    rtol=1e-6, atol=1e-7,
+                    err_msg="a window past the tensor was not dropped")
+
+
 if __name__ == "__main__":
     unittest.main()
