@@ -20313,5 +20313,116 @@ class TestVulkanLengthAxisOperands(unittest.TestCase):
             (sequence, tap))
 
 
+class TestVulkanSequenceDifferences(unittest.TestCase):
+    """A difference walks two neighbouring windows along one axis.
+
+    Repeating the subtraction takes one order each time, so the answer for
+    higher orders and for windows widened by a given position must land on the
+    same values as the host.
+    """
+
+    def _agree(self, label, call, operands, kwargs=None):
+        kwargs = kwargs or {}
+        host = call(*[tensorplay.from_numpy(a.copy()) for a in operands],
+                    **kwargs)
+        device = call(
+            *[tensorplay.from_numpy(a.copy()).to("vulkan") for a in operands],
+            **kwargs)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg=f"{label} differed from the host answer")
+
+    def test_every_axis_and_order_shortens_by_that_many(self):
+        rng = np.random.default_rng(21)
+        for shape in ((7,), (3, 5), (2, 3, 4)):
+            payload = rng.random(shape).astype(np.float32)
+            for axis in range(len(shape)):
+                for order in (1, 2):
+                    with self.subTest(shape=shape, axis=axis, order=order):
+                        self._agree(
+                            f"diff axis={axis} order={order}",
+                            tensorplay.diff,
+                            (payload,),
+                            dict(n=order, dim=axis))
+
+    def test_a_given_position_extends_the_window(self):
+        rng = np.random.default_rng(22)
+        payload = rng.random((2, 4)).astype(np.float32)
+        before = rng.random((2, 1)).astype(np.float32)
+        after = rng.random((2, 2)).astype(np.float32)
+        host = tensorplay.diff(
+            tensorplay.from_numpy(payload), n=2, dim=1,
+            prepend=tensorplay.from_numpy(before))
+        device = tensorplay.diff(
+            tensorplay.from_numpy(payload).to("vulkan"), n=2, dim=1,
+            prepend=tensorplay.from_numpy(before).to("vulkan"))
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg="a prepended position changed the difference")
+        host = tensorplay.diff(
+            tensorplay.from_numpy(payload), n=2, dim=1,
+            append=tensorplay.from_numpy(after))
+        device = tensorplay.diff(
+            tensorplay.from_numpy(payload).to("vulkan"), n=2, dim=1,
+            append=tensorplay.from_numpy(after).to("vulkan"))
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg="an appended position changed the difference")
+
+    def test_no_orders_answers_the_input(self):
+        rng = np.random.default_rng(23)
+        payload = rng.random((2, 4)).astype(np.float32)
+        host = tensorplay.diff(tensorplay.from_numpy(payload), n=0, dim=1)
+        device = tensorplay.diff(
+            tensorplay.from_numpy(payload).to("vulkan"), n=0, dim=1)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg="zero orders changed the payload")
+
+
+class TestVulkanOneHotClassMarks(unittest.TestCase):
+    """One-hot marks the class each index names along a widened axis.
+
+    The mark is a comparison against the class range, so a rank whose
+    widening would exceed the image limit must still land on the host answer.
+    """
+
+    def _agree(self, label, call, operands, kwargs=None):
+        kwargs = kwargs or {}
+        host = call(*[tensorplay.from_numpy(a.copy()) for a in operands],
+                    **kwargs)
+        device = call(
+            *[tensorplay.from_numpy(a.copy()).to("vulkan") for a in operands],
+            **kwargs)
+        np.testing.assert_array_equal(
+            device.cpu().numpy(), host.cpu().numpy(),
+            err_msg=f"{label} marked different classes")
+
+    def test_every_rank_marks_its_class(self):
+        rng = np.random.default_rng(24)
+        for shape in ((4,), (2, 3), (2, 2, 2), (2, 2, 2, 2)):
+            indices = rng.integers(0, 4, shape).astype(np.int64)
+            with self.subTest(shape=shape):
+                self._agree(
+                    f"one_hot {shape}",
+                    tensorplay.nn.functional.one_hot,
+                    (indices,),
+                    dict(num_classes=4))
+                self._agree(
+                    f"one_hot inferred {shape}",
+                    tensorplay.nn.functional.one_hot,
+                    (indices,))
+
+    def test_an_impossible_class_is_refused(self):
+        negative = tensorplay.tensor(
+            [-1, 0], dtype=tensorplay.int64, device="vulkan")
+        with self.assertRaises(RuntimeError):
+            tensorplay.nn.functional.one_hot(negative, 4)
+        overflowing = tensorplay.tensor(
+            [0, 5], dtype=tensorplay.int64, device="vulkan")
+        with self.assertRaises(RuntimeError):
+            tensorplay.nn.functional.one_hot(overflowing, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

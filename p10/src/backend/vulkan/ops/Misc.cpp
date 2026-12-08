@@ -7,6 +7,8 @@
 #include "Generator.h"
 #include "Utils.h"
 
+#include <algorithm>
+#include <limits>
 #include <optional>
 #include <set>
 
@@ -684,6 +686,120 @@ Scalar item_kernel(const Tensor& self) {
   return host.item();
 }
 
+/*
+ * A difference is built from two neighbouring windows along one axis: one
+ * window starts at the second position, the other at the first, and their
+ * subtraction shortens the axis by one.  Repeating the subtraction takes one
+ * further order each time, so it lands on the same values as a single pass of
+ * that many orders without a kernel of its own.
+ */
+Tensor diff_kernel(
+    const Tensor& self,
+    int64_t n,
+    int64_t dim,
+    const std::optional<Tensor>& prepend_opt,
+    const std::optional<Tensor>& append_opt) {
+  const int64_t rank = self.dim();
+  const int64_t axis = dim < 0 ? dim + rank : dim;
+  TP_CHECK(axis >= 0 && axis < rank, "Vulkan diff: dimension out of range");
+
+  // A non-positive order count is the input itself, and no order shortens a
+  // window past empty.
+  if (n <= 0) {
+    return self.clone();
+  }
+
+  const Tensor prepend = prepend_opt.value_or(Tensor());
+  const Tensor append = append_opt.value_or(Tensor());
+  const bool prepends = prepend.defined();
+  const bool appends = append.defined();
+
+  Tensor source = self;
+  if (prepends || appends) {
+    std::vector<Tensor> pieces;
+    if (prepends) {
+      pieces.push_back(prepend);
+    }
+    pieces.push_back(self);
+    if (appends) {
+      pieces.push_back(append);
+    }
+    source = Tensor::cat(pieces, axis);
+  }
+
+  const int64_t orders = std::min<int64_t>(n, source.size(axis));
+  Tensor step = source;
+  for (int64_t order = 0; order < orders; ++order) {
+    const int64_t kept = step.size(axis) - 1;
+    step = step.slice(axis, 1, kept + 1) - step.slice(axis, 0, kept);
+  }
+  return step;
+}
+
+/*
+ * One-hot answers the question "which class does this index name" at every
+ * output position, so it is a comparison of each index against the class
+ * range along a widened trailing axis.  The comparison writes one mark per
+ * position; widening the marks to the answer's width is the only conversion.
+ */
+Tensor one_hot_kernel(const Tensor& self, int64_t num_classes) {
+  TP_CHECK(
+      self.dtype() == DType::Int64,
+      "Vulkan one_hot: the index tensor must be Int64");
+  const std::vector<int64_t> index_sizes = shape_vector(self);
+
+  if (self.numel() == 0) {
+    TP_CHECK(
+        num_classes > 0,
+        "Vulkan one_hot: a class count cannot be inferred from an empty "
+        "index tensor");
+    std::vector<int64_t> sizes = index_sizes;
+    sizes.push_back(num_classes);
+    return Tensor::zeros(sizes, DType::Int64, self.device());
+  }
+
+  const int64_t lowest = self.min().item().to<int64_t>();
+  const int64_t highest = self.max().item().to<int64_t>();
+  TP_CHECK(lowest >= 0, "Vulkan one_hot: class values must be non-negative");
+  if (num_classes == -1) {
+    num_classes = highest + 1;
+  } else {
+    TP_CHECK(
+        num_classes > highest,
+        "Vulkan one_hot: class values must be smaller than the class count");
+  }
+  // The marks are compared a word at a time, so a class count beyond that
+  // width has no comparison to give an answer from.
+  TP_CHECK(
+      highest < std::numeric_limits<int32_t>::max() &&
+          num_classes <= std::numeric_limits<int32_t>::max(),
+      "Vulkan one_hot: class counts beyond a word are not supported");
+
+  // The comparison's answer and the narrowed index travel as images, which
+  // hold at most four axes; the eight-byte index itself rides linear storage
+  // at any rank.  Merge the trailing axes so the middle stays inside that
+  // limit, then restore the shape the caller asked for.
+  std::vector<int64_t> middle = index_sizes;
+  if (middle.size() > 3u) {
+    int64_t rest = 1;
+    for (size_t i = 2u; i < middle.size(); ++i) {
+      rest *= middle[i];
+    }
+    middle.resize(2u);
+    middle.push_back(rest);
+  }
+
+  const Tensor classes =
+      Tensor::arange(0, num_classes, 1, DType::Int32, self.device());
+  const Tensor marks =
+      self.reshape(middle).to(DType::Int32).unsqueeze(-1).eq(classes);
+  const Tensor codes = marks.to(DType::Int64);
+
+  std::vector<int64_t> sizes = index_sizes;
+  sizes.push_back(num_classes);
+  return codes.reshape(sizes);
+}
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
@@ -702,6 +818,8 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, MiscKernels) {
   m.impl("native_dropout", &tensorplay::vulkan::ops::native_dropout_kernel);
   m.impl("addcdiv_", &tensorplay::vulkan::ops::addcdiv__kernel);
   m.impl("addcmul_", &tensorplay::vulkan::ops::addcmul__kernel);
+  m.impl("diff", &tensorplay::vulkan::ops::diff_kernel);
+  m.impl("one_hot", &tensorplay::vulkan::ops::one_hot_kernel);
   m.impl("addcdiv", &tensorplay::vulkan::ops::addcdiv_kernel);
   m.impl("addcmul", &tensorplay::vulkan::ops::addcmul_kernel);
 }
