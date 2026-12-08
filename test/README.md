@@ -17,7 +17,7 @@ component happens to implement it.
 | `cpu/` | 7 | CPU kernel paths, allocator, layout and reference formulas |
 | `mps/` | 3 | the Metal backend |
 | `vulkan/` | 3 | the Vulkan backend, including its quantized and random paths |
-| `fx/` | 12 | symbolic tracing and graph transforms |
+| `fx/` | 13 | symbolic tracing and graph transforms |
 | `distributed/` | 10 | collectives, process groups and the launcher |
 | `quantum/` | 12 | quantum-circuit tensors and gates |
 | `ao/` | 8 | architecture-optimisation entry points |

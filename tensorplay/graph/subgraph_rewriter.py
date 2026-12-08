@@ -95,7 +95,7 @@ def _match_value(
             pattern_value.target, graph_value.target
         ):
             return False
-        if node_name_match and pattern_value.name != node_name_match:
+        if node_name_match and graph_value.name != node_name_match:
             return False
         mapping[pattern_value] = graph_value
         reverse[graph_value] = pattern_value
@@ -167,6 +167,22 @@ def _match_value(
     return ignore_literals or _same_literal(pattern_value, graph_value)
 
 
+def _is_contained(mapping: dict[Node, Node], returning: set[Node]) -> bool:
+    """Require every internal matched node to consume only matched nodes."""
+    lookup = {
+        graph_node: pattern_node
+        for pattern_node, graph_node in mapping.items()
+        if pattern_node.op != "placeholder"
+    }
+    for graph_node, pattern_node in lookup.items():
+        if pattern_node in returning:
+            continue
+        for user in graph_node.users:
+            if user not in lookup:
+                return False
+    return True
+
+
 def _find_matches(
     graph: Graph,
     pattern: Graph,
@@ -175,6 +191,7 @@ def _find_matches(
     node_name_match: str,
 ) -> list[Match]:
     output = pattern.output_node.args[0]
+    returning = set(_iter_nodes(output))
     candidates = [node for node in graph.nodes if node.op not in {"placeholder", "output"}]
     matches: list[Match] = []
     occupied: set[Node] = set()
@@ -189,6 +206,8 @@ def _find_matches(
             ignore_literals=ignore_literals,
             node_name_match=node_name_match,
         ):
+            continue
+        if not _is_contained(mapping, returning):
             continue
         matched_nodes = {
             value for key, value in mapping.items() if key.op != "placeholder"
@@ -248,9 +267,13 @@ def _replace_with_value(node: Node, value: Any) -> None:
 def _apply_replacement(
     gm: GraphModule,
     pattern: Graph,
-    replacement: Graph,
+    replacement: Graph | GraphModule,
     match: Match,
+    changed: dict[Node, Node] | None = None,
 ) -> ReplacedPatterns:
+    changed = {} if changed is None else changed
+    if not isinstance(replacement, Graph):
+        replacement = _as_graph(replacement)
     pattern_placeholders = [node for node in pattern.nodes if node.op == "placeholder"]
     replacement_placeholders = [node for node in replacement.nodes if node.op == "placeholder"]
     if len(pattern_placeholders) != len(replacement_placeholders):
@@ -259,7 +282,9 @@ def _apply_replacement(
             f"{len(replacement_placeholders)}"
         )
     value_map = {
-        replacement_node: match.nodes_map[pattern_node]
+        replacement_node: changed.get(
+            match.nodes_map[pattern_node], match.nodes_map[pattern_node]
+        )
         for replacement_node, pattern_node in zip(
             replacement_placeholders, pattern_placeholders
         )
@@ -272,6 +297,7 @@ def _apply_replacement(
     if isinstance(result_value, Node):
         match.anchor.replace_all_uses_with(result_value)
         match.anchor.erase_node()
+        changed[match.anchor] = result_value
     else:
         _replace_with_value(match.anchor, result_value)
     removed = dead_code_elimination(gm.graph)
@@ -292,8 +318,11 @@ def replace_pattern(
     replacement_graph = _as_graph(replacement)
     matches = _find_matches(gm.graph, pattern_graph, ignore_literals=False, node_name_match="")
     replaced: list[Match] = []
+    changed: dict[Node, Node] = {}
     for match in matches:
-        result = _apply_replacement(gm, pattern_graph, replacement_graph, match)
+        result = _apply_replacement(
+            gm, pattern_graph, replacement_graph, match, changed
+        )
         replaced.append(Match(result.anchor, result.nodes_map))
     if matches:
         _replace_attributes(gm, replacement)
@@ -328,6 +357,7 @@ def replace_pattern_with_filters(
     ]
     common_replacement = _as_graph(replacement) if replacement is not None else None
     results: list[ReplacedPatterns] = []
+    changed: dict[Node, Node] = {}
     for match in selected:
         if replacement_callback is not None:
             replacement_graph = replacement_callback(match, gm.graph, pattern_graph)
@@ -335,7 +365,11 @@ def replace_pattern_with_filters(
             replacement_graph = common_replacement
         else:
             raise AssertionError("a replacement or replacement callback is required")
-        results.append(_apply_replacement(gm, pattern_graph, replacement_graph, match))
+        results.append(
+            _apply_replacement(
+                gm, pattern_graph, replacement_graph, match, changed
+            )
+        )
     if results:
         _replace_attributes(gm, replacement)
         gm.recompile()
