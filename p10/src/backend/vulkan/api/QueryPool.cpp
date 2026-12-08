@@ -21,7 +21,17 @@ QueryPool::QueryPool(VkDevice device, const QueryPoolConfig& config)
       config_.queryPoolBatchSize > 0,
       "Vulkan QueryPool batch size must be greater than 0!");
 
-  allocate_new_batch(config_.queryPoolInitialSize);
+  // Slots are addressed by dividing the running index by the batch size, so
+  // every pool must hold exactly one batch worth of queries.  Round the
+  // requested initial capacity up to a whole number of batches; allocating a
+  // single oversized first pool would make the second batch resolve to a pool
+  // that does not exist.
+  const uint32_t initial_batches =
+      (config_.queryPoolInitialSize + config_.queryPoolBatchSize - 1u) /
+      config_.queryPoolBatchSize;
+  for (uint32_t i = 0u; i < initial_batches; ++i) {
+    allocate_new_batch(config_.queryPoolBatchSize);
+  }
 }
 
 QueryPool::~QueryPool() {
