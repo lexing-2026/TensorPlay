@@ -59,7 +59,7 @@ a flat directory and run unchanged.
 | reductions | `test_reduction.py`, `test_nan_reductions.py`, `test_statistical.py`, `test_cov_corrcoef_native.py` |
 | indexing and views | `test_indexing_ops.py`, `test_view_ops.py`, `test_view_rebase.py`, `test_masked.py`, `test_nested.py` |
 | ordering and selection | `test_sort_semantics.py`, `test_sort_native.py`, `test_topk_semantics.py`, `test_topk_native.py`, `test_kthvalue_native.py`, `test_median_native.py`, `test_mode_native.py`, `test_searchsorted_bucketize.py` |
-| unique and bucketization | `test_unique_native.py`, `test_unique_dim.py`, `test_bucketization_unique_native.py` |
+| unique and bucketization | `test_unique_native.py`, `test_unique_dim.py`, `test_searchsorted_bucketize.py` |
 | scatter and segment | `test_scatter_reduce_semantics.py`, `test_scatter_reduce_native.py`, `test_segment_reduce.py` |
 | linear algebra | `test_linalg_native.py`, `test_legacy_linalg.py`, `test_matmul.py`, `test_matmul_ops.py`, `test_mm_3.py`, `test_scaled_mm.py`, `test_blas_strides_and_dtypes.py`, `test_strided_add.py` |
 | special functions | `test_special_native.py`, `test_special_bessel_airy.py`, `test_special_polynomials.py`, `test_special_sinc_expit.py`, `test_incomplete_gamma.py`, `test_erf_accuracy.py` |

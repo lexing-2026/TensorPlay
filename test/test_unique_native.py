@@ -61,6 +61,17 @@ def test_all_distinct_input_is_already_the_answer():
     assert _numpy(counts).tolist() == [1, 1, 1, 1]
 
 
+def test_wide_whole_numbers_survive_the_order_key():
+    # The sort key must compare the full 64-bit value, not a narrowed copy.
+    big = 2 ** 60
+    source = tp.tensor([big, 1, big])
+
+    values, counts = tp.unique(source, return_counts=True)
+
+    assert _numpy(values).tolist() == [1, big]
+    assert _numpy(counts).tolist() == [1, 2]
+
+
 def test_inverse_and_counts_are_aligned_with_the_values():
     source = tp.tensor([3, 1, 2, 1, 3, 1])
 
@@ -158,6 +169,22 @@ def test_boolean_input_keeps_both_values():
     assert _numpy(values).tolist() == [False, True]
     assert _numpy(inverse).tolist() == [1, 0, 1]
     assert _numpy(counts).tolist() == [1, 2]
+
+
+def test_a_second_zero_sized_axis_is_refused():
+    with pytest.raises(RuntimeError, match="more than one"):
+        tp.unique(tp.zeros(2, 0, 0), dim=1)
+
+
+def test_an_unselected_zero_sized_axis_is_refused():
+    with pytest.raises(RuntimeError, match="aren't selected"):
+        tp.unique(tp.zeros(2, 0, 2), dim=0)
+
+
+def test_the_selected_zero_sized_axis_passes_through():
+    got = tp.unique(tp.zeros(2, 0, 2), dim=1)
+
+    assert got.shape == (2, 0, 2)
 
 
 def test_a_non_contiguous_input_is_read_correctly():

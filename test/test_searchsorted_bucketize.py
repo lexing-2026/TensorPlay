@@ -146,6 +146,21 @@ def test_the_out_form_fills_and_returns_the_given_tensor():
                                   _expected_slots(sequence, probes, False))
 
 
+def test_a_strided_destination_is_written_through():
+    sequence = np.array([1, 3, 5, 7], dtype=np.int64)
+    probes = np.array([2, 5], dtype=np.int64)
+    buffer = tp.zeros([2, 2], dtype=tp.int64)
+    destination = buffer[:, 1]
+
+    tp.searchsorted(tp.tensor(sequence), tp.tensor(probes), out=destination)
+
+    assert not destination.is_contiguous()
+    np.testing.assert_array_equal(_numpy(buffer),
+                                  np.array([[0, 1], [0, 2]], dtype=np.int64))
+    np.testing.assert_array_equal(_numpy(destination),
+                                  _expected_slots(sequence, probes, False))
+
+
 def test_a_probe_dtype_that_differs_from_the_sequence_is_accepted():
     float_sequence = np.array([1.0, 2.5, 4.0])
 
@@ -292,6 +307,24 @@ def test_an_out_dtype_that_contradicts_out_int32_is_refused():
 def test_an_unknown_side_is_refused():
     with pytest.raises(RuntimeError, match="side"):
         tp.searchsorted(tp.tensor([1, 2]), tp.tensor([1]), side="middle")
+
+
+def test_side_and_right_cannot_be_opposites():
+    with pytest.raises(RuntimeError, match="opposites"):
+        tp.searchsorted(tp.tensor([1, 3, 5]), tp.tensor([2]),
+                        side="left", right=True)
+
+
+def test_a_sorter_entry_out_of_range_is_refused():
+    with pytest.raises(RuntimeError, match="out of range"):
+        tp.searchsorted(tp.tensor([1, 3, 5]), tp.tensor([2]),
+                        sorter=tp.tensor([0, 5, 1]))
+
+
+def test_a_destination_of_the_wrong_dtype_is_refused():
+    with pytest.raises(RuntimeError, match="out_dtype"):
+        tp.searchsorted(tp.tensor([1, 3, 5]), tp.tensor([2]),
+                        out=tp.empty(1, dtype=tp.float32))
 
 
 def test_a_side_that_contradicts_the_right_flag_is_refused():
