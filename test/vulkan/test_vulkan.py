@@ -20181,6 +20181,17 @@ class TestVulkanSpatialParameterForms(unittest.TestCase):
             err_msg="adaptive_avg_pool2d widened a single output size "
             "differently")
 
+        # A pair names height then width, so a non-square answer keeps its
+        # orientation instead of swapping the two spatial axes.
+        host = dispatcher.adaptive_avg_pool2d(
+            tensorplay.from_numpy(image.copy()), (4, 3))
+        device = dispatcher.adaptive_avg_pool2d(
+            tensorplay.from_numpy(image.copy()).to("vulkan"), (4, 3))
+        self.assertEqual(tuple(device.shape), tuple(host.shape))
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg="adaptive_avg_pool2d transposed a non-square output")
+
 
 class TestVulkanQuantizedTensorQuery(unittest.TestCase):
     """Whether a payload carries a quantizer is answerable on this backend.

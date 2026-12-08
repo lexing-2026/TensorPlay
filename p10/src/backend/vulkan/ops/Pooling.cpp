@@ -445,7 +445,7 @@ Tensor adaptive_avg_pool2d_kernel(
 
   api::vTensor v_output{
       context,
-      {input.size(0), input.size(1), output_size[1], output_size[0]},
+      {input.size(0), input.size(1), output_size[0], output_size[1]},
       input.dtype(),
   };
 
