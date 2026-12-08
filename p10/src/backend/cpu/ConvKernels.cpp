@@ -1801,6 +1801,9 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                     uint32_t version;
                     memory::desc user_md;
                     memory mem;
+                    // The memory is a view of the buffer below; keep the
+                    // buffer alive for as long as the entry is cached.
+                    Storage storage;
                 };
                 static std::mutex wr_mtx;
                 static std::unordered_map<const TensorImpl*, std::vector<CachedReorder>> wr_cache;
@@ -1840,7 +1843,8 @@ static bool conv3d_onednn(const Tensor& input, const Tensor& weight, const Tenso
                                                             c.mem.get_desc() == expected_weights_md;
                                                  }),
                                   entries.end());
-                    entries.push_back({w_data, w_version, user_weights_md, weights_mem});
+                    entries.push_back({w_data, w_version, user_weights_md, weights_mem,
+                                       std::move(weights_storage_handle)});
                 }
             } else {
                 weights_mem = memory(user_weights_md, eng, weight.data_ptr());
@@ -6917,7 +6921,7 @@ static Tensor to_mkldnn_cpu(const Tensor& self, std::optional<DType> dtype) {
 // Computes y = x @ w^T + b where x is in oneDNN blocked layout (produced by
 // to_mkldnn), w may be dense or blocked, and the result stays blocked.
 static Tensor mkldnn_linear_cpu(const Tensor& self, const Tensor& weight,
-                                std::optional<Tensor> bias) {
+                                const std::optional<Tensor>& bias) {
     if (!OneDNNContext::is_enabled()) {
         TP_THROW(RuntimeError, "mkldnn_linear: oneDNN is not enabled");
     }
@@ -7052,7 +7056,7 @@ static Tensor mkldnn_linear_cpu(const Tensor& self, const Tensor& weight,
 // in the engine's blocked layout and the descriptor is preserved.  Otherwise
 // the layout follows the standard channels-last heuristic.
 static Tensor mkldnn_convolution_cpu(const Tensor& self, const Tensor& weight,
-                                     std::optional<Tensor> bias,
+                                     const std::optional<Tensor>& bias,
                                      const std::vector<int64_t>& padding,
                                      const std::vector<int64_t>& stride,
                                      const std::vector<int64_t>& dilation,
