@@ -10,7 +10,7 @@ component happens to implement it.
 | Directory | Files | Covers |
 | --- | ---: | --- |
 | `autograd/` | 35 | reverse-mode rules, gradcheck, higher-order derivatives, saved-tensor behaviour |
-| `nn/` | 50 | modules, layers, functional forms, parameter and buffer contracts |
+| `nn/` | 51 | modules, layers, functional forms, parameter and buffer contracts |
 | `quantization/` | 27 | quantized dtypes, observers, packed parameters, quantized kernels |
 | `stax/` | 64 | the tracing front end: lowering, graph passes, code generation |
 | `cuda/` | 42 | device-side kernels and the CUDA runtime surface |
