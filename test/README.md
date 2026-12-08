@@ -34,7 +34,7 @@ component happens to implement it.
 | `serialization/` | 2 | archive formats and cross-process loading |
 | `random/` | 3 | generator state, reproducibility and in-place sampling |
 | `foreach/` | 2 | batched foreach entry points |
-| `optim/` | 2 | optimizer contracts and state dictionaries |
+| `optim/` | 3 | optimizer contracts, update rules, and state dictionaries |
 | `distributions/` | 3 | distribution semantics and sampling |
 | `numpy_compat/` | 3 | array-protocol and NumPy interop |
 | `export/` | 1 | exported-program surface |
