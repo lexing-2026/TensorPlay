@@ -139,6 +139,23 @@ def test_placeholders_print_without_data():
     assert repr(UninitializedBuffer()) == "<UninitializedBuffer>"
 
 
+def test_arithmetic_on_a_placeholder_raises():
+    parameter = UninitializedParameter()
+
+    for operation in (
+        lambda: parameter + parameter,
+        lambda: parameter - parameter,
+        lambda: parameter * 2,
+        lambda: 2 * parameter,
+        lambda: parameter / 2,
+        lambda: -parameter,
+        lambda: parameter @ parameter,
+        lambda: parameter.clone(),
+    ):
+        with pytest.raises(ValueError, match="uninitialized parameter"):
+            operation()
+
+
 # ---------------------------------------------------------------------------
 # the lazy module contract
 # ---------------------------------------------------------------------------
