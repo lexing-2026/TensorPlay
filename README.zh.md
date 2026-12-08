@@ -386,7 +386,7 @@ python -c "import tensorplay as tp; print(tp.__version__); print('vulkan:', tp.i
 
 ```bash
 pytest test/ -q          # 全部
-pytest test/test_vulkan.py -q   # 单个后端套件，例如 Vulkan
+pytest test/vulkan/test_vulkan.py -q   # 单个后端套件，例如 Vulkan
 pytest test/mps/test_mps.py -q      # Apple MPS（Metal）后端套件——仅 macOS
 ```
 

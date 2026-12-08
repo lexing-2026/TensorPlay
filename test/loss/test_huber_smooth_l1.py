@@ -16,7 +16,7 @@ import unittest
 import torch
 import torch.nn.functional as torch_F
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import tensorplay as tp
 import tensorplay.nn.functional as F
 from tensorplay.testing._internal.reference import assert_reference_close, from_reference, reference_devices
