@@ -6,6 +6,8 @@
 // re-declarations.
 
 #include "Tensor.h"
+#include "Context.h"
+#include "CUDNNAttention.h"
 #include "Dispatcher.h"
 #include "CUDARuntime.h"
 #include "Exception.h"
@@ -785,10 +787,40 @@ int64_t fused_sdp_choice_cuda(const Tensor& query, const Tensor& key,
                               const std::optional<Tensor>& attn_mask,
                               double dropout_p, bool is_causal,
                               std::optional<double> scale, bool enable_gqa) {
-  return tensorplay::composite::fused_sdp_choice_common(query, key, value,
-                                                        attn_mask, dropout_p,
-                                                        is_causal, scale,
-                                                        enable_gqa);
+  auto& ctx = globalContext();
+  const auto order = ctx.sdpPriorityOrder();
+  for (SDPBackend backend : order) {
+    switch (backend) {
+      case SDPBackend::flash_attention:
+        if (ctx.userEnabledFlashSDP() &&
+            tensorplay::composite::fused_sdpa_schedule(
+                query, key, value, attn_mask, dropout_p, scale, enable_gqa,
+                is_causal) != tensorplay::composite::FusedSdpaSchedule::kNone) {
+          return static_cast<int64_t>(SDPBackend::flash_attention);
+        }
+        break;
+      case SDPBackend::cudnn_attention:
+        if (ctx.userEnabledCuDNNSDP() &&
+            can_use_cudnn_sdpa(query, key, value, attn_mask, dropout_p,
+                               is_causal, enable_gqa, /*debug=*/false)) {
+          return static_cast<int64_t>(SDPBackend::cudnn_attention);
+        }
+        break;
+      case SDPBackend::math:
+        if (ctx.userEnabledMathSDP()) {
+          const DType dt = query.dtype();
+          const bool math_ok = dt == DType::Float32 || dt == DType::Float64 ||
+                               dt == DType::Float16 || dt == DType::BFloat16;
+          if (math_ok) {
+            return static_cast<int64_t>(SDPBackend::math);
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return static_cast<int64_t>(SDPBackend::error);
 }
 
 // The half-split rotation over a gathered table: the query and the key are

@@ -361,6 +361,7 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
     src/backend/cuda/cudnn/ConvShared.cu
     src/backend/cuda/cudnn/ConvV7Kernels.cu
     src/backend/cuda/cudnn/ConvV8Kernels.cu
+    src/backend/cuda/cudnn/MHA.cpp
         src/backend/cuda/ConvTransposeKernels.cu
         src/backend/cuda/Conv1dKernels.cu
         src/backend/cuda/Conv3dKernels.cu
@@ -909,6 +910,7 @@ if(USE_VULKAN)
         src/backend/vulkan/api/Context.cpp
         src/backend/vulkan/api/Descriptor.cpp
         src/backend/vulkan/api/Exception.cpp
+        src/backend/vulkan/api/MemoryStats.cpp
         src/backend/vulkan/api/Pipeline.cpp
         src/backend/vulkan/api/QueryPool.cpp
         src/backend/vulkan/api/Resource.cpp
@@ -936,6 +938,7 @@ if(USE_VULKAN)
         src/backend/vulkan/ops/Gru.cpp
         src/backend/vulkan/ops/MaskedFill.cpp
         src/backend/vulkan/ops/Matmul.cpp
+        src/backend/vulkan/ops/Memory.cpp
         src/backend/vulkan/ops/Misc.cpp
         src/backend/vulkan/ops/Normalization.cpp
         src/backend/vulkan/ops/Nonzero.cpp

@@ -20,6 +20,7 @@
 #ifdef USE_CUDA
 #include "CuFFTPlanCache.h"
 #include "CudaTunable.h"
+#include "CUDNNAttention.h"
 #include "CUDARuntime.h"
 #include <cuda_runtime.h>
 // CUDA 13 dropped the standalone profiler header while keeping the entry
@@ -999,9 +1000,18 @@ PYBIND11_MODULE(_C, m) {
     m.def(
         "_can_use_flash_attention",
         [](const SdpParams& params, bool debug) {
-            if (!tensorplay::globalContext().userEnabledFlashSDP()) {
+            auto& ctx = tensorplay::globalContext();
+            if (!ctx.userEnabledFlashSDP()) {
                 return false;
             }
+            // Temporarily evaluate flash eligibility regardless of cuDNN priority.
+            const bool prev_cudnn = ctx.userEnabledCuDNNSDP();
+            ctx.setSDPUseCuDNN(false);
+            struct Guard {
+                tensorplay::Context& c;
+                bool prev;
+                ~Guard() { c.setSDPUseCuDNN(prev); }
+            } restore{ctx, prev_cudnn};
             try {
                 const int64_t choice = tensorplay::tpx::ops::_fused_sdp_choice(
                     params.query,
@@ -1038,13 +1048,25 @@ PYBIND11_MODULE(_C, m) {
     m.def(
         "_can_use_cudnn_attention",
         [](const SdpParams& params, bool debug) {
+#ifdef USE_CUDA
+            return tensorplay::cuda::can_use_cudnn_sdpa(
+                params.query,
+                params.key,
+                params.value,
+                params.attn_mask,
+                params.dropout,
+                params.is_causal,
+                params.enable_gqa,
+                debug);
+#else
             (void)params;
             if (debug) {
                 TP_WARN(
-                    "cuDNN attention can't be used because: no cuDNN "
-                    "attention kernel is available in this build");
+                    "cuDNN attention can't be used because: CUDA is not "
+                    "enabled in this build");
             }
             return false;
+#endif
         },
         "params"_a, "debug"_a = false);
     m.def("_is_ck_sdpa_available", []() {

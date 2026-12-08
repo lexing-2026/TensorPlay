@@ -3597,6 +3597,33 @@ def _plain_scaled_dot_product_attention(query, key, value, is_causal):
         query, key, value, is_causal=is_causal)
 
 
+def _cudnn_scaled_dot_product_attention(
+    query, key, value, attn_mask, dropout_p, is_causal, scale
+):
+    attn_bias = attn_mask
+    if attn_bias is not None and attn_bias.dtype == tensorplay.bool:
+        zeros = tensorplay.zeros((), dtype=query.dtype, device=query.device)
+        neg_inf = tensorplay.full(
+            (), float("-inf"), dtype=query.dtype, device=query.device
+        )
+        attn_bias = tensorplay.where(attn_bias, zeros, neg_inf)
+    needs_lse = tensorplay.is_grad_enabled() and (
+        query.requires_grad or key.requires_grad or value.requires_grad
+    )
+    output, *_ = _C._scaled_dot_product_cudnn_attention(
+        query,
+        key,
+        value,
+        attn_bias,
+        needs_lse,
+        dropout_p,
+        is_causal,
+        False,
+        scale=scale,
+    )
+    return output
+
+
 def scaled_dot_product_attention(
     query: Tensor,
     key: Tensor,
@@ -3619,32 +3646,24 @@ def scaled_dot_product_attention(
         \text{Attention}(Q, K, V) = \text{softmax}(\frac{Q K^T}{\sqrt{E}}) V
 
     Args:
-        backend (str, optional): ``'flash'`` | ``'mem_efficient'``,
+        backend (str, optional): ``'flash'`` | ``'cudnn'`` | ``'mem_efficient'`` |
             ``'math'``, or ``None`` to pick automatically. ``'flash'``
-            selects the fused flash-attention kernel, ``'math'`` forces the
+            selects the fused flash-attention kernel, ``'cudnn'`` selects the
+            fused cuDNN SDPA backend, ``'math'`` forces the
             composed reference path. When ``None``, the routing candidate
             order is governed by :func:`tensorplay.nn.attention.sdpa_kernel`.
     """
     from tensorplay.nn import attention as _sdpa_attention
     from tensorplay.overrides import has_tensorplay_function
 
-    # The plain fused case -- no mask, no drop, no normaliser, no grouping --
-    # is the call a decode or training loop makes millions of times.  The
-    # routing below re-walks the hook protocol and rebuilds the parameter
-    # object for it; a call that carries none of the extras and whose
-    # arguments carry no dispatch hook lands on the same fused kernel, so it
-    # is answered before any of that is built.
-    #
-    # A normaliser the fused entry already applies is not an extra: the entry
-    # divides the scores by the square root of the head width, so a caller
-    # asking for that value asks for the same computation.  Grouped heads are
-    # an extra the entry does not state, but the key/value heads can be
-    # expanded to the query's count first, which is the mapping the composed
-    # path makes anyway.
+    # Fast path for the default hot loop when flash attention is enabled and
+    # remains highest priority (no sdpa_kernel override prioritizing another backend).
     if (
         attn_mask is None
         and dropout_p == 0.0
         and backend is None
+        and _C._get_flash_sdp_enabled()
+        and not _sdpa_attention._is_sdp_priority_order_active()
         and not has_tensorplay_function((query, key, value))
     ):
         if _names_fused_scale(scale, query.size(-1)):
@@ -3683,25 +3702,20 @@ def scaled_dot_product_attention(
         raise ValueError(
             "scaled_dot_product_attention: query, key and value must be "
             "at least 2-D")
-    if key.shape[-1] != query.shape[-1] or value.shape[-1] != query.shape[-1]:
+    if key.shape[-1] != query.shape[-1]:
         raise ValueError(
-            "scaled_dot_product_attention: query, key and value must share "
+            "scaled_dot_product_attention: query and key must share "
             "the last dimension")
     if dropout_p < 0.0 or dropout_p > 1.0:
         raise ValueError(
             f"scaled_dot_product_attention: dropout probability must be in "
             f"[0, 1], got {dropout_p}")
-    if backend not in (None, "math", "flash", "mem_efficient"):
+    if backend not in (None, "math", "flash", "cudnn", "mem_efficient"):
         raise ValueError(
             f"scaled_dot_product_attention: unknown backend '{backend}'; "
-            "expected 'flash', 'mem_efficient', 'math' or None")
+            "expected 'flash', 'cudnn', 'mem_efficient', 'math' or None")
 
     allowed = _sdpa_attention._cur_sdpa_kernel_backends(with_priority=True)
-    full_set = {
-        _sdpa_attention.SDPBackend.MATH,
-        _sdpa_attention.SDPBackend.FLASH_ATTENTION,
-        _sdpa_attention.SDPBackend.EFFICIENT_ATTENTION,
-    }
     params = _sdpa_attention.SDPAParams(
         query=query, key=key, value=value, attn_mask=attn_mask,
         dropout=dropout_p, is_causal=is_causal, enable_gqa=enable_gqa,
@@ -3711,13 +3725,23 @@ def scaled_dot_product_attention(
         _name_to_backend = {
             "math": _sdpa_attention.SDPBackend.MATH,
             "flash": _sdpa_attention.SDPBackend.FLASH_ATTENTION,
+            "cudnn": _sdpa_attention.SDPBackend.CUDNN_ATTENTION,
             "mem_efficient": _sdpa_attention.SDPBackend.EFFICIENT_ATTENTION,
         }
         requested = _name_to_backend[backend]
-        if allowed != full_set and requested not in allowed:
+        if requested not in allowed:
             raise RuntimeError(
                 f"scaled_dot_product_attention: backend '{backend}' is "
                 f"disabled by the active sdpa_kernel context")
+        if backend == "cudnn":
+            if _sdpa_attention.can_use_cudnn_attention(params):
+                return _cudnn_scaled_dot_product_attention(
+                    query, key, value, attn_mask, dropout_p, is_causal, scale
+                )
+            if _sdpa_attention.SDPBackend.MATH not in allowed:
+                raise RuntimeError(
+                    "scaled_dot_product_attention: the requested cudnn backend "
+                    "does not support these inputs")
         if backend == "flash":
             plain_case = (
                 scale is None
@@ -3728,7 +3752,7 @@ def scaled_dot_product_attention(
             if plain_case:
                 return _plain_scaled_dot_product_attention(
                     query, key, value, is_causal)
-            if allowed != full_set and _sdpa_attention.SDPBackend.MATH not in allowed:
+            if _sdpa_attention.SDPBackend.MATH not in allowed:
                 raise RuntimeError(
                     "scaled_dot_product_attention: the requested flash backend "
                     "does not support the supplied mask, scale, or dropout "
@@ -3748,11 +3772,14 @@ def scaled_dot_product_attention(
         for candidate in allowed:
             if candidate == _sdpa_attention.SDPBackend.FLASH_ATTENTION:
                 if _plain_case and _sdpa_attention.can_use_flash_attention(params):
-                    # impl=None lets the fused-kernel selection pick the
-                    # fastest eligible kernel for the shape.
                     return _plain_scaled_dot_product_attention(
                         query, key, value, is_causal)
                 _sdpa_attention._raise_kernel_warnings(params)
+            elif candidate == _sdpa_attention.SDPBackend.CUDNN_ATTENTION:
+                if _sdpa_attention.can_use_cudnn_attention(params):
+                    return _cudnn_scaled_dot_product_attention(
+                        query, key, value, attn_mask, dropout_p, is_causal, scale
+                    )
             elif candidate == _sdpa_attention.SDPBackend.MATH:
                 break
         else:

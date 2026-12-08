@@ -10,6 +10,7 @@ from warnings import warn
 import tensorplay.backends.cuda
 from tensorplay._C import _SDPBackend as SDPBackend
 from tensorplay.backends.cuda import (
+    can_use_cudnn_attention,
     can_use_efficient_attention,
     can_use_flash_attention,
     SDPAParams,
@@ -68,6 +69,9 @@ def _raise_kernel_warnings(params: SDPAParams) -> None:
         if not can_use_flash_attention(params):
             warn("Flash attention can't be used because:", stacklevel=2)
             can_use_flash_attention(params, True)
+        if not can_use_cudnn_attention(params):
+            warn("cuDNN attention can't be used because:", stacklevel=2)
+            can_use_cudnn_attention(params, True)
 
 
 _backend_names = {

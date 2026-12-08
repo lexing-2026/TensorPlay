@@ -1,4 +1,6 @@
 #include "Tensor.h"
+#include "Context.h"
+#include "CUDNNAttention.h"
 #include "Dispatcher.h"
 #include "CUDARuntime.h"
 #include "CudaGemm.h"
@@ -3127,30 +3129,56 @@ Tensor sdpa_kernel_cuda(const Tensor& query, const Tensor& key,
                         const std::optional<Tensor>& attn_mask, double dropout_p,
                         bool is_causal, std::optional<double> scale,
                         bool enable_gqa) {
-  switch (composite::fused_sdpa_schedule(query, key, value, attn_mask, dropout_p,
-                                        scale, enable_gqa, is_causal)) {
-    case composite::FusedSdpaSchedule::kSquare:
-      return sdpa_kernel_cuda_plain(query, key, value, is_causal, /*impl=*/0);
-    case composite::FusedSdpaSchedule::kTiled:
+  auto& ctx = globalContext();
+  const auto order = ctx.sdpPriorityOrder();
+  for (SDPBackend backend : order) {
+    if (backend == SDPBackend::flash_attention && ctx.userEnabledFlashSDP()) {
+      switch (composite::fused_sdpa_schedule(query, key, value, attn_mask,
+                                             dropout_p, scale, enable_gqa,
+                                             is_causal)) {
+        case composite::FusedSdpaSchedule::kSquare:
+          return sdpa_kernel_cuda_plain(query, key, value, is_causal,
+                                        /*impl=*/0);
+        case composite::FusedSdpaSchedule::kTiled:
 #if defined(TP_HAS_NATIVE_CUTE_FLASH)
-      return sdpa_fused_extended_cuda(query, key, value, is_causal, scale,
-                                      enable_gqa);
+          return sdpa_fused_extended_cuda(query, key, value, is_causal, scale,
+                                          enable_gqa);
 #else
-      break;
+          break;
 #endif
-    case composite::FusedSdpaSchedule::kWideTiled:
+        case composite::FusedSdpaSchedule::kWideTiled:
 #if !defined(USE_ROCM)
-      return sdpa_wide_tiled_cuda(query, key, value, is_causal);
+          return sdpa_wide_tiled_cuda(query, key, value, is_causal);
 #else
-      break;
+          break;
 #endif
-    case composite::FusedSdpaSchedule::kCrossGemm:
-      // A context of another length in a precision the tiled schedule has no
-      // tiles for.  The two reduced precisions have tiles, so they went to
-      // kTiled instead and never reach this arm.
-      return sdpa_gemm_cross_cuda(query, key, value, is_causal);
-    case composite::FusedSdpaSchedule::kNone:
+        case composite::FusedSdpaSchedule::kCrossGemm:
+          return sdpa_gemm_cross_cuda(query, key, value, is_causal);
+        case composite::FusedSdpaSchedule::kNone:
+          break;
+      }
+    } else if (backend == SDPBackend::cudnn_attention &&
+               ctx.userEnabledCuDNNSDP()) {
+      if (can_use_cudnn_sdpa(query, key, value, attn_mask, dropout_p, is_causal,
+                             enable_gqa, /*debug=*/false)) {
+        std::optional<Tensor> bias_opt = attn_mask;
+        if (bias_opt.has_value() && bias_opt->defined() &&
+            bias_opt->dtype() == DType::Bool) {
+          bias_opt = composite::ops::where(
+              *bias_opt, Tensor::zeros({}, query.dtype(), query.device()),
+              Tensor::full({}, Scalar(-std::numeric_limits<double>::infinity()),
+                           query.dtype(), query.device()));
+        }
+        Tensor out, lse, seed, offset;
+        if (try_cudnn_sdpa_forward(query, key, value, bias_opt,
+                                   /*compute_logsumexp=*/false, dropout_p,
+                                   is_causal, scale, out, lse, seed, offset)) {
+          return out;
+        }
+      }
+    } else if (backend == SDPBackend::math && ctx.userEnabledMathSDP()) {
       break;
+    }
   }
   // The composite answers with the attention and the normalizer it built along
   // the way; only the attention is what was asked for.
@@ -3464,6 +3492,23 @@ cudnn_attention_forward_cuda(
     bool return_debug_mask, std::optional<double> scale,
     const std::optional<Tensor>& seqused_k, const std::optional<Tensor>& block_table) {
   const bool packed = cum_seq_q.has_value();
+  if (!packed && !cum_seq_k.has_value() && !seqused_k.has_value() &&
+      !block_table.has_value() && !return_debug_mask) {
+    Tensor out, lse, seed, offset;
+    if (try_cudnn_sdpa_forward(query, key, value, attn_bias, compute_logsumexp,
+                               dropout_p, is_causal, scale, out, lse, seed,
+                               offset)) {
+      return {out,
+              lse,
+              Tensor(),
+              Tensor(),
+              SymInt(query.size(2)),
+              SymInt(key.size(2)),
+              seed,
+              offset,
+              Tensor()};
+    }
+  }
   // Over a packed batch each sequence aligns its own diagonal, and the two
   // corners agree for every sequence only when the query and key tables are
   // one table.
@@ -3657,6 +3702,29 @@ std::tuple<Tensor, Tensor, Tensor> flash_attention_backward_cuda(
 }
 #endif  // TP_HAS_NATIVE_CUTE_FLASH
 
+std::tuple<Tensor, Tensor, Tensor> cudnn_attention_backward_cuda(
+    const Tensor& grad_out, const Tensor& query, const Tensor& key,
+    const Tensor& value, const Tensor& out, const Tensor& logsumexp,
+    const Tensor& philox_seed, const Tensor& philox_offset,
+    const Tensor& attn_bias, const Tensor& cum_seq_q, const Tensor& cum_seq_k,
+    int64_t max_q, int64_t max_k, double dropout_p, bool is_causal,
+    std::optional<double> scale) {
+  if (grad_out.defined() && !cum_seq_q.defined() && !cum_seq_k.defined()) {
+    std::optional<Tensor> bias_opt;
+    if (attn_bias.defined()) bias_opt = attn_bias;
+    Tensor dQ, dK, dV;
+    if (try_cudnn_sdpa_backward(grad_out, query, key, value, out, logsumexp,
+                                philox_seed, philox_offset, bias_opt, dropout_p,
+                                is_causal, scale, dQ, dK, dV)) {
+      return {dQ, dK, dV};
+    }
+  }
+  return composite::attention::cudnn_backward(
+      grad_out, query, key, value, out, logsumexp, philox_seed, philox_offset,
+      attn_bias, cum_seq_q, cum_seq_k, max_q, max_k, dropout_p, is_causal,
+      scale);
+}
+
 // Dispatcher-level primitives for the MoE grouped-GEMM composite (defined in
 // TPXOpsGenerated.cpp; declared locally because tpx headers are not visible
 // below the p10 layer -- same pattern as Einsum.cpp).
@@ -3690,6 +3758,7 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, AttentionKernels) {
   m.impl("_efficient_attention_forward", efficient_attention_forward_cuda);
   m.impl("_flash_attention_backward", flash_attention_backward_cuda);
 #endif
+  m.impl("_cudnn_attention_backward", cudnn_attention_backward_cuda);
 }
 
 } // namespace cuda

@@ -199,9 +199,9 @@ private:
     bool allow_fp16_bf16_reduction_math_sdp_ = false;
     std::array<SDPBackend, num_sdp_backends> sdp_priority_order_ = {
         SDPBackend::flash_attention,
+        SDPBackend::cudnn_attention,
         SDPBackend::efficient_attention,
         SDPBackend::math,
-        SDPBackend::cudnn_attention,
         SDPBackend::overrideable};
     std::optional<int32_t> sm_carveout_ = std::nullopt;
 };
