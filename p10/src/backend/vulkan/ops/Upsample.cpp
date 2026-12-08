@@ -253,6 +253,238 @@ Tensor upsample_bicubic2d_kernel(
   return convert(v_output);
 }
 
+namespace {
+
+// Positions of the forward answer covered by one operand position.  The index
+// math of the backward walk wants the answer-to-operand ratio directly, while
+// an explicit factor is already given in that direction.
+double covered_positions(
+    int64_t answer_len,
+    int64_t operand_len,
+    std::optional<double> scale) {
+  return (scale.has_value() && scale.value() > 0.)
+      ? scale.value()
+      : static_cast<double>(answer_len) / static_cast<double>(operand_len);
+}
+
+void validate_backward_operand(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& input_size,
+    const char* name) {
+  validate_resample_operand(grad_output, name);
+  TP_CHECK(
+      static_cast<int64_t>(input_size.size()) == grad_output.dim(),
+      std::string("Vulkan ") + name +
+          ": the operand shape must match the gradient rank");
+}
+
+// The answer of a backward pass has the shape the forward pass read, so the
+// caller's operand shape names the output and the gradient names the operand.
+api::vTensor allocate_backward_output(
+    api::Context* const context,
+    DType dtype,
+    const std::vector<int64_t>& input_size) {
+  return allocate_output(
+      context, api::StorageType::TEXTURE_3D, input_size, dtype);
+}
+
+struct NearestBackwardBlock final {
+  ivec4 in_sizes;
+  ivec4 gout_sizes;
+  float rwidth;
+  float rheight;
+  int centered;
+  int c_depth;
+};
+
+} // namespace
+
+Tensor upsample_nearest2d_backward_impl(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w,
+    bool centered,
+    const char* name) {
+  validate_backward_operand(grad_output, input_size, name);
+  const std::vector<int64_t> out_size = expand_axis_pair(output_size, name);
+
+  api::Context* const context = api::context();
+
+  // The walk samples the gradient, which may have been handed over in words,
+  // so it crosses into an image first and stays named until the job is
+  // recorded.
+  const Tensor grad_image = to_image_storage(context, grad_output);
+  api::vTensor v_grad = convert(grad_image);
+  api::vTensor v_output =
+      allocate_backward_output(context, grad_output.dtype(), input_size);
+
+  // The plain form maps an operand position onto the answer positions whose
+  // rounded source lands on it, so its step is the answer-to-operand ratio.
+  // The centered form inverts its forward source index instead.
+  const double step_w = centered
+      ? sampling_step(input_size[3], out_size[1], scales_w, false)
+      : covered_positions(out_size[1], input_size[3], scales_w);
+  const double step_h = centered
+      ? sampling_step(input_size[2], out_size[0], scales_h, false)
+      : covered_positions(out_size[0], input_size[2], scales_h);
+
+  const struct NearestBackwardBlock block{
+      make_whcn_ivec4(v_output.sizes()),
+      make_whcn_ivec4(v_grad.sizes()),
+      static_cast<float>(step_w),
+      static_cast<float>(step_h),
+      centered ? 1 : 0,
+      c_depth_of(v_output.sizes()),
+  };
+
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+
+  context->submit_compute_job(
+      VK_KERNEL(upsample_nearest2d_backward), pipeline_barrier,
+      v_output.extents(), adaptive_work_group_size(v_output.extents()),
+      VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_grad.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  return convert(v_output);
+}
+
+Tensor upsample_nearest2d_backward_kernel(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  return upsample_nearest2d_backward_impl(
+      grad_output, output_size, input_size, scales_h, scales_w,
+      /*centered=*/false, "upsample_nearest2d_backward");
+}
+
+Tensor _upsample_nearest_exact2d_backward_kernel(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  return upsample_nearest2d_backward_impl(
+      grad_output, output_size, input_size, scales_h, scales_w,
+      /*centered=*/true, "_upsample_nearest_exact2d_backward");
+}
+
+namespace {
+
+struct LinearBackwardBlock final {
+  ivec4 in_sizes;
+  ivec4 gout_sizes;
+  float rwidth;
+  float rheight;
+  int align_corners;
+  int c_depth;
+};
+
+} // namespace
+
+Tensor upsample_bilinear2d_backward_kernel(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  validate_backward_operand(
+      grad_output, input_size, "upsample_bilinear2d_backward");
+  const std::vector<int64_t> out_size =
+      expand_axis_pair(output_size, "upsample_bilinear2d_backward");
+
+  api::Context* const context = api::context();
+
+  const Tensor grad_image = to_image_storage(context, grad_output);
+  api::vTensor v_grad = convert(grad_image);
+  api::vTensor v_output =
+      allocate_backward_output(context, grad_output.dtype(), input_size);
+
+  const struct LinearBackwardBlock block{
+      make_whcn_ivec4(v_output.sizes()),
+      make_whcn_ivec4(v_grad.sizes()),
+      static_cast<float>(sampling_step(
+          input_size[3], out_size[1], scales_w, align_corners)),
+      static_cast<float>(sampling_step(
+          input_size[2], out_size[0], scales_h, align_corners)),
+      align_corners ? 1 : 0,
+      c_depth_of(v_output.sizes()),
+  };
+
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+
+  context->submit_compute_job(
+      VK_KERNEL(upsample_bilinear2d_backward), pipeline_barrier,
+      v_output.extents(), adaptive_work_group_size(v_output.extents()),
+      VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_grad.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  return convert(v_output);
+}
+
+Tensor upsample_bicubic2d_backward_kernel(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  validate_backward_operand(
+      grad_output, input_size, "upsample_bicubic2d_backward");
+  const std::vector<int64_t> out_size =
+      expand_axis_pair(output_size, "upsample_bicubic2d_backward");
+
+  api::Context* const context = api::context();
+
+  const Tensor grad_image = to_image_storage(context, grad_output);
+  api::vTensor v_grad = convert(grad_image);
+  api::vTensor v_output =
+      allocate_backward_output(context, grad_output.dtype(), input_size);
+
+  const struct LinearBackwardBlock block{
+      make_whcn_ivec4(v_output.sizes()),
+      make_whcn_ivec4(v_grad.sizes()),
+      static_cast<float>(sampling_step(
+          input_size[3], out_size[1], scales_w, align_corners)),
+      static_cast<float>(sampling_step(
+          input_size[2], out_size[0], scales_h, align_corners)),
+      align_corners ? 1 : 0,
+      c_depth_of(v_output.sizes()),
+  };
+
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+
+  context->submit_compute_job(
+      VK_KERNEL(upsample_bicubic2d_backward), pipeline_barrier,
+      v_output.extents(), adaptive_work_group_size(v_output.extents()),
+      VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_grad.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      params.buffer());
+
+  return convert(v_output);
+}
+
 /*
  * A length axis is the width axis of a one-row image, so the 1d forms lift
  * the operand to four dimensions, resample along width, and drop the row
@@ -276,6 +508,24 @@ Tensor upsample_nearest1d_kernel(
   return widened.squeeze(2);
 }
 
+Tensor _upsample_nearest_exact1d_kernel(
+    const Tensor& self,
+    const std::vector<int64_t>& output_size,
+    std::optional<double> scales) {
+  TP_CHECK(
+      self.dim() == 3,
+      "Vulkan _upsample_nearest_exact1d requires a 3d tensor");
+  TP_CHECK(
+      output_size.size() == 1u,
+      "Vulkan _upsample_nearest_exact1d expects a one-value output size");
+  const Tensor widened = upsample_nearest_exact2d_kernel(
+      self.unsqueeze(2),
+      {1, output_size[0u]},
+      std::nullopt,
+      scales);
+  return widened.squeeze(2);
+}
+
 Tensor upsample_linear1d_kernel(
     const Tensor& self,
     const std::vector<int64_t>& output_size,
@@ -289,6 +539,84 @@ Tensor upsample_linear1d_kernel(
   const Tensor widened = upsample_bilinear2d_kernel(
       self.unsqueeze(2),
       {1, output_size[0u]},
+      align_corners,
+      std::nullopt,
+      scales);
+  return widened.squeeze(2);
+}
+
+namespace {
+
+// A length axis is the width axis of a one-row image, so the 1d backward forms
+// lift both shapes to four dimensions, walk the width axis, and drop the row
+// again.  The height factors are absent because the single row maps onto
+// itself whichever alignment is in force.
+std::vector<int64_t> lifted_shape(const std::vector<int64_t>& shape) {
+  TP_CHECK(
+      shape.size() == 3u,
+      "Vulkan upsample length backward expects a 3d operand");
+  return {shape[0], shape[1], 1, shape[2]};
+}
+
+} // namespace
+
+Tensor upsample_nearest1d_backward_kernel(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    std::optional<double> scales) {
+  TP_CHECK(
+      grad_output.dim() == 3,
+      "Vulkan upsample_nearest1d_backward requires a 3d gradient");
+  TP_CHECK(
+      output_size.size() == 1u,
+      "Vulkan upsample_nearest1d_backward expects a one-value output size");
+  const Tensor widened = upsample_nearest2d_backward_kernel(
+      grad_output.unsqueeze(2),
+      {1, output_size[0u]},
+      lifted_shape(input_size),
+      std::nullopt,
+      scales);
+  return widened.squeeze(2);
+}
+
+Tensor _upsample_nearest_exact1d_backward_kernel(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    std::optional<double> scales) {
+  TP_CHECK(
+      grad_output.dim() == 3,
+      "Vulkan _upsample_nearest_exact1d_backward requires a 3d gradient");
+  TP_CHECK(
+      output_size.size() == 1u,
+      "Vulkan _upsample_nearest_exact1d_backward expects a one-value "
+      "output size");
+  const Tensor widened = _upsample_nearest_exact2d_backward_kernel(
+      grad_output.unsqueeze(2),
+      {1, output_size[0u]},
+      lifted_shape(input_size),
+      std::nullopt,
+      scales);
+  return widened.squeeze(2);
+}
+
+Tensor upsample_linear1d_backward_kernel(
+    const Tensor& grad_output,
+    const std::vector<int64_t>& output_size,
+    const std::vector<int64_t>& input_size,
+    bool align_corners,
+    std::optional<double> scales) {
+  TP_CHECK(
+      grad_output.dim() == 3,
+      "Vulkan upsample_linear1d_backward requires a 3d gradient");
+  TP_CHECK(
+      output_size.size() == 1u,
+      "Vulkan upsample_linear1d_backward expects a one-value output size");
+  const Tensor widened = upsample_bilinear2d_backward_kernel(
+      grad_output.unsqueeze(2),
+      {1, output_size[0u]},
+      lifted_shape(input_size),
       align_corners,
       std::nullopt,
       scales);
@@ -316,8 +644,32 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, UpsampleKernels) {
       "_upsample_nearest_exact2d",
       &tensorplay::vulkan::ops::upsample_nearest_exact2d_kernel);
   m.impl(
+      "_upsample_nearest_exact1d",
+      &tensorplay::vulkan::ops::_upsample_nearest_exact1d_kernel);
+  m.impl(
       "upsample_bicubic2d",
       &tensorplay::vulkan::ops::upsample_bicubic2d_kernel);
+  m.impl(
+      "upsample_nearest1d_backward",
+      &tensorplay::vulkan::ops::upsample_nearest1d_backward_kernel);
+  m.impl(
+      "upsample_linear1d_backward",
+      &tensorplay::vulkan::ops::upsample_linear1d_backward_kernel);
+  m.impl(
+      "upsample_nearest2d_backward",
+      &tensorplay::vulkan::ops::upsample_nearest2d_backward_kernel);
+  m.impl(
+      "upsample_bilinear2d_backward",
+      &tensorplay::vulkan::ops::upsample_bilinear2d_backward_kernel);
+  m.impl(
+      "upsample_bicubic2d_backward",
+      &tensorplay::vulkan::ops::upsample_bicubic2d_backward_kernel);
+  m.impl(
+      "_upsample_nearest_exact1d_backward",
+      &tensorplay::vulkan::ops::_upsample_nearest_exact1d_backward_kernel);
+  m.impl(
+      "_upsample_nearest_exact2d_backward",
+      &tensorplay::vulkan::ops::_upsample_nearest_exact2d_backward_kernel);
 }
 
 #endif /* USE_VULKAN */

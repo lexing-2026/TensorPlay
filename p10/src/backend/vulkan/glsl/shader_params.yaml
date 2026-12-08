@@ -1106,6 +1106,18 @@ upsample_bicubic2d:
   parameter_names_with_default_values: {}
   shader_variants:
   - NAME: upsample_bicubic2d
+upsample_nearest2d_backward:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: upsample_nearest2d_backward
+upsample_bilinear2d_backward:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: upsample_bilinear2d_backward
+upsample_bicubic2d_backward:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: upsample_bicubic2d_backward
 upsample_bilinear2d:
   parameter_names_with_default_values:
     ALIGN_CORNERS: true

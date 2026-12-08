@@ -21583,5 +21583,88 @@ class TestVulkanAdaptiveAveragePooling(unittest.TestCase):
                 self._agree(operand_shape, output_size)
 
 
+class TestVulkanResamplingGradient(unittest.TestCase):
+    """The gradient of a resampled image agrees with the host.
+
+    An upsampling pass spreads each gradient position over the source
+    positions its footprint covers, so the answer gathers the candidates that
+    name it.  The candidate span depends on the mode and on whether the source
+    coordinate saturates at the low edge, so up, down and same-size passes all
+    have to be checked.
+    """
+
+    def _derivatives(self, label, size, mode, operand_shape, **options):
+        rng = np.random.default_rng(sum(map(ord, label)) + 90)
+        operand = rng.standard_normal(operand_shape).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(
+            operand.copy()).requires_grad_(True)
+        device_input = tensorplay.from_numpy(operand.copy()).to(
+            "vulkan").requires_grad_(True)
+        host_out = tensorplay.nn.functional.interpolate(
+            host_input, size=size, mode=mode, **options)
+        device_out = tensorplay.nn.functional.interpolate(
+            device_input, size=size, mode=mode, **options)
+        self.assertEqual(
+            tuple(device_out.shape), tuple(host_out.shape),
+            f"{label}: the answer changed shape")
+        np.testing.assert_allclose(
+            device_out.detach().cpu().numpy(), host_out.detach().numpy(),
+            rtol=1e-5, atol=1e-5,
+            err_msg=f"{label}: the forward pass sampled differently")
+
+        incoming = rng.standard_normal(
+            tuple(host_out.shape)).astype(np.float32)
+        host_out.backward(tensorplay.from_numpy(incoming.copy()))
+        device_out.backward(
+            tensorplay.from_numpy(incoming.copy()).to("vulkan"))
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.numpy(),
+            rtol=1e-4, atol=1e-4,
+            err_msg=f"{label}: the gradient credited a different position")
+
+    def test_every_planar_mode_covers_up_and_down(self):
+        for mode in ("nearest", "bilinear", "bicubic", "nearest-exact"):
+            for label, size, shape in (
+                    ("up", (8, 10), (2, 3, 4, 5)),
+                    ("down", (3, 4), (2, 3, 8, 10)),
+                    ("odd", (7, 9), (2, 3, 4, 5)),
+                    ("collapse", (1, 1), (2, 3, 1, 1)),
+                    ("wide", (40, 60), (1, 2, 2, 3))):
+                with self.subTest(mode=mode, direction=label):
+                    self._derivatives(
+                        f"{mode} {label}", size, mode, shape)
+
+    def test_the_corner_aligned_modes_agree(self):
+        for mode in ("bilinear", "bicubic"):
+            for label, size, shape in (
+                    ("up", (8, 10), (2, 3, 4, 5)),
+                    ("down", (3, 4), (2, 3, 8, 9)),
+                    ("collapsed", (1, 1), (1, 1, 1, 1))):
+                with self.subTest(mode=mode, direction=label):
+                    self._derivatives(
+                        f"{mode} aligned {label}", size, mode, shape,
+                        align_corners=True)
+
+    def test_an_explicit_scale_names_the_step(self):
+        for mode in ("nearest", "bilinear", "bicubic"):
+            for factor, shape in ((2.0, (1, 2, 4, 4)),
+                                  (0.5, (1, 2, 8, 8))):
+                with self.subTest(mode=mode, factor=factor):
+                    self._derivatives(
+                        f"{mode} scale {factor}", None, mode, shape,
+                        scale_factor=factor)
+
+    def test_the_length_axis_forms_lift_and_drop_the_row(self):
+        for mode in ("nearest", "linear", "nearest-exact"):
+            for label, size, shape in (
+                    ("up", 9, (2, 3, 5)),
+                    ("down", 3, (2, 3, 9)),
+                    ("wide", 30, (1, 2, 2))):
+                with self.subTest(mode=mode, direction=label):
+                    self._derivatives(
+                        f"1d {mode} {label}", size, mode, shape)
+
+
 if __name__ == "__main__":
     unittest.main()
