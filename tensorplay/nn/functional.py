@@ -428,7 +428,7 @@ def _triple(x):
     return tuple(x)
 
 
-def _adaptive_max_pool_output_size(input: Tensor, size):
+def _adaptive_output_size(input: Tensor, size):
     return [
         input.size(axis - len(size)) if value is None else value
         for axis, value in enumerate(size)
@@ -692,8 +692,8 @@ def avg_pool2d(input, kernel_size, stride=None, padding=0, ceil_mode=False, coun
     return _C.avg_pool2d(input, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override)
 
 def adaptive_avg_pool2d(input, output_size):
-    # output_size can be int or (int, int) or (None, int) etc.
-    output_size = _pair(output_size)
+    # Entries left as None keep the corresponding input extent.
+    output_size = _adaptive_output_size(input, _pair(output_size))
     if _capturing():
         captured = _capture_call(adaptive_avg_pool2d, (input, output_size), {})
         if captured is not None:
@@ -706,7 +706,7 @@ def adaptive_max_pool2d(input, output_size, return_indices=False):
         captured = _capture_call(adaptive_max_pool2d, (input, output_size), options)
         if captured is not None:
             return captured
-    output_size = _adaptive_max_pool_output_size(input, _pair(output_size))
+    output_size = _adaptive_output_size(input, _pair(output_size))
     result = _C.adaptive_max_pool2d_with_indices(input, output_size)
     return result if return_indices else result[0]
 
@@ -4572,9 +4572,9 @@ def adaptive_avg_pool3d(input: Tensor, output_size) -> Tensor:
     r"""Apply a 3D adaptive average pooling over an input signal."""
     unbatched = input.dim() == 4
     x = input.unsqueeze(0) if unbatched else input
-    od, oh, ow = _triple(output_size)
-    return _C.adaptive_avg_pool3d(x, (od, oh, ow)).squeeze(0) if unbatched \
-        else _C.adaptive_avg_pool3d(x, (od, oh, ow))
+    od, oh, ow = _adaptive_output_size(input, _triple(output_size))
+    out = _C.adaptive_avg_pool3d(x, (od, oh, ow))
+    return out.squeeze(0) if unbatched else out
 
 
 def lp_pool3d(
@@ -4639,7 +4639,7 @@ def adaptive_max_pool3d(input: Tensor, output_size, return_indices: bool = False
 
     See :class:`~tensorplay.nn.AdaptiveMaxPool3d` for details.
     """
-    output_size = _adaptive_max_pool_output_size(input, _triple(output_size))
+    output_size = _adaptive_output_size(input, _triple(output_size))
     result = _C.adaptive_max_pool3d(input, output_size)
     return result if return_indices else result[0]
 
