@@ -12,6 +12,12 @@ namespace tensorplay {
 namespace vulkan {
 namespace ops {
 
+// Copies a texture-stored payload into a dense buffer vTensor; defined in
+// BinaryOp.cpp and shared by every linear path.
+api::vTensor to_buffer_storage_dispatch(
+    api::Context* context,
+    const api::vTensor& src);
+
 namespace {
 
 Tensor softmax_impl(
@@ -33,114 +39,112 @@ Tensor softmax_impl(
 
   api::Context* const context = api::context();
 
-  api::vTensor v_input = convert(input_arg);
+  // Both passes read and write words in the dense order, so the payload is
+  // gathered into linear storage first; a row's positions are then one stride
+  // apart whatever the storage the operand arrived in.
+  api::vTensor v_input =
+      to_buffer_storage_dispatch(context, convert(input_arg));
 
-  // The result is released in the operand's storage class: the row-walking
-  // variant below reads and writes words, so a dense input needs a dense
-  // result even when the shape would also fit an image.
-  api::vTensor v_output =
-      allocate_output_like(context, v_input, v_input.sizes(), v_input.dtype());
-
-  // A normalization unit with no lane has no value to weigh: the empty payload
-  // released above is the whole answer, and there is no row count to divide out
-  // of an axis length of zero.
-  if (input_arg.size(dim) == 0) {
-    return convert(v_output);
+  const int64_t axis_size = input_arg.size(dim);
+  int64_t inner = 1;
+  for (int64_t d = dim + 1; d < ndim; ++d) {
+    inner *= input_arg.size(d);
   }
 
-  // Buffer-stored payloads (any axis beyond the 3-D image limit) reduce
-  // through a linear row-walking variant.  A half payload normalizes two
-  // elements per output word, so its grid counts words instead of rows.
-  if (v_output.storage_type() == api::StorageType::BUFFER) {
-    const bool is_half = v_input.dtype() == DType::Float16;
-    TP_CHECK(
-        v_input.dtype() == DType::Float32 || is_half,
-        "Vulkan softmax over linear storage supports Float32 and Float16 "
-        "tensors only");
-    const int64_t axis_size = input_arg.size(dim);
-    int64_t inner = 1;
-    for (int64_t d = dim + 1; d < ndim; ++d) {
-      inner *= input_arg.size(d);
-    }
-    const int64_t rows = input_arg.numel() / axis_size;
-    const struct SoftmaxBufferBlock final {
-      int32_t axis_size;
-      int32_t inner;
-      int32_t rows;
-    } block{
-        static_cast<int32_t>(axis_size), static_cast<int32_t>(inner),
-        static_cast<int32_t>(rows),
-    };
-    const std::string shader =
-        std::string(log_mode ? "log_softmax_buffer" : "softmax_buffer") +
-        (is_half ? "_half" : "");
-    const int64_t grid =
-        is_half ? (input_arg.numel() + 1) / 2 : rows;
-    // A half payload dispatches one invocation per output word along the x
-    // axis; the float builds are workgroup-cooperative, so the row rides on
-    // the y axis and x carries the 256 lanes that stride along it.
-    api::utils::uvec3 dispatch_grid{static_cast<uint32_t>(grid), 1u, 1u};
-    if (!is_half) {
-      dispatch_grid = api::utils::uvec3{1u, static_cast<uint32_t>(grid), 1u};
-    }
-    api::UniformParamsBuffer params(context, block);
-    api::PipelineBarrier pipeline_barrier{};
+  api::vTensor v_output{
+      context,
+      v_input.sizes(),
+      v_input.dtype(),
+      api::StorageType::BUFFER,
+      api::GPUMemoryLayout::TENSOR_WIDTH_PACKED};
+
+  // A normalization unit with no lane has no value to weigh, and an empty
+  // payload has no row to normalize.
+  if (input_arg.numel() == 0 || axis_size == 0) {
+    return convert(v_output);
+  }
+  const int64_t rows = input_arg.numel() / axis_size;
+
+  // A row is contiguous in memory only when the normalized axis is the
+  // innermost one.  Any other axis leaves the rows interleaved with each
+  // other, so a lane striding along a single row would touch one cache line
+  // per element; the passes then give each lane a whole row instead, which
+  // puts neighbouring lanes on neighbouring positions.
+  const bool lane_along_inner = inner > 1;
+  const uint32_t row_grid =
+      static_cast<uint32_t>(lane_along_inner ? rows : rows * 256);
+
+  const struct SoftmaxBlock final {
+    int32_t axis_size;
+    int32_t inner;
+    int32_t rows;
+    int32_t lane_along_inner;
+  } block{
+      static_cast<int32_t>(axis_size),
+      static_cast<int32_t>(inner),
+      static_cast<int32_t>(rows),
+      lane_along_inner ? 1 : 0,
+  };
+  api::UniformParamsBuffer params(context, block);
+
+  // The maximum and the max-shifted exponential sum are released per row, so
+  // the normalizing pass never has to walk the axis again.  The two values are
+  // kept in single precision for both payload widths.
+  api::vTensor v_stats{
+      context,
+      {rows * 2},
+      DType::Float32,
+      api::StorageType::BUFFER,
+      api::GPUMemoryLayout::TENSOR_WIDTH_PACKED};
+
+  const bool is_half = v_input.dtype() == DType::Float16;
+  {
+    api::PipelineBarrier stats_barrier{};
+    // A row is folded either by one workgroup striding along it or by one lane
+    // owning it; both mappings put the row index on the x axis, so a row count
+    // past the y limit is not truncated.
     context->submit_compute_job(
-        VK_KERNEL_FROM_STR(shader.c_str()),
-        pipeline_barrier,
-        dispatch_grid, {256u, 1u, 1u}, VK_NULL_HANDLE,
-        v_output.buffer(
-            pipeline_barrier,
+        is_half ? VK_KERNEL_FROM_STR("softmax_row_stats_half")
+                : VK_KERNEL_FROM_STR("softmax_row_stats"),
+        stats_barrier,
+        {row_grid, 1u, 1u},
+        {256u, 1u, 1u},
+        VK_NULL_HANDLE,
+        v_stats.buffer(
+            stats_barrier,
             api::PipelineStage::COMPUTE,
             api::MemoryAccessType::WRITE),
         v_input.buffer(
-            pipeline_barrier,
-            api::PipelineStage::COMPUTE,
+            stats_barrier, api::PipelineStage::COMPUTE,
             api::MemoryAccessType::READ),
         params.buffer());
-    return convert(v_output);
   }
 
-  const int64_t wrapped_dim = input_arg.dim() - 1 - dim;
-
-  const struct SoftmaxBlock final {
-    ivec4 sizes;
-    int c_depth;
-    int axis;
-  } block{
-      make_whcn_ivec4(v_input.sizes()),
-      c_depth_of(v_input.sizes()),
-      static_cast<int32_t>(wrapped_dim),
-  };
-
-  api::UniformParamsBuffer params(context, block);
-  api::PipelineBarrier pipeline_barrier{};
-
-  const api::ShaderInfo& shader =
-      (wrapped_dim == 2)
-      ? (log_mode ? kernel_for("log_softmax_channel", input_arg.dtype())
-                  : kernel_for("softmax_channel", input_arg.dtype()))
-      : (log_mode ? kernel_for("log_softmax", input_arg.dtype())
-                 : kernel_for("softmax", input_arg.dtype()));
-
+  const std::string shader =
+      std::string(log_mode ? "log_softmax_row_apply" : "softmax_row_apply") +
+      (is_half ? "_half" : "");
+  // A half payload normalizes two elements per output word, and the two can
+  // belong to different rows, so one invocation owns one whole word.  A
+  // single-precision payload reuses the row mapping of the statistics pass.
+  const int64_t grid =
+      is_half ? (input_arg.numel() + 1) / 2 : row_grid;
+  api::PipelineBarrier apply_barrier{};
   context->submit_compute_job(
-      // shader descriptor
-      shader,
-      // pipeline barrier
-      pipeline_barrier,
-      // global work group size
-      v_output.extents(),
-      // local work group size
-      adaptive_work_group_size(v_output.extents()),
-      // fence handle
+      VK_KERNEL_FROM_STR(shader.c_str()),
+      apply_barrier,
+      {static_cast<uint32_t>(grid), 1u, 1u},
+      {256u, 1u, 1u},
       VK_NULL_HANDLE,
-      // shader arguments
-      v_output.image(
-          pipeline_barrier,
+      v_output.buffer(
+          apply_barrier,
           api::PipelineStage::COMPUTE,
           api::MemoryAccessType::WRITE),
-      v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
-      // params buffer
+      v_input.buffer(
+          apply_barrier, api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::READ),
+      v_stats.buffer(
+          apply_barrier, api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::READ),
       params.buffer());
 
   return convert(v_output);

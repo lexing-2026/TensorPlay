@@ -968,34 +968,6 @@ pack_rhs_transposed:
       SUFFIX: _f16
   shader_variants:
   - NAME: pack_rhs_transposed
-softmax_channel:
-  parameter_names_with_default_values:
-    LOG_SOFTMAX: false
-  generate_variant_forall:
-    FORMAT:
-    - VALUE: rgba32f
-      SUFFIX: ''
-    - VALUE: rgba16f
-      SUFFIX: _f16
-  shader_variants:
-  - NAME: softmax_channel
-    LOG_SOFTMAX: false
-  - NAME: log_softmax_channel
-    LOG_SOFTMAX: true
-softmax_batch_height_width:
-  parameter_names_with_default_values:
-    LOG_SOFTMAX: false
-  generate_variant_forall:
-    FORMAT:
-    - VALUE: rgba32f
-      SUFFIX: ''
-    - VALUE: rgba16f
-      SUFFIX: _f16
-  shader_variants:
-  - NAME: softmax
-    LOG_SOFTMAX: false
-  - NAME: log_softmax
-    LOG_SOFTMAX: true
 sum_axis:
   parameter_names_with_default_values: {}
   generate_variant_forall:
@@ -2364,21 +2336,29 @@ reduce_argminmax_combine_buffer:
     GREATER: 1
   - NAME: reduce_argmin_combine_buffer
     GREATER: 0
-softmax_buffer:
+softmax_row_stats:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: softmax_row_stats
+softmax_row_stats_half:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: softmax_row_stats_half
+softmax_row_apply:
   parameter_names_with_default_values:
     LOG_MODE: 0
   shader_variants:
-  - NAME: softmax_buffer
+  - NAME: softmax_row_apply
     LOG_MODE: 0
-  - NAME: log_softmax_buffer
+  - NAME: log_softmax_row_apply
     LOG_MODE: 1
-softmax_buffer_half:
+softmax_row_apply_half:
   parameter_names_with_default_values:
     LOG_MODE: 0
   shader_variants:
-  - NAME: softmax_buffer_half
+  - NAME: softmax_row_apply_half
     LOG_MODE: 0
-  - NAME: log_softmax_buffer_half
+  - NAME: log_softmax_row_apply_half
     LOG_MODE: 1
 reduce_int64:
   parameter_names_with_default_values:
