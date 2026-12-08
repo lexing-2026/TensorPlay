@@ -173,12 +173,18 @@ def ihfft(
 
 @normalizer
 def fftfreq(n: int, d: float = 1.0) -> tensorplay.Tensor:
-    return tensorplay.fft.fftfreq(n, d)
+    # The frequency grid is a plain floating array, so it follows the level's
+    # float dtype rather than the library-wide default.
+    return tensorplay.fft.fftfreq(
+        n, d, dtype=_dtypes_impl.default_dtypes().float_dtype
+    )
 
 
 @normalizer
 def rfftfreq(n: int, d: float = 1.0) -> tensorplay.Tensor:
-    return tensorplay.fft.rfftfreq(n, d)
+    return tensorplay.fft.rfftfreq(
+        n, d, dtype=_dtypes_impl.default_dtypes().float_dtype
+    )
 
 
 @normalizer

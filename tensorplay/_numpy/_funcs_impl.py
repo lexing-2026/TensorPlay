@@ -605,14 +605,15 @@ def _conv_corr_impl(a, v, mode):
         # dilation may require a zero-padded copy of the input be created
         raise NotImplementedError("mode='same' and even-length weights")
 
-    # NumPy only accepts 1D arrays; convolution here requires 2D inputs and 3D weights
-    aa = a[None, :]
+    # NumPy only accepts 1D arrays; the convolution kernel requires a
+    # (batch, channel, length) input, so both operands gain two axes.
+    aa = a[None, None, :]
     vv = v[None, None, :]
 
     result = tensorplay.nn.functional.conv1d(aa, vv, padding=padding)
 
-    # the backend returns a 2D result, numpy returns a 1D array
-    return result[0, :]
+    # the backend returns a 3D result, numpy returns a 1D array
+    return result[0, 0, :]
 
 
 def convolve(a: ArrayLike, v: ArrayLike, mode="full"):
@@ -754,9 +755,12 @@ def meshgrid(*xi: ArrayLike, copy=True, sparse=False, indexing="xy"):
     return list(output)  # match numpy, return a list
 
 
-def indices(dimensions, dtype: DTypeLike | None = int, sparse=False):
-    # https://github.com/numpy/numpy/blob/v1.24.0/numpy/core/numeric.py#L1691-L1791
+def indices(dimensions, dtype=None, sparse=False):
     dimensions = tuple(dimensions)
+    if dtype is None:
+        dtype = _dtypes_impl.default_dtypes().int_dtype
+    elif isinstance(dtype, type):
+        dtype = _dtypes_impl._dtype_for_scalar(dtype)
     N = len(dimensions)
     shape = (1,) * N
     if sparse:
@@ -1462,17 +1466,15 @@ def rollaxis(a: ArrayLike, axis, start=0):
         # numpy returns a view, here we try returning the tensor itself
         # return tensor[...]
         return a
-    axes = list(range(n))
-    axes.remove(axis)
-    axes.insert(start, axis)
-    return a.view(axes)
+    return tensorplay.moveaxis(a, axis, start)
 
 
 def roll(a: ArrayLike, shift, axis=None):
-    if axis is not None:
-        axis = _util.normalize_axis_tuple(axis, a.ndim, allow_duplicate=True)
-        if not isinstance(shift, tuple):
-            shift = (shift,) * len(axis)
+    if axis is None:
+        return tensorplay.roll(a.reshape(-1), shift).reshape(a.shape)
+    axis = _util.normalize_axis_tuple(axis, a.ndim, allow_duplicate=True)
+    if not isinstance(shift, tuple):
+        shift = (shift,) * len(axis)
     return tensorplay.roll(a, shift, axis)
 
 
