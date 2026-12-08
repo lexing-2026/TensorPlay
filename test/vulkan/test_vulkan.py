@@ -20625,5 +20625,77 @@ class TestVulkanUnpooling(unittest.TestCase):
                 2, output_size=(8, 8))
 
 
+class TestVulkanAdaptiveMaxPooling(unittest.TestCase):
+    """An adaptive max pool follows the requested output resolution.
+
+    Each output position covers a window whose bounds are floor/ceil of the
+    axis scaled by the output index, so the bins overlap when the input
+    extent is not a multiple of the output one.  The values, the winning
+    positions and the accumulated gradient all have to agree with the host.
+    """
+
+    def _pair(self, payload, output_size):
+        host = tensorplay.nn.functional.adaptive_max_pool2d_with_indices(
+            tensorplay.from_numpy(payload.copy()), output_size)
+        device = tensorplay.nn.functional.adaptive_max_pool2d_with_indices(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"), output_size)
+        self.assertEqual(tuple(device[0].shape), tuple(host[0].shape))
+        self.assertEqual(tuple(device[1].shape), tuple(host[1].shape))
+        self.assertEqual(device[1].dtype, tensorplay.int64)
+        np.testing.assert_allclose(
+            device[0].cpu().numpy(), host[0].cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="a window took a different winning value")
+        np.testing.assert_array_equal(
+            device[1].cpu().numpy(), host[1].cpu().numpy(),
+            err_msg="a window named a different winning position")
+
+    def test_values_and_positions_follow_the_host(self):
+        rng = np.random.default_rng(51)
+        for shape, output_size in (
+                ((2, 3, 8, 6), (4, 3)),
+                ((2, 5, 7, 7), (3, 4)),
+                ((1, 3, 9, 5), (5, 2))):
+            payload = rng.standard_normal(shape).astype(np.float32)
+            with self.subTest(shape=shape, output_size=output_size):
+                self._pair(payload, output_size)
+
+    def test_a_three_axis_operand_is_one_batch(self):
+        rng = np.random.default_rng(52)
+        self._pair(
+            rng.standard_normal((4, 9, 7)).astype(np.float32), (5, 4))
+
+    def test_a_nan_wins_its_window(self):
+        payload = np.array(
+            [[[[1.0, np.nan], [3.0, 2.0]]]], dtype=np.float32)
+        self._pair(payload, (1, 1))
+
+    def test_the_backward_sums_every_window_that_selected_a_position(self):
+        rng = np.random.default_rng(53)
+        # The extents are not multiples of the output ones, so the adaptive
+        # windows overlap and a position may be selected more than once.
+        payload = rng.standard_normal((2, 3, 9, 8)).astype(np.float32)
+        grad = rng.standard_normal((2, 3, 4, 3)).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(payload.copy()).requires_grad_(
+            True)
+        host_out, _ = (
+            tensorplay.nn.functional.adaptive_max_pool2d_with_indices(
+                host_input, (4, 3)))
+        host_out.backward(tensorplay.from_numpy(grad.copy()))
+
+        device_input = tensorplay.from_numpy(payload.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_out, _ = (
+            tensorplay.nn.functional.adaptive_max_pool2d_with_indices(
+                device_input, (4, 3)))
+        device_out.backward(tensorplay.from_numpy(grad.copy()).to("vulkan"))
+
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="the backward pass did not sum every selecting window")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1082,6 +1082,10 @@ avg_pool2d_backward:
   parameter_names_with_default_values: {}
   shader_variants:
   - NAME: avg_pool2d_backward
+adaptive_max_pool2d:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: adaptive_max_pool2d
 adaptive_avg_pool2d:
   parameter_names_with_default_values: {}
   shader_variants:

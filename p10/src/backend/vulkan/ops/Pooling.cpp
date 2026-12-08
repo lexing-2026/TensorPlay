@@ -5,6 +5,7 @@
 #include "Convert.h"
 
 #include <optional>
+#include <tuple>
 
 namespace tensorplay {
 namespace vulkan {
@@ -482,6 +483,84 @@ Tensor adaptive_avg_pool2d_kernel(
 }
 
 /*
+ * Adaptive max pooling answers with the winning value and the flat position
+ * it came from.  The values live in an image like the average form, while the
+ * positions go to a word payload that is widened afterwards: the sampled
+ * output has no 64-bit lane, and every position fits a word.  A three-axis
+ * operand is one implicit batch, so the walk always addresses four.
+ */
+std::tuple<Tensor, Tensor> adaptive_max_pool2d_with_indices_kernel(
+    const Tensor& input_arg,
+    const std::vector<int64_t>& output_size_arg) {
+  TP_CHECK(
+      input_arg.dim() == 3u || input_arg.dim() == 4u,
+      "Vulkan adaptive_max_pool2d_with_indices expects a 3d or 4d input");
+  TP_CHECK(
+      input_arg.dtype() == DType::Float32,
+      "Vulkan adaptive_max_pool2d_with_indices supports Float32 tensors "
+      "only");
+
+  const bool unbatched = input_arg.dim() == 3u;
+  const Tensor input = unbatched ? input_arg.unsqueeze(0) : input_arg;
+  // The output size may arrive once for both axes or once per axis.
+  const std::vector<int64_t> output_size = expand_axis_pair(
+      output_size_arg, "adaptive_max_pool2d_with_indices output size");
+  TP_CHECK(
+      output_size[0] > 0 && output_size[1] > 0,
+      "Vulkan adaptive_max_pool2d_with_indices expects a positive output "
+      "size");
+
+  const std::vector<int64_t> out_sizes{
+      input.size(0), input.size(1), output_size[0], output_size[1]};
+
+  api::Context* const context = api::context();
+  api::vTensor v_input = convert(input);
+  api::vTensor v_output = allocate_output(
+      context, api::StorageType::TEXTURE_3D, out_sizes, input.dtype());
+  TP_CHECK(
+      v_output.storage_type() == api::StorageType::TEXTURE_3D,
+      "Vulkan adaptive_max_pool2d_with_indices: the answer exceeds the image "
+      "extents");
+  api::vTensor v_indices = allocate_output(
+      context, api::StorageType::BUFFER, out_sizes, DType::Int32);
+
+  const struct AdaptiveMaxPool2DBlock final {
+    ivec4 in_sizes;
+    ivec4 out_sizes;
+    int32_t c_depth;
+    int32_t fill;
+  } block{
+      make_whcn_ivec4(v_input.sizes()),
+      make_whcn_ivec4(v_output.sizes()),
+      c_depth_of(v_input.sizes()),
+      0,
+  };
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+  context->submit_compute_job(
+      VK_KERNEL(adaptive_max_pool2d), pipeline_barrier, v_output.extents(),
+      adaptive_work_group_size(v_output.extents()), VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      v_indices.buffer(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      params.buffer());
+
+  Tensor values = convert(v_output);
+  Tensor positions = convert(v_indices).to(DType::Int64);
+  if (unbatched) {
+    values = values.squeeze(0);
+    positions = positions.squeeze(0);
+  }
+  return std::make_tuple(values, positions);
+}
+
+/*
  * Unpooling places a value at the position its max index names: the write is
  * a scatter along the flattened spatial plane, so each (batch, channel) row
  * writes only its own positions and nothing crosses rows.  The values and
@@ -542,34 +621,40 @@ UnpoolPlanes check_unpool_operands(
 
 // A max position names one place in the output plane, so a value outside that
 // plane would write past the row it belongs to.
-void check_max_positions(const Tensor& dense_index, int64_t out_image) {
+void check_max_positions(
+    const Tensor& dense_index,
+    int64_t out_image,
+    const char* name) {
   const int64_t lowest = dense_index.min().item().to<int64_t>();
   const int64_t highest = dense_index.max().item().to<int64_t>();
   TP_CHECK(
       lowest >= 0 && highest < out_image,
-      "Vulkan max_unpool2d: invalid max index ", highest,
+      std::string("Vulkan ") + name + ": invalid max index ", highest,
       " for an output plane of ", out_image);
 }
 
 } // namespace
 
-Tensor max_unpool2d_kernel(
+Tensor unpool_scatter_impl(
     const Tensor& self,
     const Tensor& indices,
-    const std::vector<int64_t>& output_size) {
+    const std::vector<int64_t>& output_size,
+    const char* name) {
   TP_CHECK(
       self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
-      "Vulkan max_unpool2d supports Float32 and Float16 tensors only");
+      std::string("Vulkan ") + name +
+          " supports Float32 and Float16 tensors only");
   TP_CHECK(
       static_cast<std::vector<int64_t>>(indices.shape()) ==
           static_cast<std::vector<int64_t>>(self.shape()),
-      "Vulkan max_unpool2d: the indices must have the input shape");
+      std::string("Vulkan ") + name +
+          ": the indices must have the input shape");
   const UnpoolPlanes geometry =
-      check_unpool_operands(indices, output_size, "max_unpool2d");
+      check_unpool_operands(indices, output_size, name);
 
   const Tensor dense_index = dense_payload_of_view(indices);
   const Tensor dense_values = dense_payload_of_view(self);
-  check_max_positions(dense_index, geometry.out_image);
+  check_max_positions(dense_index, geometry.out_image, name);
   const std::vector<int64_t> plane_shape{
       geometry.planes, geometry.in_image};
 
@@ -586,6 +671,13 @@ Tensor max_unpool2d_kernel(
       unpool_output_shape(self, output_size[0], output_size[1]));
   // A sampled walk expects an image, so the row-major answer takes that form.
   return to_image_storage(api::context(), result);
+}
+
+Tensor max_unpool2d_kernel(
+    const Tensor& self,
+    const Tensor& indices,
+    const std::vector<int64_t>& output_size) {
+  return unpool_scatter_impl(self, indices, output_size, "max_unpool2d");
 }
 
 Tensor max_unpool2d_backward_kernel(
@@ -615,7 +707,7 @@ Tensor max_unpool2d_backward_kernel(
       check_unpool_operands(indices, output_size, "max_unpool2d_backward");
 
   const Tensor dense_index = dense_payload_of_view(indices);
-  check_max_positions(dense_index, geometry.out_image);
+  check_max_positions(dense_index, geometry.out_image, "max_unpool2d_backward");
   const Tensor dense_grad = dense_payload_of_view(grad_output);
   const std::vector<int64_t> plane_shape{
       geometry.planes, geometry.in_image};
@@ -629,6 +721,62 @@ Tensor max_unpool2d_backward_kernel(
   return to_image_storage(api::context(), gathered);
 }
 
+/*
+ * The adaptive backward pass is the scatter matching the forward selection:
+ * each pooled gradient goes to the input position its recorded winner came
+ * from, and the input plane is the canvas.
+ */
+Tensor adaptive_max_pool2d_with_indices_backward_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const std::vector<int64_t>& output_size_arg,
+    const Tensor& indices) {
+  TP_CHECK(
+      input.dim() == 3u || input.dim() == 4u,
+      "Vulkan adaptive_max_pool2d_with_indices_backward expects a 3d or 4d "
+      "input");
+  TP_CHECK(
+      grad_output.dim() == input.dim(),
+      "Vulkan adaptive_max_pool2d_with_indices_backward: the gradient and "
+      "the input must have the same number of axes");
+  for (int64_t d = 0; d + 2 < input.dim(); ++d) {
+    TP_CHECK(
+        grad_output.size(d) == input.size(d),
+        "Vulkan adaptive_max_pool2d_with_indices_backward: the gradient and "
+        "the input must share their leading axes");
+  }
+  const std::vector<int64_t> output_size = expand_axis_pair(
+      output_size_arg,
+      "adaptive_max_pool2d_with_indices_backward output size");
+  TP_CHECK(
+      grad_output.size(-2) == output_size[0] &&
+          grad_output.size(-1) == output_size[1],
+      "Vulkan adaptive_max_pool2d_with_indices_backward: inconsistent "
+      "gradient size");
+
+  const Tensor dense_index = dense_payload_of_view(indices);
+  const int64_t in_plane = input.size(-2) * input.size(-1);
+  check_max_positions(
+      dense_index, in_plane, "adaptive_max_pool2d_with_indices_backward");
+  const int64_t planes = input.numel() / in_plane;
+  const int64_t out_plane = grad_output.size(-2) * grad_output.size(-1);
+  const Tensor dense_grad = dense_payload_of_view(grad_output);
+
+  // Adaptive windows overlap when the input extent is not a multiple of the
+  // output one, so a position can win in more than one window and its
+  // gradient is the sum of every window that selected it.
+  const Tensor accumulated =
+      Tensor::zeros(
+          {planes, in_plane}, grad_output.dtype(), grad_output.device())
+          .scatter_add(
+              1,
+              dense_index.reshape({planes, out_plane}),
+              dense_grad.reshape({planes, out_plane}));
+  const Tensor result = accumulated.reshape(
+      static_cast<std::vector<int64_t>>(input.shape()));
+  return to_image_storage(api::context(), result);
+}
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
@@ -639,6 +787,13 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, PoolingKernels) {
   m.impl("max_pool2d_backward", &tensorplay::vulkan::ops::max_pool2d_backward_kernel);
   m.impl("avg_pool2d_backward", &tensorplay::vulkan::ops::avg_pool2d_backward_kernel);
   m.impl("adaptive_avg_pool2d", &tensorplay::vulkan::ops::adaptive_avg_pool2d_kernel);
+  m.impl(
+      "adaptive_max_pool2d_with_indices",
+      &tensorplay::vulkan::ops::adaptive_max_pool2d_with_indices_kernel);
+  m.impl(
+      "adaptive_max_pool2d_with_indices_backward",
+      &tensorplay::vulkan::ops::
+          adaptive_max_pool2d_with_indices_backward_kernel);
   m.impl("max_unpool2d", &tensorplay::vulkan::ops::max_unpool2d_kernel);
   m.impl(
       "max_unpool2d_backward",
