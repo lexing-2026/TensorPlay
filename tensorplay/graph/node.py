@@ -240,6 +240,56 @@ def has_side_effect(target: Any) -> bool:
     )
 
 
+_RANDOM_FUNCTION_NAMES = (
+    "rand",
+    "randn",
+    "randint",
+    "randperm",
+    "rand_like",
+    "randn_like",
+    "randint_like",
+    "normal",
+    "poisson",
+    "bernoulli",
+    "multinomial",
+)
+_random_function_cache: Optional[set[Any]] = None
+
+
+def _random_functions() -> set[Any]:
+    """Resolve the sampling entry points once so identity checks stay cheap."""
+
+    global _random_function_cache
+    if _random_function_cache is None:
+        resolved: set[Any] = set()
+        try:
+            import tensorplay
+        except Exception:
+            tensorplay = None
+        if tensorplay is not None:
+            for name in _RANDOM_FUNCTION_NAMES:
+                value = getattr(tensorplay, name, None)
+                if value is not None:
+                    resolved.add(value)
+        _random_function_cache = resolved
+    return _random_function_cache
+
+
+def is_random_function(target: Any) -> bool:
+    """Return whether calling ``target`` advances random number generator state."""
+
+    try:
+        if target in _random_functions():
+            return True
+    except TypeError:
+        pass
+    if getattr(target, "_nondeterministic_seeded", False):
+        return True
+    name = getattr(target, "__name__", "")
+    module = getattr(target, "__module__", "")
+    return "random" in str(name).lower() or "random" in str(module).lower()
+
+
 class _ReplacementResult(list["Node"]):
     """List result that also retains the historical count comparison."""
 
@@ -624,11 +674,8 @@ class Node:
         if self.op == "call_function":
             if has_side_effect(self.target):
                 return True
-            if impure_random:
-                name = getattr(self.target, "__name__", "")
-                module = getattr(self.target, "__module__", "")
-                if "random" in str(name).lower() or "random" in str(module).lower():
-                    return True
+            if impure_random and is_random_function(self.target):
+                return True
         return False
 
     def normalized_arguments(
@@ -784,4 +831,5 @@ __all__ = [
     "map_arg",
     "map_aggregate",
     "has_side_effect",
+    "is_random_function",
 ]
