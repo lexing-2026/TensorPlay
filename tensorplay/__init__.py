@@ -1220,6 +1220,7 @@ from tensorplay.functional import *
 from tensorplay.functional import (
     _standard_gamma as _standard_gamma,
     _sample_dirichlet as _sample_dirichlet,
+    _dirichlet_grad as _dirichlet_grad,
     _safe_softmax as _safe_softmax,
 )
 

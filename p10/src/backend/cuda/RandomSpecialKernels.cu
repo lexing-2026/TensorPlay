@@ -487,7 +487,7 @@ __device__ inline scalar_t dirichlet_grad_alpha_small(scalar_t x,
         const scalar_t denom = alpha + casted_i;
         series += numer / denom * (factor + 1 / denom);
     }
-    const scalar_t result = -::pow(1 - x, 1 - beta) * series;
+    const scalar_t result = x * ::pow(1 - x, -beta) * series;
     return isnan(result) ? 0.0 : result;
 }
 

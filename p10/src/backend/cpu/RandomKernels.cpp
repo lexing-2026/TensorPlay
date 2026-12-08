@@ -616,7 +616,7 @@ double dirichlet_grad_alpha_small_cpu(double x, double alpha, double beta) {
         const double denom = alpha + casted_i;
         series += numer / denom * (factor + 1 / denom);
     }
-    const double result = -std::pow(1 - x, 1 - beta) * series;
+    const double result = x * std::pow(1 - x, -beta) * series;
     return std::isnan(result) ? 0.0 : result;
 }
 
