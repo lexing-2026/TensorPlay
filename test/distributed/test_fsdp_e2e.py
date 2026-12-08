@@ -340,7 +340,9 @@ class TestFSDPSingleRankInProcess(unittest.TestCase):
         device = tp.device("cpu")
         tp.manual_seed(11)
         model, ref = self._reference_pair(device)
-        fully_shard(model)
+        # The implicit default mesh follows the active accelerator; pin a CPU
+        # mesh so the run stays on the device the reference model uses.
+        fully_shard(model, mesh=DeviceMesh("cpu", [0]))
 
         x = tp.randn(5, 16, device=device)
         loss = model(x).pow(2).sum()

@@ -271,10 +271,11 @@ def _current_accelerator_type() -> str:
 
 def _init_default_mesh(device_type: str | None = None) -> Any:
     """Default to the accelerator's global mesh when one is present."""
-    if not dist.is_initialized():
-        dist.init_process_group()
     if device_type is None:
         device_type = _current_accelerator_type()
+    if not dist.is_initialized():
+        # A one-rank mesh needs no rendezvous: the only rank is this process.
+        return DeviceMesh(device_type, [0])
     return init_device_mesh(device_type, (dist.get_world_size(),))
 
 
