@@ -96,6 +96,8 @@ std::vector<int64_t> compute_reduction_shape(const Tensor& self, const std::vect
         if (dim < 0 || dim >= (int64_t)shape.size()) {
              TP_THROW(IndexError, format_dim_range(shape.size(), d));
         }
+        TP_CHECK(!is_reduced[dim], "dim ", dim,
+                 " appears multiple times in the list of dims");
         is_reduced[dim] = true;
     }
 
