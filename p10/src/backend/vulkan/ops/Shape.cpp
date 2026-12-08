@@ -6,6 +6,8 @@
 #include "Factory.h"
 #include "Utils.h"
 
+#include <Utils.h>
+
 #include <algorithm>
 #include <limits>
 #include <numeric>
@@ -1227,6 +1229,30 @@ Tensor slice_scatter_kernel(
     std::optional<int64_t> end,
     int64_t step);
 
+// Every operand grows to the shape their trailing axes imply, so the widest
+// plane decides the answer and a narrower one repeats along the axes it lacks.
+std::vector<Tensor> broadcast_tensors_kernel(const std::vector<Tensor>& tensors) {
+  std::vector<int64_t> shape;
+  for (const Tensor& t : tensors) {
+    shape = tensorplay::broadcast_shapes(
+        shape, static_cast<std::vector<int64_t>>(t.shape()));
+  }
+  std::vector<Tensor> widened;
+  widened.reserve(tensors.size());
+  for (const Tensor& t : tensors) {
+    const std::vector<int64_t> own(
+        static_cast<std::vector<int64_t>>(t.shape()));
+    if (own == shape) {
+      widened.push_back(t);
+      continue;
+    }
+    // A widening view records the reduction that brings its gradient back, so
+    // the call has to be the dispatching form rather than the raw kernel.
+    widened.push_back(t.expand(shape));
+  }
+  return widened;
+}
+
 // Replacing one position along an axis is a one-element slice write: the
 // window opens and closes on the same position, so the rest of the payload is
 // carried over unchanged.
@@ -1621,6 +1647,9 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, ShapeKernels) {
   m.impl("narrow", &tensorplay::vulkan::ops::narrow_kernel);
   m.impl("slice_scatter", &tensorplay::vulkan::ops::slice_scatter_kernel);
   m.impl("select_scatter", &tensorplay::vulkan::ops::select_scatter_kernel);
+  m.impl(
+      "broadcast_tensors",
+      &tensorplay::vulkan::ops::broadcast_tensors_kernel);
   m.impl("triu", &tensorplay::vulkan::ops::triu_kernel);
   m.impl("tril", &tensorplay::vulkan::ops::tril_kernel);
   m.impl("triu_", &tensorplay::vulkan::ops::triu_inplace_kernel);

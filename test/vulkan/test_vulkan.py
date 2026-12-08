@@ -21145,5 +21145,111 @@ class TestVulkanGridSample(unittest.TestCase):
                     err_msg="the grid gradient was measured differently")
 
 
+class TestVulkanBroadcastTensors(unittest.TestCase):
+    """Every operand widens to the one shape their trailing axes imply.
+
+    A plane narrower than the answer repeats along the axes it lacks, and the
+    gradient it collects is the sum of every copy the widening produced.
+    """
+
+    def test_the_widest_plane_decides_the_answer(self):
+        cases = (((4, 8), (3, 1, 8)), ((1, 5, 1), (2, 1, 4)),
+                 ((2, 3), (3,)), ((7,), (7,)))
+        for left, right in cases:
+            with self.subTest(left=left, right=right):
+                host = tensorplay.broadcast_tensors(
+                    tensorplay.ones(left), tensorplay.ones(right))
+                device = tensorplay.broadcast_tensors(
+                    tensorplay.ones(left, device="vulkan"),
+                    tensorplay.ones(right, device="vulkan"))
+                self.assertEqual(
+                    [tuple(t.shape) for t in device],
+                    [tuple(t.shape) for t in host])
+
+    def test_each_operand_collects_the_copies_it_made(self):
+        rng = np.random.default_rng(56)
+        left = rng.standard_normal((4, 8)).astype(np.float32)
+        right = rng.standard_normal((3, 1, 8)).astype(np.float32)
+
+        host_left = tensorplay.from_numpy(left.copy()).requires_grad_(True)
+        host_right = tensorplay.from_numpy(right.copy()).requires_grad_(True)
+        host_out = tensorplay.broadcast_tensors(host_left, host_right)
+        (host_out[0].sum() + host_out[1].sum()).backward()
+
+        device_left = tensorplay.from_numpy(left.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_right = tensorplay.from_numpy(right.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_out = tensorplay.broadcast_tensors(device_left, device_right)
+        (device_out[0].sum() + device_out[1].sum()).backward()
+
+        np.testing.assert_allclose(
+            device_left.grad.cpu().numpy(), host_left.grad.numpy(),
+            rtol=1e-6, atol=1e-6,
+            err_msg="an operand counted its copies differently")
+        np.testing.assert_allclose(
+            device_right.grad.cpu().numpy(), host_right.grad.numpy(),
+            rtol=1e-6, atol=1e-6,
+            err_msg="a repeated plane summed the wrong number of copies")
+
+    def test_shapes_that_only_agree_on_a_singleton_are_refused(self):
+        with self.assertRaises(RuntimeError):
+            tensorplay.broadcast_tensors(
+                tensorplay.ones((2, 3), device="vulkan"),
+                tensorplay.ones((2, 4), device="vulkan"))
+
+
+class TestVulkanCosineSimilarity(unittest.TestCase):
+    """The angle between two rows is measured after normalizing each row.
+
+    The rows are squared at single precision, which is what the device element
+    vocabulary holds, so the two backends must still agree on the angle and on
+    the gradient either row collects.
+    """
+
+    def test_every_axis_measures_the_same_angle(self):
+        rng = np.random.default_rng(57)
+        cases = (((4, 8), 1), ((2, 4, 8), 2), ((3, 5), 1), ((2, 3, 4, 6), 3))
+        for shape, dim in cases:
+            with self.subTest(shape=shape, dim=dim):
+                first = rng.standard_normal(shape).astype(np.float32)
+                second = rng.standard_normal(shape).astype(np.float32)
+                host = tensorplay.nn.functional.cosine_similarity(
+                    tensorplay.from_numpy(first), tensorplay.from_numpy(second),
+                    dim=dim)
+                device = tensorplay.nn.functional.cosine_similarity(
+                    tensorplay.from_numpy(first).to("vulkan"),
+                    tensorplay.from_numpy(second).to("vulkan"), dim=dim)
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.numpy(), rtol=1e-5, atol=1e-6,
+                    err_msg="the angle was measured differently")
+
+    def test_the_gradient_reaches_both_rows(self):
+        rng = np.random.default_rng(58)
+        first = rng.standard_normal((4, 8)).astype(np.float32)
+        second = rng.standard_normal((4, 8)).astype(np.float32)
+
+        host_first = tensorplay.from_numpy(first.copy()).requires_grad_(True)
+        host_second = tensorplay.from_numpy(second.copy()).requires_grad_(True)
+        tensorplay.nn.functional.cosine_similarity(
+            host_first, host_second, dim=1).sum().backward()
+
+        device_first = tensorplay.from_numpy(first.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_second = tensorplay.from_numpy(second.copy()).to(
+            "vulkan").requires_grad_(True)
+        tensorplay.nn.functional.cosine_similarity(
+            device_first, device_second, dim=1).sum().backward()
+
+        np.testing.assert_allclose(
+            device_first.grad.cpu().numpy(), host_first.grad.numpy(),
+            rtol=1e-5, atol=1e-6,
+            err_msg="the first row received a different gradient")
+        np.testing.assert_allclose(
+            device_second.grad.cpu().numpy(), host_second.grad.numpy(),
+            rtol=1e-5, atol=1e-6,
+            err_msg="the second row received a different gradient")
+
+
 if __name__ == "__main__":
     unittest.main()

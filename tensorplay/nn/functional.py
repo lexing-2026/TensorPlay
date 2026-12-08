@@ -2036,9 +2036,14 @@ def cosine_similarity(x1: Tensor, x2: Tensor, dim: int = 1, eps: float = 1e-8) -
     if x2.dtype != common:
         x2 = x2.to(common)
     x1, x2 = tensorplay.broadcast_tensors(x1, x2)
+    # A double accumulator keeps the squared sums from overflowing, but a
+    # backend without a double element type reads the rows at single precision
+    # instead of failing the whole call.
+    double_accumulator = x1.device.type in ("cpu", "cuda")
     acc = (
         tensorplay.float32
         if common in (tensorplay.float16, tensorplay.bfloat16)
+        or not double_accumulator
         else tensorplay.float64
     )
     n1 = x1.to(acc).norm(dim=dim, keepdim=True).clamp_min(eps).to(common)

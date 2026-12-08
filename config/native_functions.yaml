@@ -3758,6 +3758,7 @@
   dispatch:
     CPU: broadcast_tensors_cpu
     CUDA: broadcast_tensors_cuda
+    Vulkan: broadcast_tensors_kernel
 
 - func: channel_shuffle(Tensor self, SymInt groups) -> Tensor
   variants: function, method
