@@ -66,7 +66,7 @@ class Operator:
 \begin{frame}[t]{一次前向留下了什么}
 \begin{itemize}
   \item 张量：数值、形状、梯度槽、出身（\texttt{op}）
-  \item 算子：输入列表、输出张量、深度（\texttt{rank}）
+  \item 算子：输入列表、输出张量、构造序号（\texttt{seq}）
   \item 图：由 \texttt{op} $\to$ \texttt{inp} $\to$ \texttt{op} 串起来的依赖
 \end{itemize}
 

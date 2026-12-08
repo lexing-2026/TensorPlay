@@ -13,7 +13,7 @@ class Tensor:
     data: np.ndarray
     grad: Tensor | None
     op: Operator | None
-    rank: int                 # 由算子维护
+    seq: int                  # 构造序号，用于定序
 
     def backward(self, retain_graph=False) -> None: ...
 
@@ -33,7 +33,7 @@ class Operator:
 
 1. 每个算子在前向时记录 `inp`（输入张量列表）与 `out`；
 2. `backward()` 从**调用者指定的输出张量**出发，沿 `op → inp → op` 收集祖先子图；
-3. 按逆拓扑序处理（本实验用 `rank`，延伸任务换 Kahn 排序）；
+3. 按逆拓扑序处理（本实验用构造序号 `seq` 降序，延伸任务换 Kahn 排序）；
 4. 梯度在引擎层累加，算子只返回局部 VJP；
 5. `retain_graph` 决定反向结束后是否保留图。
 
@@ -51,8 +51,8 @@ class Operator:
 ### 3. 子图反向
 
 1. 收集祖先算子（沿 `op → inp → op`，集合去重）；
-2. 前向维护 `rank = 1 + max(输入张量 rank)`；
-3. 按 `(rank, 创建序)` 降序处理，梯度累加；
+2. 每个算子构造时取单调递增的 `seq`；
+3. 按 `seq` 降序处理，梯度累加；
 4. 一次前向多输出：`y1.backward()` 与 `y2.backward()` 各自只处理自己的子图；
 5. `retain_graph=True` 时保留图，允许二次反向。
 
@@ -89,7 +89,7 @@ class Operator:
 | 项 | 能做到 | 还不能 |
 |---|---|---|
 | 写出任意算子的 VJP | | |
-| 解释 rank 为什么保证拓扑序 | | |
+| 解释构造序为什么就是拓扑序 | | |
 | 不看代码画出子图收集路径 | | |
 | 构造一个"覆盖梯度"的反例 | | |
 | 解释 `retain_graph` 的内存代价 | | |
@@ -105,5 +105,5 @@ class Operator:
 ## 延伸
 
 - 实现二阶梯度（Hessian-vector product）：对 $y=x^3$ 在 $x=2$ 处验证一阶 12、二阶 12。
-- 把 rank 换成 Kahn 拓扑排序，比较常数开销。
+- 把 `seq` 换成 Kahn 拓扑排序，比较常数开销，并说明什么场景必须换。
 - 把"创建顺序逆序"作为对照实现，构造一个它给出错误梯度的最小图，并量化误差。

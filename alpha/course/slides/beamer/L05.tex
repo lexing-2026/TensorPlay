@@ -54,25 +54,26 @@
 \end{itemize}
 \end{frame}
 
-\begin{frame}[t]{rank 与拓扑序}
-定义算子深度：
+\begin{frame}[t]{创建序就是拓扑序}
+每个算子构造时取单调递增的序号：
 \[
-\mathrm{rank}(v)=1+\max_{u\in\mathrm{pred}(v)}\mathrm{rank}(u),\qquad
-\mathrm{rank}(\text{叶子})=0
+\mathrm{seq}(v)>\mathrm{seq}(u)\quad\text{对任意边 }u\to v
 \]
+证明：$v$ 的前向发生在 $u$ 产出该张量之后。
 
-\textbf{命题}：对任意边 $u\to v$，有 $\mathrm{rank}(v)>\mathrm{rank}(u)$。
+\vspace{0.4em}
+按 \texttt{seq} 降序处理，任一算子被处理时其消费者的梯度都已就绪。
 
-证明：$v$ 的输入含 $u$ 的输出，故 $\mathrm{rank}(v)=1+\max(\ldots,\mathrm{rank}(u),\ldots)\ge \mathrm{rank}(u)+1$。\hfill$\square$
-
-按 rank 降序处理，任一算子被处理时，其所有消费者的梯度都已就绪。
+\begin{keypoint}
+不需要额外的深度字段：构造序本身就是全序，也已经是拓扑序。
+\end{keypoint}
 \end{frame}
 
 \begin{frame}[t]{累加与种子}
 \begin{itemize}
   \item 种子：标量损失 $\bar L=1$；张量输出置全 1（等价于对输出求和再求导）
   \item 每个输入可能被多个算子消费：\texttt{t.grad += 本次贡献}
-  \item 累加发生在所有贡献之后，由 rank 序保证
+  \item 累加发生在所有贡献之后，由 \texttt{seq} 降序保证
 \end{itemize}
 
 \begin{keypoint}
@@ -99,8 +100,8 @@
 
 \begin{frame}[t]{检查题}
 \begin{enumerate}
-  \item 证明 rank 降序是反向拓扑序；同 rank 节点为什么可以任意排序？
-  \item 构造一个「创建顺序的逆序」与「rank 降序」给出不同顺序的图，并判断两者是否都正确。
+  \item 证明「\texttt{seq} 降序」是反向拓扑序；为什么不需要额外的深度字段？
+  \item 什么情况下 \texttt{seq} 不再能当拓扑序用？给出场景并说明怎么补。
   \item $y_1,y_2$ 共享子表达式 $h$：分别反向再相加，与对 $y_1+y_2$ 一次反向，结果是否相同？条件是什么？
 \end{enumerate}
 \end{frame}
