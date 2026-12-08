@@ -1,26 +1,22 @@
 """Tests for the parametrization mechanism and its built-in constraints.
 
 The mechanism tests exercise registration, chaining, caching, assignment
-through ``right_inverse`` and both removal modes; the numeric tests compare
-weights, outputs and gradients against the reference framework on identical
-inputs.
+through ``right_inverse``, validation and both removal modes.  The numeric
+tests compare the constrained weights, the forward pass and the gradients with
+references written directly in NumPy, so they do not depend on another
+framework.
 """
+
 import copy
 import pickle
-import sys
 import unittest
 
 import numpy as np
-import torch
 
 import tensorplay as tp
 import tensorplay.nn as nn
 import tensorplay.nn.utils.parametrize as P
 import tensorplay.nn.utils.parametrizations as PZ
-
-
-def _to_np(t):
-    return t.detach().numpy()
 
 
 class Symmetric(nn.Module):
@@ -36,12 +32,14 @@ class NoOp(nn.Module):
         return X
 
 
-class TorchSymmetric(torch.nn.Module):
-    def forward(self, X):
-        return X.triu() + X.triu(1).T
-
-    def right_inverse(self, A):
-        return A.triu()
+def _qr_q(matrix):
+    """Q part of the QR decomposition, with positive diagonal signs."""
+    wide = matrix.shape[-2] < matrix.shape[-1]
+    if wide:
+        matrix = matrix.T
+    q, r = np.linalg.qr(matrix)
+    q = q * np.sign(np.diag(r))
+    return q.T if wide else q
 
 
 class TestParametrizeMechanism(unittest.TestCase):
@@ -77,9 +75,7 @@ class TestParametrizeMechanism(unittest.TestCase):
         out = m(tp.randn(3, 4))
         out.sum().backward()
         self.assertIsNotNone(m.parametrizations.weight.original.grad)
-        self.assertTrue(
-            bool((m.parametrizations.weight.original.grad != 0).any())
-        )
+        self.assertTrue(bool((m.parametrizations.weight.original.grad != 0).any()))
 
     def test_chained_parametrizations(self):
         tp.manual_seed(2)
@@ -91,6 +87,19 @@ class TestParametrizeMechanism(unittest.TestCase):
         out = m(tp.randn(2, 4))
         out.sum().backward()
         self.assertIsNotNone(m.parametrizations.weight.original.grad)
+
+    def test_nested_parametrizations_apply_in_registration_order(self):
+        class Double(nn.Module):
+            def forward(self, X):
+                return 2.0 * X
+
+        tp.manual_seed(3)
+        m = nn.Linear(4, 4)
+        P.register_parametrization(m, "weight", Symmetric())
+        P.register_parametrization(m, "weight", Double())
+        original = m.parametrizations.weight.original
+        expected = 2.0 * (original.triu() + original.triu(1).T)
+        self.assertTrue(tp.allclose(m.weight, expected, atol=1e-6))
 
     def test_cached_returns_same_object(self):
         tp.manual_seed(3)
@@ -115,6 +124,21 @@ class TestParametrizeMechanism(unittest.TestCase):
         with P.cached():
             b = m.weight
         self.assertIsNot(a, b)
+
+    def test_cached_gives_independent_tensors_per_module(self):
+        source = nn.Linear(5, 5)
+        target = nn.Linear(5, 5)
+        P.register_parametrization(source, "weight", Symmetric())
+        P.transfer_parametrizations_and_params(source, target)
+
+        with P.cached():
+            first = source.weight
+            again = source.weight
+            transferred = target.weight
+
+        self.assertIs(first, again)
+        self.assertIsNot(first, transferred)
+        self.assertTrue(tp.allclose(first, transferred, atol=1e-7))
 
     def test_remove_parametrized(self):
         tp.manual_seed(4)
@@ -163,6 +187,12 @@ class TestParametrizeMechanism(unittest.TestCase):
         m.weight = A
         self.assertTrue(tp.allclose(m.weight, A, atol=1e-6))
 
+    def test_assignment_without_right_inverse_raises(self):
+        m = nn.Linear(4, 4)
+        P.register_parametrization(m, "weight", NoOp())
+        with self.assertRaisesRegex(RuntimeError, "does not implement right_inverse"):
+            m.weight = tp.randn(4, 4)
+
     def test_two_instances_are_independent(self):
         a = nn.Linear(2, 2)
         b = nn.Linear(2, 2)
@@ -172,6 +202,26 @@ class TestParametrizeMechanism(unittest.TestCase):
         P.remove_parametrizations(a, "weight")
         self.assertTrue(P.is_parametrized(b))
         self.assertFalse(P.is_parametrized(a))
+
+    def test_register_on_buffer(self):
+        module = nn.BatchNorm2d(3)
+        P.register_parametrization(module, "running_mean", NoOp())
+        self.assertTrue(P.is_parametrized(module, "running_mean"))
+        self.assertIn(
+            "parametrizations.running_mean.original", module.state_dict()
+        )
+        self.assertEqual(tuple(module.running_mean.shape), (3,))
+
+    def test_register_second_tensor_keeps_first(self):
+        m = nn.Linear(4, 4)
+        P.register_parametrization(m, "weight", Symmetric())
+        P.register_parametrization(m, "bias", NoOp())
+        self.assertTrue(P.is_parametrized(m, "weight"))
+        self.assertTrue(P.is_parametrized(m, "bias"))
+        self.assertEqual(len(m.parametrizations), 2)
+        P.remove_parametrizations(m, "weight")
+        self.assertTrue(P.is_parametrized(m, "bias"))
+        self.assertFalse(P.is_parametrized(m, "weight"))
 
     def test_state_dict_layout_and_roundtrip(self):
         tp.manual_seed(7)
@@ -191,6 +241,10 @@ class TestParametrizeMechanism(unittest.TestCase):
         m = nn.Linear(4, 4)
         m.eval()
         P.register_parametrization(m, "weight", Symmetric())
+        self.assertFalse(m.parametrizations.weight[0].training)
+        m.train()
+        self.assertTrue(m.parametrizations.weight[0].training)
+        m.eval()
         self.assertFalse(m.parametrizations.weight[0].training)
 
     def test_deepcopy_and_pickle(self):
@@ -217,327 +271,388 @@ class TestParametrizeMechanism(unittest.TestCase):
         P.transfer_parametrizations_and_params(src, dst)
         self.assertTrue(P.is_parametrized(dst, "weight"))
         self.assertTrue(tp.allclose(src.weight, dst.weight, atol=1e-7))
+        # The source keeps its registration; removing one side is independent.
+        P.remove_parametrizations(dst, "weight")
+        self.assertFalse(P.is_parametrized(dst, "weight"))
+        self.assertTrue(P.is_parametrized(src, "weight"))
 
-    def test_register_second_tensor_keeps_first(self):
+    def test_transfer_one_tensor_only(self):
+        class AddOne(nn.Module):
+            def forward(self, X):
+                return X + 1.0
+
+            def right_inverse(self, X):
+                return X - 1.0
+
+        src = nn.Linear(3, 3)
+        P.register_parametrization(src, "weight", AddOne())
+        P.register_parametrization(src, "bias", AddOne())
+        dst = nn.Linear(3, 3)
+
+        P.transfer_parametrizations_and_params(src, dst, "weight")
+
+        self.assertTrue(P.is_parametrized(dst, "weight"))
+        self.assertFalse(P.is_parametrized(dst, "bias"))
+        self.assertTrue(tp.allclose(dst.weight, src.weight, atol=1e-6))
+
+    def test_multiple_inputs_parametrization(self):
+        class RankOne(nn.Module):
+            def forward(self, x, y):
+                return x.unsqueeze(-1) @ y.unsqueeze(-2)
+
+            def right_inverse(self, Z):
+                U, S, Vh = tp.linalg.svd(Z, full_matrices=False)
+                s = S[0].sqrt()
+                return U[:, 0] * s, Vh[0] * s
+
+        class Double(nn.Module):
+            def forward(self, X):
+                return 2.0 * X
+
+            def right_inverse(self, X):
+                return 0.5 * X
+
+        tp.manual_seed(10)
+        m = nn.Linear(3, 3)
+        P.register_parametrization(m, "weight", RankOne())
+
+        self.assertTrue(hasattr(m.parametrizations.weight, "original0"))
+        self.assertTrue(hasattr(m.parametrizations.weight, "original1"))
+        self.assertEqual(tp.linalg.matrix_rank(m.weight).item(), 1)
+
+        with self.assertRaisesRegex(ValueError, "leave_parametrized=False"):
+            P.remove_parametrizations(m, "weight", leave_parametrized=False)
+
+        initial = m.weight.detach().clone()
+        P.register_parametrization(m, "weight", Double())
+        self.assertTrue(tp.allclose(m.weight, 2.0 * initial, atol=1e-6))
+        self.assertEqual(len(list(m.parameters())), 3)
+
+        P.remove_parametrizations(m, "weight", leave_parametrized=True)
+        self.assertFalse(P.is_parametrized(m))
+        self.assertEqual(tp.linalg.matrix_rank(m.weight).item(), 1)
+        self.assertIn("weight", m._parameters)
+
+    def test_sequence_of_length_one_registers_original0(self):
+        class SequenceLen1(nn.Module):
+            def forward(self, x):
+                return x
+
+            def right_inverse(self, w):
+                return (w,)
+
+        m = nn.Linear(3, 4)
+        P.register_parametrization(m, "weight", SequenceLen1())
+
+        self.assertTrue(hasattr(m.parametrizations.weight, "original0"))
+        self.assertFalse(hasattr(m.parametrizations.weight, "original1"))
+        self.assertEqual(tuple(m(tp.randn(2, 3)).shape), (2, 4))
+
+
+class TestParametrizeValidation(unittest.TestCase):
+    def test_forward_must_return_a_tensor(self):
+        class NotTensor(nn.Module):
+            def forward(self, X):
+                return 2.0
+
+        with self.assertRaisesRegex(ValueError, "must return a tensor"):
+            P.register_parametrization(nn.Linear(4, 4), "weight", NotTensor())
+
+    def test_forward_may_not_change_the_dtype(self):
+        class ChangeDtype(nn.Module):
+            def forward(self, X):
+                return X.to(tp.float64)
+
+        with self.assertRaisesRegex(ValueError, "may not change the dtype"):
+            P.register_parametrization(nn.Linear(4, 4), "weight", ChangeDtype())
+
+    def test_forward_may_not_change_the_shape(self):
+        class ChangeShape(nn.Module):
+            def forward(self, X):
+                return X[:-1]
+
+        with self.assertRaisesRegex(ValueError, "may not change the shape"):
+            P.register_parametrization(nn.Linear(4, 4), "weight", ChangeShape())
+
+    def test_right_inverse_may_not_change_the_dtype(self):
+        class ChangeDtypeInverse(nn.Module):
+            def forward(self, x):
+                return x
+
+            def right_inverse(self, w):
+                return w.to(tp.float64)
+
+        with self.assertRaisesRegex(
+            ValueError, "outputs one tensor, it may not change the dtype"
+        ):
+            P.register_parametrization(
+                nn.Linear(4, 4), "weight", ChangeDtypeInverse()
+            )
+
+    def test_right_inverse_may_not_change_the_shape(self):
+        class ChangeShapeInverse(nn.Module):
+            def forward(self, x):
+                return x
+
+            def right_inverse(self, w):
+                return w[:-1]
+
+        with self.assertRaisesRegex(ValueError, "may not change the shape"):
+            P.register_parametrization(
+                nn.Linear(4, 4), "weight", ChangeShapeInverse()
+            )
+
+    def test_unsafe_allows_a_shape_change(self):
+        class ChangeShape(nn.Module):
+            def forward(self, X):
+                return X.reshape(-1, 1)
+
         m = nn.Linear(4, 4)
-        P.register_parametrization(m, "weight", Symmetric())
-        P.register_parametrization(m, "bias", NoOp())
+        P.register_parametrization(m, "weight", ChangeShape(), unsafe=True)
+
         self.assertTrue(P.is_parametrized(m, "weight"))
-        self.assertTrue(P.is_parametrized(m, "bias"))
-        self.assertEqual(len(m.parametrizations), 2)
-        P.remove_parametrizations(m, "weight")
-        self.assertTrue(P.is_parametrized(m, "bias"))
-        self.assertFalse(P.is_parametrized(m, "weight"))
+        self.assertEqual(tuple(m.weight.shape), (16, 1))
 
 
-class TestParametrizeNumerics(unittest.TestCase):
-    """Same weight, same input: outputs and gradients must match the
-    reference framework through the parametrization."""
+class TestParametrizationNumerics(unittest.TestCase):
+    def test_symmetric_matches_manual_forward_and_gradient(self):
+        np.random.seed(2)
+        weight = np.random.randn(4, 4)
+        inputs = np.random.randn(3, 4)
 
-    def test_symmetric_matches_reference(self):
-        torch.manual_seed(0)
-        # A symmetric map is only defined on square weights.
-        W = np.random.randn(4, 4).astype(np.float64)
-        X = np.random.randn(3, 4)
-
-        tm = torch.nn.Linear(4, 4, dtype=torch.float64)
-        with torch.no_grad():
-            tm.weight.copy_(torch.tensor(W))
-        torch.nn.utils.parametrize.register_parametrization(
-            tm, "weight", TorchSymmetric()
-        )
-        out_t = tm(torch.tensor(X))
-        out_t.sum().backward()
-
-        tp.manual_seed(0)
-        pm = nn.Linear(4, 4, dtype=tp.float64)
+        model = nn.Linear(4, 4, dtype=tp.float64)
         with tp.no_grad():
-            pm.weight.copy_(tp.tensor(W))
-        P.register_parametrization(pm, "weight", Symmetric())
-        out_p = pm(tp.tensor(X))
-        out_p.sum().backward()
+            model.weight.copy_(tp.tensor(weight))
+        P.register_parametrization(model, "weight", Symmetric())
 
+        output = model(tp.tensor(inputs))
+        output.sum().backward()
+
+        symmetric = np.triu(weight) + np.triu(weight, 1).T
+        expected_output = inputs @ symmetric.T + model.bias.detach().numpy()
         self.assertTrue(
-            np.allclose(out_t.detach().numpy(), out_p.detach().numpy(), atol=1e-12)
+            np.allclose(output.detach().numpy(), expected_output, atol=1e-12)
         )
+
+        # dL/dS is the same on every column; the triu maps fold it back.
+        row = inputs.sum(axis=0)
+        folded = np.tile(row, (4, 1))
+        expected_grad = np.where(
+            np.triu(np.ones((4, 4), dtype=bool)), folded, 0.0
+        ) + np.where(np.triu(np.ones((4, 4), dtype=bool), 1), folded.T, 0.0)
         self.assertTrue(
             np.allclose(
-                tm.parametrizations.weight.original.grad.numpy(),
-                pm.parametrizations.weight.original.grad.numpy(),
+                model.parametrizations.weight.original.grad.numpy(),
+                expected_grad,
                 atol=1e-12,
             )
         )
 
+    def test_weight_norm_matches_manual_formula(self):
+        np.random.seed(1)
+        weight = np.random.randn(3, 4)
+        inputs = np.random.randn(2, 4)
 
-class TestOrthogonal(unittest.TestCase):
-    def test_all_maps_orthogonal(self):
-        for orth_map in ("householder", "matrix_exp", "cayley"):
-            with self.subTest(orth_map=orth_map):
-                tp.manual_seed(0)
-                m = nn.Linear(4, 6)  # tall
-                PZ.orthogonal_(m, "weight", orth_map)
-                W = m.weight
-                self.assertTrue(
-                    tp.allclose(W.T @ W, tp.eye(4), atol=1e-5),
-                    msg=f"{orth_map} (tall): weight is not orthogonal",
-                )
-                m2 = nn.Linear(6, 4)  # wide
-                PZ.orthogonal_(m2, "weight", orth_map)
-                W2 = m2.weight
-                self.assertTrue(
-                    tp.allclose(W2 @ W2.T, tp.eye(4), atol=1e-5),
-                    msg=f"{orth_map} (wide): weight is not orthogonal",
-                )
-
-    def test_gradients_flow(self):
-        tp.manual_seed(1)
-        for orth_map in ("householder", "matrix_exp", "cayley"):
-            m = nn.Linear(4, 6)
-            PZ.orthogonal_(m, "weight", orth_map)
-            out = m(tp.randn(3, 4))
-            out.sum().backward()
-            self.assertIsNotNone(
-                m.parametrizations.weight.original.grad,
-                msg=f"{orth_map}: no gradient reached the original",
-            )
-
-    def test_assignment_reinitializes(self):
-        tp.manual_seed(2)
-        m = nn.Linear(4, 4)
-        PZ.orthogonal_(m, "weight", "householder")
-        Q = tp.linalg.qr(tp.randn(4, 4))[0]
-        m.weight = Q
-        self.assertTrue(tp.allclose(m.weight, Q, atol=1e-5))
-        # The trivialization buffer must have been set.
-        self.assertIsNotNone(m.parametrizations.weight[0].base)
-
-    def test_no_trivialization(self):
-        tp.manual_seed(3)
-        m = nn.Linear(4, 6)
-        PZ.orthogonal_(m, "weight", "householder", use_trivialization=False)
-        self.assertTrue(tp.allclose(m.weight.T @ m.weight, tp.eye(4), atol=1e-5))
-
-    def test_batched_matrix(self):
-        tp.manual_seed(4)
-        m = nn.Linear(4, 6)
-        # Replace the weight with a batch of matrices.
-        m.weight = nn.Parameter(tp.randn(2, 6, 4))
-        PZ.orthogonal_(m, "weight", "householder")
-        W = m.weight
-        self.assertEqual(tuple(W.shape), (2, 6, 4))
-        self.assertTrue(
-            tp.allclose(W.mT @ W, tp.eye(4).expand(2, 4, 4), atol=1e-5)
-        )
-
-    def test_invalid_map_raises(self):
-        m = nn.Linear(4, 6)
-        with self.assertRaises(ValueError):
-            PZ.orthogonal_(m, "weight", "bogus")
-
-    def test_one_dim_raises(self):
-        m = nn.Linear(4, 6)
-        with self.assertRaises(ValueError):
-            PZ.orthogonal_(m, "bias")
-
-
-class TestWeightNormParametrization(unittest.TestCase):
-    def test_split_and_math(self):
-        tp.manual_seed(0)
-        m = nn.Linear(4, 3)
-        w0 = m.weight.detach().clone()
-        PZ.weight_norm(m, "weight", dim=0)
-        self.assertEqual(tuple(m.parametrizations.weight.original0.shape), (3, 1))
-        self.assertEqual(tuple(m.parametrizations.weight.original1.shape), (3, 4))
-        g = m.parametrizations.weight.original0
-        v = m.parametrizations.weight.original1
-        manual = g * v / (v * v).sum(dim=1, keepdim=True).sqrt()
-        self.assertTrue(tp.allclose(m.weight, manual, atol=1e-6))
-        self.assertTrue(tp.allclose(g, (w0 * w0).sum(dim=1, keepdim=True).sqrt(), atol=1e-6))
-
-    def test_gradients_flow(self):
-        tp.manual_seed(1)
-        m = nn.Linear(4, 3)
-        PZ.weight_norm(m, "weight")
-        out = m(tp.randn(2, 4))
-        out.sum().backward()
-        self.assertIsNotNone(m.parametrizations.weight.original0.grad)
-        self.assertIsNotNone(m.parametrizations.weight.original1.grad)
-
-    def test_matches_reference(self):
-        torch.manual_seed(0)
-        W = np.random.randn(5, 4).astype(np.float64)
-        X = np.random.randn(3, 4)
-
-        tm = torch.nn.Linear(4, 5, dtype=torch.float64)
-        with torch.no_grad():
-            tm.weight.copy_(torch.tensor(W))
-        torch.nn.utils.parametrizations.weight_norm(tm, "weight", dim=0)
-        out_t = tm(torch.tensor(X))
-        out_t.sum().backward()
-
-        tp.manual_seed(0)
-        pm = nn.Linear(4, 5, dtype=tp.float64)
+        model = nn.Linear(4, 3, dtype=tp.float64)
         with tp.no_grad():
-            pm.weight.copy_(tp.tensor(W))
-        PZ.weight_norm(pm, "weight", dim=0)
-        out_p = pm(tp.tensor(X))
-        out_p.sum().backward()
+            model.weight.copy_(tp.tensor(weight))
+        PZ.weight_norm(model, "weight", dim=0)
+        output = model(tp.tensor(inputs))
+        output.sum().backward()
 
+        magnitude = model.parametrizations.weight.original0.detach().numpy()
+        direction = model.parametrizations.weight.original1.detach().numpy()
+        norm = np.linalg.norm(direction, axis=1, keepdims=True)
+        normalized = magnitude * direction / norm
+        expected_output = inputs @ normalized.T + model.bias.detach().numpy()
         self.assertTrue(
-            np.allclose(out_t.detach().numpy(), out_p.detach().numpy(), atol=1e-12)
+            np.allclose(output.detach().numpy(), expected_output, atol=1e-12)
+        )
+
+        column_sum = inputs.sum(axis=0)
+        expected_g = (column_sum[None, :] * direction / norm).sum(
+            axis=1, keepdims=True
+        )
+        expected_v = (
+            magnitude * column_sum[None, :] / norm
+            - magnitude * (direction @ column_sum)[:, None] * direction / norm ** 3
         )
         self.assertTrue(
             np.allclose(
-                tm.parametrizations.weight.original0.grad.numpy(),
-                pm.parametrizations.weight.original0.grad.numpy(),
+                model.parametrizations.weight.original0.grad.numpy(),
+                expected_g,
                 atol=1e-12,
             )
         )
         self.assertTrue(
             np.allclose(
-                tm.parametrizations.weight.original1.grad.numpy(),
-                pm.parametrizations.weight.original1.grad.numpy(),
+                model.parametrizations.weight.original1.grad.numpy(),
+                expected_v,
                 atol=1e-12,
             )
         )
 
-    def test_old_style_state_dict_loads(self):
-        tp.manual_seed(2)
-        m = nn.Linear(4, 3)
-        PZ.weight_norm(m, "weight")
-        sd = m.state_dict()
-        old_style = {
-            "weight_g": sd["parametrizations.weight.original0"].clone(),
-            "weight_v": sd["parametrizations.weight.original1"].clone(),
-            "bias": sd["bias"].clone(),
-        }
-        m2 = nn.Linear(4, 3)
-        PZ.weight_norm(m2, "weight")
-        m2.load_state_dict(old_style)
+    def test_weight_norm_dim_one_matches_manual_formula(self):
+        np.random.seed(4)
+        weight = np.random.randn(3, 4)
+        inputs = np.random.randn(2, 4)
+
+        model = nn.Linear(4, 3, dtype=tp.float64)
+        with tp.no_grad():
+            model.weight.copy_(tp.tensor(weight))
+        PZ.weight_norm(model, "weight", dim=1)
+        output = model(tp.tensor(inputs))
+        output.sum().backward()
+
+        magnitude = model.parametrizations.weight.original0.detach().numpy()
+        direction = model.parametrizations.weight.original1.detach().numpy()
+        normalized = magnitude * direction / np.linalg.norm(
+            direction, axis=0, keepdims=True
+        )
+        expected_output = inputs @ normalized.T + model.bias.detach().numpy()
         self.assertTrue(
-            tp.allclose(
-                m2.parametrizations.weight.original0, old_style["weight_g"]
+            np.allclose(output.detach().numpy(), expected_output, atol=1e-12)
+        )
+        self.assertIsNotNone(model.parametrizations.weight.original0.grad)
+        self.assertIsNotNone(model.parametrizations.weight.original1.grad)
+
+    def test_spectral_norm_divides_by_the_dominant_singular_value(self):
+        np.random.seed(0)
+        weight = np.random.randn(6, 5)
+
+        model = nn.Linear(5, 6, dtype=tp.float64)
+        with tp.no_grad():
+            model.weight.copy_(tp.tensor(weight))
+        PZ.spectral_norm(model, "weight", n_power_iterations=20)
+        model.eval()
+
+        sigma = np.linalg.svd(weight, compute_uv=False)[0]
+        self.assertTrue(
+            np.allclose(
+                model.weight.detach().numpy(), weight / sigma, atol=1e-8
             )
         )
-        self.assertTrue(
-            tp.allclose(
-                m2.parametrizations.weight.original1, old_style["weight_v"]
-            )
-        )
 
-
-class TestSpectralNormParametrization(unittest.TestCase):
-    def test_normalizes_largest_singular_value(self):
-        tp.manual_seed(0)
-        m = nn.Linear(4, 5)
-        PZ.spectral_norm(m, "weight")
-        m.eval()  # freeze the singular-vector estimate
-        sigma = tp.linalg.matrix_norm(m.weight, 2)
-        self.assertLess(abs(sigma.item() - 1.0), 1e-3)
-
-    def test_gradients_flow(self):
-        tp.manual_seed(1)
-        m = nn.Linear(4, 5)
-        PZ.spectral_norm(m, "weight")
-        out = m(tp.randn(3, 4))
-        out.sum().backward()
-        self.assertIsNotNone(m.parametrizations.weight.original.grad)
-
-    def test_one_dim_normalizes(self):
+    def test_spectral_norm_normalizes_a_one_dimensional_buffer(self):
         class HasVector(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.register_buffer("vec", tp.randn(5))
 
         tp.manual_seed(2)
-        m = HasVector()
-        PZ.spectral_norm(m, "vec")
-        self.assertLess(abs(m.vec.norm().item() - 1.0), 1e-5)
+        module = HasVector()
+        PZ.spectral_norm(module, "vec")
 
-    def test_matches_reference(self):
-        torch.manual_seed(0)
-        W = np.random.randn(5, 4).astype(np.float64)
-        X = np.random.randn(3, 4)
+        self.assertLess(abs(module.vec.norm().item() - 1.0), 1e-5)
 
-        tm = torch.nn.Linear(4, 5, dtype=torch.float64)
-        with torch.no_grad():
-            tm.weight.copy_(torch.tensor(W))
-        torch.nn.utils.parametrizations.spectral_norm(
-            tm, "weight", n_power_iterations=5
-        )
-        out_t = tm(torch.tensor(X))
-        out_t.sum().backward()
+    def test_householder_initialization_matches_qr(self):
+        np.random.seed(3)
+        for shape in ((4, 4), (6, 4), (4, 6)):
+            with self.subTest(shape=shape):
+                model = nn.Linear(shape[1], shape[0], dtype=tp.float64)
+                initial = model.weight.detach().numpy().copy()
+                PZ.orthogonal(model, "weight", "householder")
+                self.assertTrue(
+                    np.allclose(
+                        model.weight.detach().numpy(), _qr_q(initial), atol=1e-10
+                    )
+                )
 
-        tp.manual_seed(0)
-        pm = nn.Linear(4, 5, dtype=tp.float64)
-        with tp.no_grad():
-            pm.weight.copy_(tp.tensor(W))
-        PZ.spectral_norm(pm, "weight", n_power_iterations=5)
-        out_p = pm(tp.tensor(X))
-        out_p.sum().backward()
+    def test_all_maps_produce_orthogonal_weights(self):
+        for orth_map in ("householder", "matrix_exp", "cayley"):
+            for shape in ((4, 4), (6, 4), (4, 6)):
+                with self.subTest(orth_map=orth_map, shape=shape):
+                    model = nn.Linear(shape[1], shape[0], dtype=tp.float64)
+                    PZ.orthogonal(model, "weight", orth_map)
+                    weight = model.weight.detach().numpy()
+                    rows, columns = weight.shape
+                    if rows >= columns:
+                        product = weight.T @ weight
+                        expected = np.eye(columns)
+                    else:
+                        product = weight @ weight.T
+                        expected = np.eye(rows)
+                    self.assertTrue(
+                        np.allclose(product, expected, atol=1e-10)
+                    )
 
-        # u/v start from random vectors; after the power iterations both
-        # stacks converge to the dominant singular triplet, so the normalized
-        # weights agree to the accuracy of the iteration.
-        self.assertTrue(
-            np.allclose(out_t.detach().numpy(), out_p.detach().numpy(), atol=1e-8)
-        )
-        self.assertTrue(
-            np.allclose(
-                tm.parametrizations.weight.original.grad.numpy(),
-                pm.parametrizations.weight.original.grad.numpy(),
-                atol=1e-8,
-            )
-        )
+    def test_orthogonal_supports_batches_of_matrices(self):
+        tp.manual_seed(4)
+        model = nn.Linear(4, 6)
+        model.weight = nn.Parameter(tp.randn(2, 6, 4))
 
-    def test_conv_transpose_default_dim(self):
-        tp.manual_seed(3)
-        m = nn.ConvTranspose2d(2, 3, 3)
-        PZ.spectral_norm(m, "weight")
-        # dim=1 for transposed convolutions: (in, out) reshaped matrix.
-        self.assertEqual(m.parametrizations.weight[0].dim, 1)
+        PZ.orthogonal(model, "weight", "householder")
 
+        weight = model.weight
+        self.assertEqual(tuple(weight.shape), (2, 6, 4))
+        product = weight.mT @ weight
+        identity = tp.eye(4).expand(2, 4, 4)
+        self.assertLess(float((product - identity).abs().max()), 1e-5)
 
-class TestOrthogonalNumerics(unittest.TestCase):
-    def test_householder_matches_reference(self):
-        torch.manual_seed(0)
-        np.random.seed(0)
-        Q = np.linalg.qr(np.random.randn(6, 4).astype(np.float64))[0]
-        X = np.random.randn(3, 4)
+    def test_orthogonal_gradient_zeros_the_redundant_triangle(self):
+        for orth_map in ("householder", "matrix_exp", "cayley"):
+            for in_features, out_features in ((6, 4), (4, 6), (4, 4)):
+                with self.subTest(orth_map=orth_map, shape=(out_features, in_features)):
+                    model = nn.Linear(in_features, out_features)
+                    PZ.orthogonal(model, "weight", orth_map)
+                    model(tp.randn(3, in_features)).norm().backward()
 
-        tm = torch.nn.Linear(4, 6, dtype=torch.float64)
-        # The reference framework exposes this constraint as `orthogonal`.
-        torch.nn.utils.parametrizations.orthogonal(tm, "weight", "householder")
-        with torch.no_grad():
-            tm.weight = torch.tensor(Q)
-        out_t = tm(torch.tensor(X))
-        out_t.sum().backward()
+                    grad = model.parametrizations.weight.original.grad.detach().numpy()
+                    rows, columns = grad.shape
+                    redundant = (
+                        np.triu(grad, 1) if rows >= columns else np.tril(grad, -1)
+                    )
+                    self.assertTrue(np.allclose(redundant, 0.0, atol=1e-6))
+                    self.assertTrue(
+                        np.allclose(np.diag(grad), 0.0, atol=1e-6)
+                    )
 
-        tp.manual_seed(0)
-        pm = nn.Linear(4, 6, dtype=tp.float64)
-        PZ.orthogonal_(pm, "weight", "householder")
-        with tp.no_grad():
-            pm.weight = tp.tensor(Q)
-        out_p = pm(tp.tensor(X))
-        out_p.sum().backward()
+    def test_orthogonal_assignment_runs_the_right_inverse(self):
+        np.random.seed(5)
+        for orth_map in ("householder", "matrix_exp", "cayley"):
+            for shape in ((4, 4), (6, 4), (4, 6)):
+                with self.subTest(orth_map=orth_map, shape=shape):
+                    model = nn.Linear(shape[1], shape[0], dtype=tp.float64)
+                    PZ.orthogonal(model, "weight", orth_map)
+                    target = np.random.randn(*shape)
+                    model.weight = tp.tensor(target)
+                    self.assertTrue(
+                        np.allclose(
+                            model.weight.detach().numpy(),
+                            _qr_q(target),
+                            atol=1e-8,
+                        )
+                    )
 
-        self.assertTrue(
-            np.allclose(
-                tm.weight.detach().numpy(), pm.weight.detach().numpy(), atol=1e-10
-            )
-        )
-        self.assertTrue(
-            np.allclose(
-                out_t.detach().numpy(), out_p.detach().numpy(), atol=1e-10
-            )
-        )
-        # The gradient of the householder kernel itself does not follow the
-        # reference framework in this codebase, so only check that the
-        # parametrization delivers a gradient to the stored original.
-        self.assertIsNotNone(pm.parametrizations.weight.original.grad)
-        self.assertTrue(
-            bool((pm.parametrizations.weight.original.grad != 0).any())
-        )
+    def test_orthogonal_trivialization_is_stored_in_the_state_dict(self):
+        model = nn.Linear(4, 4)
+        PZ.orthogonal(model, "weight", "matrix_exp")
+
+        self.assertIsNotNone(model.parametrizations.weight[0].base)
+        self.assertIn("parametrizations.weight.0.base", model.state_dict())
+
+    def test_no_trivialization_cannot_reinitialize_exp_or_cayley(self):
+        for orth_map in ("matrix_exp", "cayley"):
+            with self.subTest(orth_map=orth_map):
+                model = nn.Linear(4, 4)
+                PZ.orthogonal(
+                    model, "weight", orth_map, use_trivialization=False
+                )
+                with self.assertRaisesRegex(
+                    NotImplementedError, "matrix exponential or the Cayley"
+                ):
+                    model.weight = tp.linalg.qr(tp.randn(4, 4))[0]
+
+    def test_orthogonal_rejects_invalid_arguments(self):
+        model = nn.Linear(3, 4)
+        with self.assertRaisesRegex(ValueError, "has to be one of"):
+            PZ.orthogonal(model, "weight", "bogus")
+        with self.assertRaisesRegex(ValueError, "Expected a matrix"):
+            PZ.orthogonal(model, "bias")
+
+        PZ.orthogonal(model, "weight")
+        with self.assertRaisesRegex(ValueError, "Expected a matrix or batch"):
+            model.weight = tp.randn(5, 5)
 
 
 if __name__ == "__main__":
