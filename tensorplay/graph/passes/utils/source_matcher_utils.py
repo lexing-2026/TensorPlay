@@ -20,6 +20,29 @@ class SourcePartition:
     params: list[Node] = field(default_factory=list)
 
 
+def _node_source(node: Node) -> tuple[Any, str] | None:
+    """Return the source and scope recorded for a node, if any.
+
+    A source is usually the type of the leaf module a node was decomposed
+    from, or a function such as a functional-op entry point.  Its scope is the
+    qualified name of the module instance, which separates repeated uses of the
+    same module type into independent partitions.
+    """
+
+    stack = node.meta.get("source_fn_stack")
+    if stack:
+        scope, source = stack[-1]
+        return source, str(scope)
+    value = node.meta.get("source_fn", node.meta.get("source"))
+    if value is None:
+        return None
+    if isinstance(value, tuple):
+        source = value[-1]
+        scope = value[0] if len(value) > 1 else node.meta.get("source_scope", "")
+        return source, str(scope)
+    return value, str(node.meta.get("source_scope", ""))
+
+
 def get_source_partitions(
     graph: Graph,
     wanted_sources: list[Any],
@@ -30,39 +53,53 @@ def get_source_partitions(
     for node in graph.nodes:
         if filter_fn is not None and not filter_fn(node):
             continue
-        source = node.meta.get("source_fn", node.meta.get("source"))
-        if isinstance(source, tuple):
-            source = source[-1]
+        found = _node_source(node)
+        if found is None:
+            continue
+        source, scope = found
         if source not in wanted:
             continue
-        scope = str(node.meta.get("source_scope", ""))
         groups.setdefault((source, scope), []).append(node)
     result: dict[Any, list[SourcePartition]] = {}
     for (source, _scope), nodes in groups.items():
         inside = set(nodes)
-        inputs = []
-        outputs = []
+        inputs: list[Node] = []
+        outputs: list[Node] = []
+        params: list[Node] = []
         for node in nodes:
             for value in (*node.args, *node.kwargs.values()):
-                if isinstance(value, Node) and value not in inside and value not in inputs:
+                # A parameter read is part of the partition, not one of the
+                # values the partition receives from its surroundings.
+                if (
+                    isinstance(value, Node)
+                    and value not in inside
+                    and value.op != "get_attr"
+                    and value not in inputs
+                ):
                     inputs.append(value)
+            if node.op == "get_attr":
+                params.append(node)
+                continue
             if any(user not in inside for user in node.users):
                 outputs.append(node)
-        result.setdefault(source, []).append(SourcePartition(nodes, source, inputs, outputs))
+        result.setdefault(source, []).append(
+            SourcePartition(nodes, source, inputs, outputs, params)
+        )
     return result
 
 
-def check_subgraphs_connected(subgraphs: list[SourcePartition]) -> bool:
-    if not subgraphs:
-        return True
-    seen = set(subgraphs[0].nodes)
-    pending = list(subgraphs[0].output_nodes)
-    while pending:
-        node = pending.pop()
+def check_subgraphs_connected(
+    subgraph1: SourcePartition, subgraph2: SourcePartition
+) -> bool:
+    """Return whether a node of ``subgraph1`` feeds a node of ``subgraph2``.
+
+    The relation is directional: only edges leaving the first partition count,
+    so a consumer of ``subgraph2`` feeding back into ``subgraph1`` does not make
+    the two connected in the sense used here.
+    """
+
+    for node in reversed(subgraph1.nodes):
         for user in node.users:
-            if user in seen:
-                continue
-            if any(user in part.nodes for part in subgraphs):
-                seen.add(user)
-                pending.append(user)
-    return all(any(node in seen for node in part.nodes) for part in subgraphs)
+            if user in subgraph2.nodes:
+                return True
+    return False
