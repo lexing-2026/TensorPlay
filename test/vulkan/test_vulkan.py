@@ -20182,5 +20182,25 @@ class TestVulkanSpatialParameterForms(unittest.TestCase):
             "differently")
 
 
+class TestVulkanQuantizedTensorQuery(unittest.TestCase):
+    """Whether a payload carries a quantizer is answerable on this backend.
+
+    The answer is recorded on the tensor, not in its payload, so the question
+    takes no device work.  Callers such as the interpolation entry point ask it
+    before picking a path, which made a backend that could not answer it fail
+    every interpolated call.
+    """
+
+    def test_a_plain_payload_answers_negative(self):
+        self.assertFalse(
+            tensorplay.is_quantized(tensorplay.ones((2, 3), device="vulkan")))
+
+    def test_a_quantized_payload_answers_positive(self):
+        plain = tensorplay.arange(6, device="vulkan").to(tensorplay.float32)
+        codes = tensorplay.quantize_per_tensor(plain, 0.5, 0, tensorplay.qint8)
+        self.assertTrue(tensorplay.is_quantized(codes))
+        self.assertFalse(tensorplay.is_quantized(plain))
+
+
 if __name__ == "__main__":
     unittest.main()

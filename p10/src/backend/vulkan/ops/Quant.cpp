@@ -2860,6 +2860,14 @@ Tensor dequantize_self_kernel(const Tensor& self) {
   return quantized::quantizer_of(self)->dequantize(self);
 }
 
+// Whether a tensor carries a quantizer is recorded on the tensor itself, not
+// in its payload, so the answer needs no device work at all.  Registering it
+// keeps the question answerable on this backend too, which is what callers
+// such as the interpolation entry point consult before choosing a path.
+bool is_quantized_kernel(const Tensor& self) {
+  return quantized::is_quantized(self);
+}
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
@@ -2890,6 +2898,7 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, QuantKernels) {
       "_make_per_tensor_quantized_tensor",
       &tensorplay::vulkan::ops::make_per_tensor_quantized_tensor_kernel);
   m.impl("dequantize.self", &tensorplay::vulkan::ops::dequantize_self_kernel);
+  m.impl("is_quantized", &tensorplay::vulkan::ops::is_quantized_kernel);
   m.impl("dequantize_affine",
          &tensorplay::vulkan::ops::dequantize_affine_kernel);
 }
