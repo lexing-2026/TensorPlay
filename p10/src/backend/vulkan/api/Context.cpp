@@ -23,6 +23,16 @@ constexpr size_t kHostVisiblePoolByteBudget = 256u * 1024u * 1024u;
 // bounded.  A value of zero disables cross-flush reuse, leaving only the
 // per-batch clearlist.  Overridable with TP_VULKAN_CACHE_BUDGET_MB.
 constexpr size_t kDevicePoolDefaultByteBudget = 512u * 1024u * 1024u;
+// The reuse pools always keep their newest entry, even when that entry alone
+// exceeds the byte budget.  A single tensor can be larger than the whole
+// budget, and it is exactly that shape whose driver allocation is the most
+// expensive to repeat on every step; dropping it would leave the pool unable
+// to help with the largest working set it exists for.  The resident total is
+// then bounded by the budget plus the largest shape that was just retired.  A
+// zero budget still disables cross-flush reuse entirely.
+constexpr size_t pool_entry_floor(const size_t budget) {
+  return budget == 0u ? 0u : 1u;
+}
 // The descriptor pool is finite, so recycling cannot wait for the byte
 // budget alone: long device-side chains (e.g. backward passes) accumulate
 // many small tensor resources whose descriptor sets would exhaust the pool
@@ -373,8 +383,8 @@ void Context::trim_buffer_pool_locked(
     size_t& pooled_bytes,
     size_t budget) {
   // Drop oldest-first: the newest shapes are the ones the next step is most
-  // likely to ask for again.
-  while (!pool.empty() && pooled_bytes > budget) {
+  // likely to ask for again, and the newest entry always survives.
+  while (pool.size() > pool_entry_floor(budget) && pooled_bytes > budget) {
     const uint64_t bytes =
         (pool.front().resource.has_memory() &&
          pool.front().resource.owns_memory())
@@ -395,7 +405,9 @@ void Context::trim_image_pool_locked(
     std::vector<Parked<VulkanImage>>& pool,
     size_t& pooled_bytes,
     size_t budget) {
-  while (!pool.empty() && pooled_bytes > budget) {
+  // Same policy as the buffer pool: oldest entries go first and the newest
+  // entry survives the budget on its own.
+  while (pool.size() > pool_entry_floor(budget) && pooled_bytes > budget) {
     const uint64_t bytes =
         (pool.front().resource.has_memory() &&
          pool.front().resource.owns_memory())
