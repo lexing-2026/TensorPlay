@@ -3942,6 +3942,7 @@ def tp_l1_loss(input, target, reduction=1):
     return _reduce(tp.abs(input - target), reduction)
 
 
+@register_decomposition(ops.kl_div.default)
 @register_decomposition(ops.tp_kl_div.default)
 def tp_kl_div(input, target, reduction=1, log_target=False):
     if log_target:
@@ -3969,6 +3970,7 @@ def tp_hinge_embedding_loss(input, target, margin=1.0, reduction=1):
     return _reduce(margin_part + self_part, reduction)
 
 
+@register_decomposition(ops.poisson_nll_loss.default)
 @register_decomposition(ops.tp_poisson_nll_loss.default)
 def tp_poisson_nll_loss(input, target, log_input=True, full=False, eps=1e-08, reduction=1):
     if log_input:

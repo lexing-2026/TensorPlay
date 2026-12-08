@@ -2444,7 +2444,7 @@ def l1_loss(
         return weighted.sum() / weight.sum()
 
     expanded_input, expanded_target = _expand_pair(input, target)
-    return _C.tp_l1_loss(expanded_input, expanded_target, _get_reduction_enum(reduction))
+    return _C.l1_loss(expanded_input, expanded_target, _get_reduction_enum(reduction))
 
 
 def _expand_pair(input: Tensor, target: Tensor):
@@ -2484,7 +2484,7 @@ def smooth_l1_loss(
     expanded_input, expanded_target = _expand_pair(input, target)
     enum_ = _get_reduction_enum(reduction)
     if beta == 0.0:
-        return _C.tp_l1_loss(expanded_input, expanded_target, enum_)
+        return _C.l1_loss(expanded_input, expanded_target, enum_)
     return _C.smooth_l1_loss(expanded_input, expanded_target, enum_, beta)
 
 
@@ -2553,7 +2553,7 @@ def kl_div(
         else:
             reduction_enum = _get_reduction_enum(reduction)
 
-    reduced = _C.tp_kl_div(input, target, reduction_enum, log_target)
+    reduced = _C.kl_div(input, target, reduction_enum, log_target)
     if reduction == "batchmean" and input.dim() != 0:
         reduced = reduced / input.size(0)
     return reduced
@@ -2648,7 +2648,7 @@ def poisson_nll_loss(
         reduction = _legacy_get_string(size_average, reduce)
     if reduction not in ("none", "mean", "sum"):
         raise ValueError(f"{reduction} is not a valid value for reduction")
-    return _C.tp_poisson_nll_loss(
+    return _C.poisson_nll_loss(
         input, target, log_input, full, eps, _get_reduction_enum(reduction)
     )
 
@@ -2666,7 +2666,7 @@ def soft_margin_loss(
     """
     if size_average is not None or reduce is not None:
         reduction = _legacy_get_string(size_average, reduce)
-    return _C.tp_soft_margin_loss(input, target, _get_reduction_enum(reduction))
+    return _C.soft_margin_loss(input, target, _get_reduction_enum(reduction))
 
 
 def cosine_embedding_loss(
@@ -2684,7 +2684,7 @@ def cosine_embedding_loss(
     """
     if size_average is not None or reduce is not None:
         reduction = _legacy_get_string(size_average, reduce)
-    return _C.tp_cosine_embedding_loss(
+    return _C.cosine_embedding_loss(
         input1, input2, target, margin, _get_reduction_enum(reduction)
     )
 
@@ -2704,7 +2704,7 @@ def margin_ranking_loss(
     """
     if size_average is not None or reduce is not None:
         reduction = _legacy_get_string(size_average, reduce)
-    return _C.tp_margin_ranking_loss(
+    return _C.margin_ranking_loss(
         input1, input2, target, margin, _get_reduction_enum(reduction)
     )
 
@@ -2723,7 +2723,7 @@ def hinge_embedding_loss(
     """
     if size_average is not None or reduce is not None:
         reduction = _legacy_get_string(size_average, reduce)
-    return _C.tp_hinge_embedding_loss(
+    return _C.hinge_embedding_loss(
         input, target, margin, _get_reduction_enum(reduction)
     )
 
