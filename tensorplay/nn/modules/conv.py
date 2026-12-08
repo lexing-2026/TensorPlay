@@ -345,25 +345,43 @@ class _LazyConvXdMixin(LazyModuleMixin):
         if not any(_is_lazy_param(p) for p in self.parameters()) and self.in_channels != 0:
             super().reset_parameters()
 
-    def initialize_parameters(self, *args, **kwargs) -> None:  # type: ignore[override]
-        self._infer_parameters(self, args, kwargs)
+    def _get_in_channels(self, input):
+        """Read the channel count from a batched or unbatched input."""
+        spatial_dims = len(self.kernel_size)
+        no_batch = spatial_dims + 1
+        with_batch = no_batch + 1
+        if input.dim() not in (no_batch, with_batch):
+            raise RuntimeError(
+                f"Expected {no_batch}D (unbatched) or {with_batch}D (batched) "
+                f"input to {self.__class__.__name__}, but got input of size: "
+                f"{tuple(input.shape)}"
+            )
+        return input.shape[1] if input.dim() == with_batch else input.shape[0]
 
-    def _infer_parameters(self, module, args, kwargs=None):  # type: ignore[override]
-        input = args[0]
-        module.in_channels = input.size(1)
-        if module.transposed:
-            module.weight = Parameter(tp.empty(
-                (module.in_channels, module.out_channels // module.groups, *module.kernel_size),
-                device=module.weight.device, dtype=module.weight.dtype))
+    def initialize_parameters(self, input, *args, **kwargs) -> None:  # type: ignore[override]
+        # The hook runs before the first forward only; a second call would
+        # replace freshly trained weights.
+        if not self.has_uninitialized_params():
+            return
+        self.in_channels = self._get_in_channels(input)
+        if self.in_channels % self.groups != 0:
+            raise ValueError("in_channels must be divisible by groups")
+        if self.transposed:
+            shape = (
+                self.in_channels,
+                self.out_channels // self.groups,
+                *self.kernel_size,
+            )
         else:
-            module.weight = Parameter(tp.empty(
-                (module.out_channels, module.in_channels // module.groups, *module.kernel_size),
-                device=module.weight.device, dtype=module.weight.dtype))
-        if module.bias is not None:
-            module.bias = Parameter(tp.empty(
-                (module.out_channels,),
-                device=module.bias.device, dtype=module.bias.dtype))
-        module.reset_parameters()
+            shape = (
+                self.out_channels,
+                self.in_channels // self.groups,
+                *self.kernel_size,
+            )
+        self.weight.materialize(shape)
+        if self.bias is not None:
+            self.bias.materialize((self.out_channels,))
+        self.reset_parameters()
 
 
 class LazyConv1d(_LazyConvXdMixin, Conv1d):

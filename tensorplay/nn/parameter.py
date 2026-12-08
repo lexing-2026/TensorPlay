@@ -193,7 +193,7 @@ class Buffer(Tensor):
 class _MaterializedTensor(Tensor):
     pass
 
-class UninitializedBuffer(UninitializedTensorMixin, Tensor):
+class UninitializedBuffer(UninitializedTensorMixin, Buffer):
     r"""A buffer that is not initialized.
 
     Uninitialized Buffer is a a special case of :class:`tensorplay.Tensor`
