@@ -264,6 +264,16 @@ def rearrange(
     for group in right.composition:
         if group is _ELLIPSIS:
             right_groups.extend([name] for name in ellipsis_names)
+        elif _ELLIPSIS in group:
+            # A parenthesised ellipsis collects every axis it stands for into a
+            # single output group, so the axes end up flattened together.
+            expanded: list[Any] = []
+            for axis in group:
+                if axis == _ELLIPSIS:
+                    expanded.extend(ellipsis_names)
+                else:
+                    expanded.append(axis)
+            right_groups.append(expanded)
         else:
             right_groups.append(list(group))
     flat_output_axes = [axis for group in right_groups for axis in group]
