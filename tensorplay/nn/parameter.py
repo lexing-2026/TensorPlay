@@ -56,6 +56,39 @@ class Parameter(Tensor):
         )
 
 class UninitializedTensorMixin:
+    """Shared behaviour of uninitialized parameters and buffers.
+
+    The placeholder carries dtype and device information but no data.  Only
+    shape-free operations (dtype and device moves, ``materialize``) may run on
+    it; any operation that needs the element values raises instead of silently
+    working on the empty backing store.
+    """
+
+    # Marker consulted by the Python wrappers that would otherwise accept the
+    # zero-element backing tensor.
+    _is_uninitialized = True
+
+    def _reject_operation(self, *args, **kwargs):
+        raise ValueError(
+            "Attempted to use an uninitialized parameter or buffer. This error "
+            "happens when using a lazy module or manipulating "
+            f"{self.__class__.__name__} objects directly. Call forward with a "
+            "dummy batch to initialize the parameters before calling tensor "
+            "operations."
+        )
+
+    __add__ = __radd__ = _reject_operation
+    __sub__ = __rsub__ = _reject_operation
+    __mul__ = __rmul__ = _reject_operation
+    __matmul__ = __rmatmul__ = _reject_operation
+    __truediv__ = __rtruediv__ = _reject_operation
+    __floordiv__ = __rfloordiv__ = _reject_operation
+    __pow__ = __rpow__ = _reject_operation
+    __neg__ = _reject_operation
+
+    def clone(self, *args, **kwargs):
+        self._reject_operation()
+
     def materialize(self, shape, device=None, dtype=None):
         r"""Create a Parameter or Tensor with the same properties of the uninitialized one.
 
