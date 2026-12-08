@@ -9,6 +9,9 @@
 #include "backend/vulkan/api/Context.h"
 #include "backend/vulkan/api/QueryPool.h"
 
+#include <cstdint>
+#include <memory>
+
 namespace {
 
 using namespace tensorplay;
@@ -56,34 +59,29 @@ TEST_F(VulkanRuntimeTest, TensorIsVulkanProperty) {
 }
 
 TEST_F(VulkanRuntimeTest, TimestampQueryRoundtrip) {
-  if (!tensorplay::vulkan::api::context()->adapter_ptr()->has_timestamps()) {
+  auto* context = tensorplay::vulkan::api::context();
+  if (!context->adapter_ptr()->has_timestamps()) {
     GTEST_SKIP() << "Device does not report timestamp support";
   }
 
-  auto* context = tensorplay::vulkan::api::context();
-  const auto slot = context->write_timestamp();
-  EXPECT_NE(slot.first, VK_NULL_HANDLE);
+  constexpr uint64_t kUnset = ~uint64_t{0};
+  const uint32_t valid = context->timestamp_valid_bits();
+  const uint64_t mask = (valid >= 64u) ? kUnset : ((uint64_t{1} << valid) - 1u);
 
-  // Ensure the query is submitted and completed before reading back.
+  // A recorded timestamp resolves into the caller's sink once the recording
+  // submission completes; flush() runs the queue to idle and harvests it.
+  auto first = std::make_shared<uint64_t>(kUnset);
+  ASSERT_TRUE(context->write_timestamp(first));
   context->flush();
+  EXPECT_NE(*first, kUnset);
 
-  uint64_t ticks = 0;
-  const VkResult result = vkGetQueryPoolResults(
-      context->device(),
-      slot.first,
-      slot.second,
-      1u,
-      sizeof(ticks),
-      &ticks,
-      sizeof(ticks),
-      VK_QUERY_RESULT_64_BIT);
-  EXPECT_EQ(result, VK_SUCCESS);
-  // A completed query yields any 64-bit value; zero only when the pool was
-  // reset mid-flight, which the flush above prevents.
-  (void)ticks;
-
-  // Reset is legal once the device is idle; the next query reuses the slot.
-  EXPECT_NO_THROW(context->querypool().reset());
+  // The query pool recycles at flush, so the next timestamp reuses a slot and
+  // resolves into its own sink; the masked GPU clock is monotonic.
+  auto second = std::make_shared<uint64_t>(kUnset);
+  ASSERT_TRUE(context->write_timestamp(second));
+  context->flush();
+  EXPECT_NE(*second, kUnset);
+  EXPECT_GE(*second & mask, *first & mask);
 }
 
 } // namespace

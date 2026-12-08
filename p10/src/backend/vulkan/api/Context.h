@@ -13,6 +13,7 @@
 #include "Types.h"
 #include "Utils.h"
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -61,6 +62,20 @@ class Context final {
   DescriptorPool descriptor_pool_;
   FencePool fences_;
   QueryPool querypool_;
+  // Profiler timestamps awaiting harvest (see write_timestamp).  Each entry
+  // names the query slot handed out for one recorded timestamp and the shared
+  // destination its tick is written to once the carrying submission completes.
+  // Guarded by profile_mutex_.
+  struct ProfileQuery final {
+    VkQueryPool pool;
+    uint32_t index;
+    std::shared_ptr<uint64_t> ticks;
+  };
+  std::mutex profile_mutex_;
+  std::vector<ProfileQuery> pending_profile_queries_;
+  // Reads every pending timestamp back into its destination and recycles the
+  // query pool.  Only legal with the queue idle (see recycle_synced_state).
+  void harvest_profile_timestamps();
   // Command buffers submission
   std::mutex cmd_mutex_;
   CommandBuffer cmd_;
@@ -142,11 +157,21 @@ class Context final {
     return querypool_;
   }
 
-  // Records a GPU timestamp into the pending command buffer and returns the
-  // (query pool, index) slot to read back.  Slots stay owned by the caller
-  // until querypool().reset() is invoked explicitly; reads require a
-  // completed submission (flush()).
-  std::pair<VkQueryPool, uint32_t> write_timestamp();
+  // Valid low bits of a GPU timestamp on this context's queue family.  The
+  // value vkGetQueryPoolResults hands back is only meaningful in these bits on
+  // drivers that advertise fewer than 64.
+  inline uint32_t timestamp_valid_bits() const {
+    return queue_.timestamp_valid_bits;
+  }
+
+  // Records a GPU timestamp into the pending command buffer for the profiler.
+  // The tick value is written into `ticks` once the submission that carries
+  // the timestamp completes: flush() runs the queue to idle and harvests every
+  // outstanding timestamp, so the caller reads a plain tick count without ever
+  // touching the query pool.  `ticks` is a shared_ptr so the destination stays
+  // alive even if the caller releases its own reference before the GPU runs.
+  // Returns false when the device cannot timestamp.
+  bool write_timestamp(std::shared_ptr<uint64_t> ticks);
 
   // Memory Management
   void register_buffer_cleanup(

@@ -107,6 +107,10 @@ class Adapter final {
     uint32_t queue_index;
     VkQueueFlags capabilities;
     VkQueue handle;
+    // Valid low bits of a GPU timestamp written on this queue's family
+    // (VkQueueFamilyProperties::timestampValidBits); the profiler masks the
+    // tick value with this before measuring an interval.
+    uint32_t timestamp_valid_bits;
   };
 
  private:

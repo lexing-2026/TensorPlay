@@ -280,8 +280,11 @@ TENSORPLAY_API std::vector<MemEvent> mem_take();
 // calls are no-ops.  MPS builds implement the same symbols in ProfilerMps.mm
 // using host dispatch latency.
 //
-// The same pair times operations on the out-of-tree device (PrivateUse1)
-// through the DeviceTimerHooks its backend registers, in every build.
+// The same pair times operations on the out-of-tree device (PrivateUse1) and
+// on the in-tree Vulkan device through the DeviceTimerHooks each backend
+// registers, in every build.
+struct DeviceTimerHooks;
+
 struct TENSORPLAY_API GpuTimerPair {
     explicit GpuTimerPair(OpRecord& rec) : rec_(rec) {}
     // Inline guards: with no session running, an op pays one load here.
@@ -299,12 +302,13 @@ struct TENSORPLAY_API GpuTimerPair {
 
 private:
     // Backend implementations: ProfilerGpu.cpp (CUDA/HIP, and the CPU-build
-    // stubs) or ProfilerMps.mm.  Each hands PrivateUse1 devices to the
-    // *_device pair below first.
+    // stubs) or ProfilerMps.mm.  Each hands PrivateUse1 and Vulkan devices to
+    // the *_device pair below first.
     void arm_live(const Device& device);
     void close_live();
-    // PrivateUse1 timing through the registered hooks (ProfilerDevice.cpp).
-    // arm_device returns whether ``device`` is such a device.
+    // Out-of-tree (PrivateUse1) or Vulkan timing through the registered hooks
+    // (ProfilerDevice.cpp).  arm_device returns whether ``device`` is one of
+    // those devices and, when device timing is armed, records the start event.
     bool arm_device(const Device& device);
     void close_device();
 
@@ -315,21 +319,25 @@ private:
     int gpu_device_ = -1;
     uint64_t arm_ns_ = 0;
     bool armed_ = false;
-    // Start event from the PrivateUse1 hooks, and the device it was taken on.
+    // Start event from the device hooks, the device it was taken on, and the
+    // hook implementation that produced it (so the pair resolves through the
+    // same registry it was recorded on).
     void* device_start_ = nullptr;
     int device_index_ = -1;
+    const DeviceTimerHooks* device_hooks_ = nullptr;
     // The op's slot is pushed as the device activity collector's external
     // correlation id.
     bool device_pushed_ = false;
 };
 
-// ---- Out-of-tree device timing (PrivateUse1) ------------------------------
+// ---- Device timing (PrivateUse1 and Vulkan) -------------------------------
 // A backend times operations on its device by registering these hooks (from
 // its library initialization).  A session with device timing on records an
 // event on the device before and after every operation dispatched to it; at
 // stop the elapsed time between the two becomes the op's device time
-// (Event::gpu_ms).  Every hook must be safe to call from any thread and must
-// not throw.
+// (Event::gpu_ms).  The out-of-tree device and the in-tree Vulkan device each
+// register their own implementation.  Every hook must be safe to call from any
+// thread and must not throw.
 struct TENSORPLAY_API DeviceTimerHooks {
     // The device the calling thread works on (for an op whose device has no
     // index).
@@ -347,6 +355,13 @@ struct TENSORPLAY_API DeviceTimerHooks {
 // outlive every profiling session.
 TENSORPLAY_API void register_privateuse1_timer_hooks(const DeviceTimerHooks* hooks);
 TENSORPLAY_API const DeviceTimerHooks* privateuse1_timer_hooks();
+
+// The same registry slot for the in-tree Vulkan backend's timing hooks.  Kept
+// separate from the PrivateUse1 slot so advertising one device's timing does
+// not advertise the other's, and so a process that runs both resolves each
+// pair through the registry that recorded it.
+TENSORPLAY_API void register_vulkan_timer_hooks(const DeviceTimerHooks* hooks);
+TENSORPLAY_API const DeviceTimerHooks* vulkan_timer_hooks();
 
 // Kernel-level tracing of the out-of-tree device: the backend's activity
 // collector (its vendor's counterpart of the CUPTI collector) records the

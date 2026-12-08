@@ -30,6 +30,9 @@ class ProfilerActivity(str, Enum):
     CPU = "cpu"
     CUDA = "cuda"
     MPS = "mps"
+    # The in-tree Vulkan device; its per-op device time comes from the GPU
+    # timestamp pairs its backend records around each dispatch.
+    Vulkan = "vulkan"
     # The out-of-tree device (see tensorplay.utils.rename_privateuse1_backend).
     PrivateUse1 = "privateuse1"
 
@@ -44,6 +47,8 @@ def supported_activities():
             activities.add(ProfilerActivity.CUDA)
         if tp.mps.is_available():
             activities.add(ProfilerActivity.MPS)
+        if tp.is_vulkan_available():
+            activities.add(ProfilerActivity.Vulkan)
         if _C._profiler_device_timing_available():
             activities.add(ProfilerActivity.PrivateUse1)
     except Exception:
@@ -206,6 +211,10 @@ class profile:
             "mps" in activity_names
             or (use_device is not None and _activity_name(use_device) == "mps")
         )
+        vulkan_requested = (
+            "vulkan" in activity_names
+            or (use_device is not None and _activity_name(use_device) == "vulkan")
+        )
         device_requested = "privateuse1" in activity_names or (
             use_device is not None and _names_privateuse1(_activity_name(use_device))
         )
@@ -227,7 +236,11 @@ class profile:
             and (gpu_trace is None or bool(gpu_trace))
             and _device_trace_available()
         )
-        if gpu_timing is None and (mps_requested or (device_requested and not device_trace)):
+        # Vulkan has no kernel-level activity collector: its GPU durations come
+        # from the event-pair path, so a Vulkan request implies gpu_timing.
+        if gpu_timing is None and (
+            mps_requested or vulkan_requested or (device_requested and not device_trace)
+        ):
             gpu_timing = True
         self.gpu_timing = bool(gpu_timing)
         # The device a device-time column is titled with (None: inferred).
@@ -236,6 +249,8 @@ class profile:
             self._device_name = _C._get_privateuse1_backend_name()
         elif mps_requested:
             self._device_name = "mps"
+        elif vulkan_requested:
+            self._device_name = "vulkan"
         if gpu_trace is None:
             self.gpu_trace = (cuda_requested or mps_requested) and gpu_timing is None
         else:

@@ -210,8 +210,11 @@ VkDevice create_logical_device(
     VkQueue queue_handle = VK_NULL_HANDLE;
     VkQueueFlags flags =
         physical_device.queue_families.at(queue_idx.first).queueFlags;
+    const uint32_t timestamp_valid_bits =
+        physical_device.queue_families.at(queue_idx.first).timestampValidBits;
     vkGetDeviceQueue(handle, queue_idx.first, queue_idx.second, &queue_handle);
-    queues.push_back({queue_idx.first, queue_idx.second, flags, queue_handle});
+    queues.push_back({queue_idx.first, queue_idx.second, flags, queue_handle,
+                      timestamp_valid_bits});
     // Initial usage value
     queue_usage.push_back(0);
   }

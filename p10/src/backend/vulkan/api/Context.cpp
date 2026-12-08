@@ -41,6 +41,8 @@ Context::Context(size_t adapter_i, const ContextConfig& config)
       descriptor_pool_(device_, config_.descriptorPoolConfig),
       fences_(device_),
       querypool_(device_, config_.queryPoolConfig),
+      profile_mutex_{},
+      pending_profile_queries_{},
       // Command buffer submission
       cmd_mutex_{},
       cmd_(VK_NULL_HANDLE, 0u),
@@ -115,13 +117,52 @@ void Context::submit_cmd_to_gpu(VkFence fence_handle, const bool final_use) {
   recycle_pending_resources();
 }
 
-std::pair<VkQueryPool, uint32_t> Context::write_timestamp() {
+bool Context::write_timestamp(std::shared_ptr<uint64_t> ticks) {
+  if (adapter_p_ == nullptr || !adapter_p_->has_timestamps()) {
+    return false;
+  }
+  // Reserve the query slot under the command-buffer lock so the woken query
+  // and its pool slot are recorded into the same pending buffer, then hand the
+  // slot and its destination to the harvest list.  The profile list has its
+  // own lock; taking it inside the command-buffer lock keeps a concurrent
+  // flush from observing a slot before the timestamp command was recorded.
   std::lock_guard<std::mutex> cmd_lock(cmd_mutex_);
   set_cmd();
-
   auto slot = querypool_.get_new_query();
   cmd_.write_timestamp(slot.first, slot.second);
-  return slot;
+  {
+    std::lock_guard<std::mutex> profile_lock(profile_mutex_);
+    pending_profile_queries_.push_back({slot.first, slot.second, std::move(ticks)});
+  }
+  return true;
+}
+
+void Context::harvest_profile_timestamps() {
+  std::lock_guard<std::mutex> lock(profile_mutex_);
+  if (pending_profile_queries_.empty()) {
+    return;
+  }
+  // The caller reached here only with the queue idle, so every handed-out
+  // query belongs to a completed submission and its tick is readable now.
+  for (ProfileQuery& query : pending_profile_queries_) {
+    uint64_t tick = 0u;
+    const VkResult result = vkGetQueryPoolResults(
+        device_,
+        query.pool,
+        query.index,
+        1u,
+        sizeof(tick),
+        &tick,
+        sizeof(tick),
+        VK_QUERY_RESULT_64_BIT);
+    if (result == VK_SUCCESS && query.ticks) {
+      *query.ticks = tick;
+    }
+  }
+  pending_profile_queries_.clear();
+  // All slots are consumed, so the whole pool recycles for the next batch of
+  // timestamps instead of growing for the rest of the session.
+  querypool_.reset();
 }
 
 void Context::recycle_pending_resources() {
@@ -324,6 +365,10 @@ void Context::recycle_synced_state() {
       params_pool_.pop_back();
     }
   }
+
+  // The queue is idle, so every recorded GPU timestamp has resolved; hand the
+  // tick values back to their sinks and recycle the query pool.
+  harvest_profile_timestamps();
 }
 
 bool available() {

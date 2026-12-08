@@ -917,6 +917,7 @@ if(USE_VULKAN)
         src/backend/vulkan/api/ShaderRegistry.cpp
         src/backend/vulkan/api/Tensor.cpp
         src/backend/vulkan/VulkanRuntime.cpp
+        src/backend/vulkan/ProfilerVulkan.cpp
         src/backend/vulkan/impl/Common.cpp
         src/backend/vulkan/impl/Packing.cpp
         src/backend/vulkan/ops/Activation.cpp
