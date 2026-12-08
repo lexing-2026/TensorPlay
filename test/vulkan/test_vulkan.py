@@ -20521,5 +20521,98 @@ class TestVulkanChannelRegrouping(unittest.TestCase):
             tensorplay.nn.functional.channel_shuffle(payload, 4)
 
 
+class TestVulkanUnpooling(unittest.TestCase):
+    """Unpooling reverses a selection by index, not by geometry.
+
+    The forward pass places each pooled value at the position its index names
+    inside the output plane, and the backward pass reads the gradient back from
+    that same position.  Any positions inside the plane are valid, so the
+    operands here are generated directly rather than through a pooling pass.
+    """
+
+    @staticmethod
+    def _operands(rng, shape, out_shape):
+        pooled = rng.random(shape).astype(np.float32)
+        plane = out_shape[0] * out_shape[1]
+        in_image = shape[-2] * shape[-1]
+        planes = int(np.prod(shape[:-2])) if len(shape) > 2 else 1
+        # Distinct positions per plane keep the scatter order-independent, so
+        # the two backends can be compared without relying on write order.
+        picks = np.stack(
+            [rng.permutation(plane)[:in_image] for _ in range(planes)])
+        indices = picks.reshape(shape).astype(np.int64)
+        return pooled, indices, out_shape
+
+    def test_the_forward_scatters_values_into_the_named_positions(self):
+        rng = np.random.default_rng(41)
+        for shape, out_shape in (((2, 3, 4, 4), (8, 8)), ((3, 5, 3), (10, 6))):
+            pooled, indices, out_shape = self._operands(rng, shape, out_shape)
+            with self.subTest(shape=shape, out_shape=out_shape):
+                host = tensorplay.nn.functional.max_unpool2d(
+                    tensorplay.from_numpy(pooled.copy()),
+                    tensorplay.from_numpy(indices.copy()),
+                    2, output_size=out_shape)
+                device = tensorplay.nn.functional.max_unpool2d(
+                    tensorplay.from_numpy(pooled.copy()).to("vulkan"),
+                    tensorplay.from_numpy(indices.copy()).to("vulkan"),
+                    2, output_size=out_shape)
+                self.assertEqual(tuple(device.shape), tuple(host.shape))
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.cpu().numpy(),
+                    rtol=1e-6, atol=1e-7,
+                    err_msg="a value landed at a different position")
+
+    def test_half_precision_lands_on_the_same_positions(self):
+        rng = np.random.default_rng(43)
+        pooled, indices, out_shape = self._operands(
+            rng, (2, 3, 4, 4), (8, 8))
+        pooled = pooled.astype(np.float16)
+        host = tensorplay.nn.functional.max_unpool2d(
+            tensorplay.from_numpy(pooled.copy()),
+            tensorplay.from_numpy(indices.copy()), 2, output_size=out_shape)
+        device = tensorplay.nn.functional.max_unpool2d(
+            tensorplay.from_numpy(pooled.copy()).to("vulkan"),
+            tensorplay.from_numpy(indices.copy()).to("vulkan"),
+            2, output_size=out_shape)
+        self.assertEqual(device.dtype, tensorplay.float16)
+        np.testing.assert_allclose(
+            device.cpu().numpy().astype(np.float32),
+            host.cpu().numpy().astype(np.float32), rtol=1e-3, atol=1e-3,
+            err_msg="a half value landed at a different position")
+
+    def test_the_backward_gathers_the_named_gradients(self):
+        rng = np.random.default_rng(42)
+        pooled, indices, out_shape = self._operands(
+            rng, (2, 3, 4, 4), (8, 8))
+        grad = rng.standard_normal((2, 3, 8, 8)).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(pooled.copy()).requires_grad_(True)
+        host_out = tensorplay.nn.functional.max_unpool2d(
+            host_input, tensorplay.from_numpy(indices.copy()),
+            2, output_size=out_shape)
+        host_out.backward(tensorplay.from_numpy(grad.copy()))
+
+        device_input = tensorplay.from_numpy(pooled.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_out = tensorplay.nn.functional.max_unpool2d(
+            device_input, tensorplay.from_numpy(indices.copy()).to("vulkan"),
+            2, output_size=out_shape)
+        device_out.backward(tensorplay.from_numpy(grad.copy()).to("vulkan"))
+
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="the gradient was read from a different position")
+
+    def test_an_index_outside_the_plane_is_refused(self):
+        pooled = tensorplay.ones((2, 3, 4, 4), device="vulkan")
+        indices = np.zeros((2, 3, 4, 4), dtype=np.int64)
+        indices[0, 0, 0, 0] = 64
+        with self.assertRaises(RuntimeError):
+            tensorplay.nn.functional.max_unpool2d(
+                pooled, tensorplay.from_numpy(indices).to("vulkan"),
+                2, output_size=(8, 8))
+
+
 if __name__ == "__main__":
     unittest.main()
