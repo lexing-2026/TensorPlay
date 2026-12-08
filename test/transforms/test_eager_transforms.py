@@ -1,4 +1,4 @@
-"""Eager function transforms: gradients, Jacobians and functorch-style APIs.
+"""Eager function transforms: gradients and Jacobians through the public API.
 
 Analytic derivatives are written in NumPy.  Each test therefore checks the
 mathematical statement of the transform rather than comparing against a second

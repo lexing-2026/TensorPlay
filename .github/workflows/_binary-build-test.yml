@@ -174,7 +174,7 @@ on:
           {"name":"optim","test_files":"test/optim/test_optim.py test/optim/test_optim_algorithms.py test/optim/test_optim_stateless.py test/optim/test_optim_swa_utils.py test/optim/test_lr_scheduler.py"},
           {"name":"profiler","test_files":"test/profiler/test_profiler_native.py"},
           {"name":"package","test_files":"test/package/test_package_internals.py"},
-          {"name":"transforms","test_files":"test/functorch/test_vmap.py test/functorch/test_eager_transforms.py test/functorch/test_rearrange.py"},
+          {"name":"transforms","test_files":"test/transforms/test_vmap.py test/transforms/test_eager_transforms.py test/transforms/test_rearrange.py"},
           {"name":"numpy-compat","test_files":"test/numpy_compat/test_numpy_linalg.py test/numpy_compat/test_numpy_fft.py test/numpy_compat/test_numpy_indexing.py test/numpy_compat/test_numpy_shape.py test/numpy_compat/test_numpy_statistics.py test/numpy_compat/test_numpy_robustness.py"}]
         description: JSON array of test shard names and space-separated test files
       run_test_suite:
