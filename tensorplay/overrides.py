@@ -608,6 +608,30 @@ def is_tensor_method_or_property(func: Callable[..., Any]) -> bool:
     return getattr(func, "__name__", None) == "__get__"
 
 
+def _forward_function(
+    func: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any] | None,
+) -> Any:
+    """Call ``func`` with the arguments the dispatcher handed over.
+
+    The native layer reports a receiver under its schema name (``self``), while
+    the public Python wrapper may spell that parameter differently.  When that
+    name shows up in the keywords, aim at the native entry point directly so the
+    forward does not depend on the two spellings agreeing.
+    """
+    call_kwargs = {} if kwargs is None else kwargs
+    if "self" in call_kwargs:
+        native = getattr(
+            getattr(_tensorplay(), "_C", None),
+            getattr(func, "__name__", ""),
+            None,
+        )
+        if callable(native):
+            return native(*args, **call_kwargs)
+    return func(*args, **call_kwargs)
+
+
 class TensorPlayFunctionMode:
     """Context manager that handles function hooks for a dynamic scope."""
 
@@ -632,7 +656,7 @@ class TensorPlayFunctionMode:
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
         del types_
-        return func(*args, **(kwargs or {}))
+        return _forward_function(func, args, kwargs)
 
     @classmethod
     def push(cls, *args: Any, **kwargs: Any) -> "TensorPlayFunctionMode":
@@ -691,7 +715,7 @@ class BaseTensorPlayFunctionMode(TensorPlayFunctionMode):
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
         del types_
-        return func(*args, **(kwargs or {}))
+        return _forward_function(func, args, kwargs)
 
 
 @contextlib.contextmanager
