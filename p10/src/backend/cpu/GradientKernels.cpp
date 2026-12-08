@@ -44,7 +44,13 @@ int64_t grad_wrap_dim(int64_t dim, int64_t ndim) {
 #if defined(__x86_64__) || defined(__i386__)
 __attribute__((target("avx2,fma"), noinline))
 void gradient_uniform_walk_f32(const float* x, float* out, int64_t n, float h) {
-    if (n < 3) return;
+    if (n < 2) return;
+    if (n == 2) {
+        const float g = (x[1] - x[0]) / h;
+        out[0] = g;
+        out[1] = g;
+        return;
+    }
     out[0] = (x[1] - x[0]) / h;
     const float two_h = 2.0f * h;
     int64_t i = 1;
@@ -61,7 +67,13 @@ void gradient_uniform_walk_f32(const float* x, float* out, int64_t n, float h) {
 __attribute__((target("avx2,fma"), noinline))
 void gradient_uniform_walk_f64(const double* x, double* out, int64_t n,
                                double h) {
-    if (n < 3) return;
+    if (n < 2) return;
+    if (n == 2) {
+        const double g = (x[1] - x[0]) / h;
+        out[0] = g;
+        out[1] = g;
+        return;
+    }
     out[0] = (x[1] - x[0]) / h;
     const double two_h = 2.0 * h;
     int64_t i = 1;
@@ -96,7 +108,10 @@ Tensor gradient_uniform_axis(const Tensor& src, int64_t d, double hd,
     // slice-combine form below spends nine dispatches and several
     // temporaries on what one loop over the contiguous storage does.
 #if defined(__x86_64__) || defined(__i386__)
+    // The walk computes the first-order borders only and writes raw storage,
+    // so it serves a first-order call whose answer needs no recorded graph.
     if (src.dim() == 1 && src.is_contiguous()
+            && edge_order == 1 && !src.requires_grad()
             && (src.dtype() == DType::Float32 || src.dtype() == DType::Float64)) {
         Tensor out = Tensor::empty({n}, src.dtype(), src.device());
         if (src.dtype() == DType::Float32) {
