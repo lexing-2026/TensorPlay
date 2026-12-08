@@ -83,6 +83,27 @@ std::pair<double, double> logit_band(double e, DType dtype) {
 
 } // namespace
 
+// Gradient of a clamp: a lane inside the band keeps its incoming gradient and
+// a lane the clamp moved onto a bound contributes none, since the value it
+// would have had never reached the output.
+Tensor clamp_backward_kernel(
+    const Tensor& grad_output,
+    const Tensor& self,
+    const std::optional<Scalar>& min,
+    const std::optional<Scalar>& max) {
+  validate_float(grad_output, "clamp_backward");
+  Tensor kept = grad_output;
+  if (min.has_value()) {
+    kept = where_scalar_other_kernel(
+        ge_scalar_kernel(self, *min), kept, Scalar(0.0));
+  }
+  if (max.has_value()) {
+    kept = where_scalar_other_kernel(
+        le_scalar_kernel(self, *max), kept, Scalar(0.0));
+  }
+  return kept;
+}
+
 // Gradient of thresholding: grad * (self > threshold).
 Tensor threshold_backward_kernel(
     const Tensor& grad_output,
@@ -489,6 +510,8 @@ Tensor softplus_backward_kernel(
 } // namespace tensorplay
 
 TENSORPLAY_LIBRARY_IMPL(Vulkan, AutogradKernels) {
+  m.impl("clamp_backward",
+         &tensorplay::vulkan::ops::clamp_backward_kernel);
   m.impl("threshold_backward",
          &tensorplay::vulkan::ops::threshold_backward_kernel);
   m.impl("sigmoid_backward",

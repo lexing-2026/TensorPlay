@@ -20985,5 +20985,165 @@ class TestVulkanCounts(unittest.TestCase):
         np.testing.assert_array_equal(device.cpu().numpy(), expected)
 
 
+class TestVulkanSelectScatter(unittest.TestCase):
+    """Replacing one position along an axis keeps every other position.
+
+    The replacement carries one rank less than the payload, since the
+    selection drops the axis the index names, and both the replacement and the
+    payload collect the gradient their own positions earn.
+    """
+
+    def test_every_axis_lands_the_same_position(self):
+        rng = np.random.default_rng(51)
+        payload = rng.standard_normal((2, 3, 4)).astype(np.float32)
+        for dim in (0, 1, -1):
+            with self.subTest(dim=dim):
+                axis = dim if dim >= 0 else payload.ndim + dim
+                extent = payload.shape[axis]
+                replacement = rng.standard_normal(
+                    payload.shape[:axis] + payload.shape[axis + 1:]
+                ).astype(np.float32)
+                host = tensorplay.select_scatter(
+                    tensorplay.from_numpy(payload.copy()),
+                    tensorplay.from_numpy(replacement.copy()), dim,
+                    extent - 1)
+                device = tensorplay.select_scatter(
+                    tensorplay.from_numpy(payload.copy()).to("vulkan"),
+                    tensorplay.from_numpy(replacement.copy()).to("vulkan"),
+                    dim, extent - 1)
+                np.testing.assert_array_equal(
+                    device.cpu().numpy(), host.numpy(),
+                    err_msg="a position changed that the index does not name")
+
+    def test_both_sides_collect_their_own_gradient(self):
+        rng = np.random.default_rng(52)
+        payload = rng.standard_normal((3, 4)).astype(np.float32)
+        replacement = rng.standard_normal((4,)).astype(np.float32)
+
+        host_self = tensorplay.from_numpy(payload.copy()).requires_grad_(True)
+        host_src = tensorplay.from_numpy(replacement.copy()).requires_grad_(True)
+        tensorplay.select_scatter(host_self, host_src, 0, 1).sum().backward()
+
+        device_self = tensorplay.from_numpy(payload.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_src = tensorplay.from_numpy(replacement.copy()).to(
+            "vulkan").requires_grad_(True)
+        tensorplay.select_scatter(device_self, device_src, 0, 1).sum().backward()
+
+        np.testing.assert_array_equal(
+            device_self.grad.cpu().numpy(), host_self.grad.numpy())
+        np.testing.assert_array_equal(
+            device_src.grad.cpu().numpy(), host_src.grad.numpy())
+
+    def test_an_index_outside_the_axis_is_refused(self):
+        payload = tensorplay.ones((2, 3), device="vulkan")
+        replacement = tensorplay.ones((3,), device="vulkan")
+        with self.assertRaises(RuntimeError):
+            tensorplay.select_scatter(payload, replacement, 0, 2)
+
+
+class TestVulkanClampGradient(unittest.TestCase):
+    """A clamped lane inside its band keeps the gradient it arrived with.
+
+    The clamp moves only the lanes outside the band, so the value they would
+    have had never reached the output and none of the incoming gradient belongs
+    to them.
+    """
+
+    def test_the_band_decides_where_the_gradient_flows(self):
+        rng = np.random.default_rng(53)
+        payload = rng.uniform(-2.0, 2.0, (4, 5)).astype(np.float32)
+        cases = ((None, None), (0.0, None), (None, 0.5), (-0.5, 0.5),
+                 (-3.0, 3.0))
+        for lower, upper in cases:
+            with self.subTest(lower=lower, upper=upper):
+                host_input = tensorplay.from_numpy(payload.copy()).requires_grad_(
+                    True)
+                tensorplay.clamp(host_input, min=lower, max=upper).sum().backward()
+                device_input = tensorplay.from_numpy(payload.copy()).to(
+                    "vulkan").requires_grad_(True)
+                tensorplay.clamp(
+                    device_input, min=lower, max=upper).sum().backward()
+                np.testing.assert_array_equal(
+                    device_input.grad.cpu().numpy(),
+                    host_input.grad.numpy())
+
+
+class TestVulkanGridSample(unittest.TestCase):
+    """Sampling a grid follows the host for every interpolation and padding.
+
+    Bilinear reads the four corners around the source coordinate, the nearest
+    mode rounds it and reads one pixel, and bicubic blends the four-by-four
+    neighborhood, adjusting each tap on the border or reflection padding.  The
+    host and the device must agree on the values and on the gradient the input
+    and the grid collect.
+    """
+
+    def _operands(self, rng):
+        image = rng.standard_normal((2, 3, 7, 9)).astype(np.float32)
+        grid = rng.uniform(-1.3, 1.3, (2, 5, 6, 2)).astype(np.float32)
+        return image, grid
+
+    def test_every_mode_and_padding_answers_the_host(self):
+        rng = np.random.default_rng(54)
+        image, grid = self._operands(rng)
+        nnF = tensorplay.nn.functional
+        for mode in ("bilinear", "nearest", "bicubic"):
+            for padding in ("zeros", "border", "reflection"):
+                for align in (False, True):
+                    with self.subTest(mode=mode, padding=padding,
+                                      align=align):
+                        host = nnF.grid_sample(
+                            tensorplay.from_numpy(image.copy()),
+                            tensorplay.from_numpy(grid.copy()), mode=mode,
+                            padding_mode=padding, align_corners=align)
+                        device = nnF.grid_sample(
+                            tensorplay.from_numpy(image.copy()).to("vulkan"),
+                            tensorplay.from_numpy(grid.copy()).to("vulkan"),
+                            mode=mode, padding_mode=padding,
+                            align_corners=align)
+                        self.assertEqual(tuple(device.shape), (2, 3, 5, 6))
+                        np.testing.assert_allclose(
+                            device.cpu().numpy(), host.numpy(),
+                            rtol=1e-5, atol=1e-6,
+                            err_msg="a sampled value came from elsewhere")
+
+    def test_the_gradient_reaches_both_operands(self):
+        rng = np.random.default_rng(55)
+        image, grid = self._operands(rng)
+        nnF = tensorplay.nn.functional
+        cases = (("bilinear", "zeros"), ("bilinear", "reflection"),
+                 ("nearest", "border"), ("nearest", "zeros"),
+                 ("bicubic", "zeros"), ("bicubic", "reflection"))
+        for mode, padding in cases:
+            with self.subTest(mode=mode, padding=padding):
+                host_image = tensorplay.from_numpy(
+                    image.copy()).requires_grad_(True)
+                host_grid = tensorplay.from_numpy(
+                    grid.copy()).requires_grad_(True)
+                host_out = nnF.grid_sample(
+                    host_image, host_grid, mode=mode, padding_mode=padding)
+                host_out.backward(tensorplay.ones(host_out.shape))
+
+                device_image = tensorplay.from_numpy(image.copy()).to(
+                    "vulkan").requires_grad_(True)
+                device_grid = tensorplay.from_numpy(grid.copy()).to(
+                    "vulkan").requires_grad_(True)
+                device_out = nnF.grid_sample(
+                    device_image, device_grid, mode=mode,
+                    padding_mode=padding)
+                device_out.backward(
+                    tensorplay.ones(device_out.shape, device="vulkan"))
+
+                np.testing.assert_allclose(
+                    device_image.grad.cpu().numpy(),
+                    host_image.grad.numpy(), rtol=1e-4, atol=1e-5,
+                    err_msg="the input gradient was placed elsewhere")
+                np.testing.assert_allclose(
+                    device_grid.grad.cpu().numpy(), host_grid.grad.numpy(),
+                    rtol=1e-4, atol=1e-5,
+                    err_msg="the grid gradient was measured differently")
+
+
 if __name__ == "__main__":
     unittest.main()

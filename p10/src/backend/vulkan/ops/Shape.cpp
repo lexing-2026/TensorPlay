@@ -1219,6 +1219,41 @@ Tensor narrow_kernel(const Tensor& self, int64_t dim, int64_t start,
   return slice_kernel(self, dim, start, start + length, 1);
 }
 
+Tensor slice_scatter_kernel(
+    const Tensor& self,
+    const Tensor& src,
+    int64_t dim,
+    std::optional<int64_t> start,
+    std::optional<int64_t> end,
+    int64_t step);
+
+// Replacing one position along an axis is a one-element slice write: the
+// window opens and closes on the same position, so the rest of the payload is
+// carried over unchanged.
+Tensor select_scatter_kernel(
+    const Tensor& self,
+    const Tensor& src,
+    int64_t dim,
+    int64_t index) {
+  const int64_t ndim = self.dim();
+  TP_CHECK(ndim >= 1, "Vulkan select_scatter: the payload has no axis");
+  const int64_t wrapped = dim < 0 ? dim + ndim : dim;
+  TP_CHECK(
+      wrapped >= 0 && wrapped < ndim,
+      "Vulkan select_scatter: dimension out of range");
+  const int64_t length = self.size(wrapped);
+  const int64_t at = index < 0 ? index + length : index;
+  TP_CHECK(
+      at >= 0 && at < length,
+      "Vulkan select_scatter: index out of range for an axis of ", length);
+  // The replacement carries the axis the selection drops, so it takes that
+  // axis back before it lands in the window.
+  const Tensor drawn = unsqueeze_kernel(src, wrapped);
+  return slice_scatter_kernel(
+      self, drawn, wrapped, std::optional<int64_t>(at),
+      std::optional<int64_t>(at + 1), 1);
+}
+
 // Writing a block back into a payload is the slice read backwards: the same
 // bounds decide where the block belongs, and everything the block does not
 // cover keeps the value it was read with.  A step of one therefore splices the
@@ -1585,6 +1620,7 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, ShapeKernels) {
   m.impl("slice.Tensor", &tensorplay::vulkan::ops::slice_kernel);
   m.impl("narrow", &tensorplay::vulkan::ops::narrow_kernel);
   m.impl("slice_scatter", &tensorplay::vulkan::ops::slice_scatter_kernel);
+  m.impl("select_scatter", &tensorplay::vulkan::ops::select_scatter_kernel);
   m.impl("triu", &tensorplay::vulkan::ops::triu_kernel);
   m.impl("tril", &tensorplay::vulkan::ops::tril_kernel);
   m.impl("triu_", &tensorplay::vulkan::ops::triu_inplace_kernel);

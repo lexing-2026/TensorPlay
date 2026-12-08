@@ -3074,7 +3074,7 @@ def _grid_sample_gather(input, xs, ys, in_bounds):
     gid = bidx + cidx + pos.unsqueeze(1)                   # (N, C, Ho, Wo)
     # NB: use reshape, not view - our current view() binding does not record
     # autograd, silently detaching the graph (reshape does).
-    vals = tensorplay.embedding(input.contiguous().reshape(-1), gid.reshape(-1)).reshape(
+    vals = tensorplay.embedding(input.contiguous().reshape(-1, 1), gid.reshape(-1)).reshape(
         [N, C, xs.shape[-2], xs.shape[-1]])
     if in_bounds is not None:
         # expand (not broadcast): our engine lacks the sum-to-shape reduction
@@ -3206,12 +3206,20 @@ def grid_sample(
     mode_enum = GRID_SAMPLE_INTERPOLATION_MODES.index(mode)
     pad_enum = GRID_SAMPLE_PADDING_MODES.index(padding_mode)
 
+    # The native kernels serve the host and CUDA backends; elsewhere the same
+    # walk is assembled from gathers, which keeps the whole pipeline on the
+    # device that owns the operands.
+    native = input.device.type in ("cpu", "cuda", "meta")
     if input.dim() == 4:
-        return _C.grid_sampler_2d(input, grid, mode_enum, pad_enum, align_corners)
+        if native:
+            return _C.grid_sampler_2d(input, grid, mode_enum, pad_enum, align_corners)
+        return _grid_sampler_2d(input, grid, mode_enum, pad_enum, align_corners)
     if input.dim() == 5:
         if mode_enum == 2:
             raise ValueError("nn.functional.grid_sample(): bicubic only supports 4D input")
-        return _C.grid_sampler_3d(input, grid, mode_enum, pad_enum, align_corners)
+        if native:
+            return _C.grid_sampler_3d(input, grid, mode_enum, pad_enum, align_corners)
+        return _grid_sampler_3d(input, grid, mode_enum, pad_enum, align_corners)
     raise ValueError(f"nn.functional.grid_sample(): expected 4D or 5D input, got {input.dim()}D")
 
 
@@ -3240,7 +3248,7 @@ def _grid_sampler_3d(input, grid, interpolation_mode, padding_mode, align_corner
         bidx = tensorplay.arange(N, dtype=i64, device=dev).view([N, 1, 1, 1, 1]) * (C * D_in * H_in * W_in)
         cidx = tensorplay.arange(C, dtype=i64, device=dev).view([1, C, 1, 1, 1]) * (D_in * H_in * W_in)
         gid = bidx + cidx + pos.unsqueeze(1)
-        vals = tensorplay.embedding(input.contiguous().reshape(-1), gid.reshape(-1)).reshape(
+        vals = tensorplay.embedding(input.contiguous().reshape(-1, 1), gid.reshape(-1)).reshape(
             [N, C, D_out, H_out, W_out])
         if ib is not None:
             vals = vals * ib.unsqueeze(1).expand([N, C, D_out, H_out, W_out]).to(vals.dtype)

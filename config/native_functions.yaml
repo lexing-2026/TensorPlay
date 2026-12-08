@@ -1772,6 +1772,7 @@
   variants: function
   dispatch:
     CPU: clamp_backward_kernel
+    Vulkan: clamp_backward_kernel
 
 - func: cos(Tensor self) -> Tensor
   device_check: NoCheck
@@ -4001,6 +4002,7 @@
   dispatch:
     CPU: select_scatter_cpu
     CUDA: select_scatter_cuda
+    Vulkan: select_scatter_kernel
   tags: core
 
 - func: slice_scatter(Tensor self, Tensor src, int dim=0, SymInt? start=None, SymInt? end=None, SymInt step=1) -> Tensor
