@@ -3,6 +3,7 @@ r"""Utilities for packed (variable-length) sequences.
 ``_pad_packed_sequence`` and ``pad_sequence`` helpers for sequence packing.
 """
 
+from collections.abc import Iterable
 from typing import Any, Callable, NamedTuple, Optional, TypeVar
 
 import tensorplay as tp
@@ -341,35 +342,46 @@ def _pad_packed_sequence(
             )
         max_seq_length = total_length
 
-    output_size = [max_seq_length, max_batch_size, *list(data.shape)[1:]]
-    output = tp.full(output_size, padding_value, dtype=data.dtype, device=data.device)
+    trailing_dims = list(data.shape)[1:]
 
     # lengths are filled from the tail (the batch is sorted by decreasing
     # length, so the sequences that finish first occupy the last positions).
     lengths_list = [0] * max_batch_size
-    write_idx = max_batch_size - 1
-    data_offset = 0
     prev_batch_size = max_batch_size
-    prev_i = 0
     for i in range(max_real_seq_length + 1):
         batch_size = batch_sizes_list[i] if i != max_real_seq_length else 0
-        if batch_size != prev_batch_size:
-            l = prev_batch_size * (i - prev_i)
-            # The lines below are equivalent to this:
-            # output[prev_i:i, :prev_batch_size] = tmp.view(i - prev_i, prev_batch_size, *input.shape[2:])
-            tmp = data.slice(0, data_offset, data_offset + l)
-            tmp_view_size = [i - prev_i, prev_batch_size, *list(data.shape)[1:]]
-            output.slice(0, prev_i, i).slice(1, 0, prev_batch_size).copy_(
-                tmp.reshape(tmp_view_size)
-            )
-            data_offset += l
-            prev_i = i
-        dec = prev_batch_size - batch_size
-        if dec > 0:
-            for _ in range(dec):
-                lengths_list[write_idx] = i
-                write_idx -= 1
+        if batch_size < prev_batch_size:
+            for j in range(batch_size, prev_batch_size):
+                lengths_list[j] = i
         prev_batch_size = batch_size
+
+    # Assemble one time step at a time with cat/stack, so gradients can reach
+    # the packed rows (an in-place copy into a padded buffer would not).
+    rows = []
+    data_offset = 0
+    for i in range(max_seq_length):
+        if i < max_real_seq_length:
+            batch_size = batch_sizes_list[i]
+            block = data.slice(0, data_offset, data_offset + batch_size)
+            data_offset += batch_size
+            if batch_size < max_batch_size:
+                padding = tp.full(
+                    [max_batch_size - batch_size, *trailing_dims],
+                    padding_value,
+                    dtype=data.dtype,
+                    device=data.device,
+                )
+                block = tp.cat([block, padding], 0)
+        else:
+            block = tp.full(
+                [max_batch_size, *trailing_dims],
+                padding_value,
+                dtype=data.dtype,
+                device=data.device,
+            )
+        rows.append(block)
+
+    output = tp.stack(rows, 0)
 
     if batch_first:
         output = output.transpose(0, 1)
@@ -554,6 +566,11 @@ def pad_sequence(
         Tensor of size ``T x B x *`` if :attr:`batch_first` is ``False``.
         Tensor of size ``B x T x *`` otherwise
     """
+    if not isinstance(sequences, Iterable):
+        raise RuntimeError(
+            "pad_sequence: Expected iterable for input sequences, but got arg of type: "
+            f"{type(sequences)}"
+        )
     sequences = tuple(sequences)
     if padding_side not in ("left", "right"):
         raise RuntimeError(
@@ -568,23 +585,26 @@ def pad_sequence(
     trailing_dims = list(sequences[0].shape)[1:]
     max_len = max(seq.size(0) for seq in sequences)
 
-    if batch_first:
-        out_dims = [len(sequences), max_len]
-    else:
-        out_dims = [max_len, len(sequences)]
-    out_dims.extend(trailing_dims)
-
-    out = tp.full(
-        out_dims, padding_value, dtype=sequences[0].dtype, device=sequences[0].device
-    )
-    for i, seq in enumerate(sequences):
+    # Pad each sequence on its own, then stack, so the result stays connected
+    # to the inputs' autograd graph (an in-place fill would not be).
+    padded = []
+    for seq in sequences:
         length_i = seq.size(0)
-        start = max_len - length_i if padding_side == "left" else 0
-        if batch_first:
-            out.select(0, i).slice(0, start, start + length_i).copy_(seq)
+        pad_len = max_len - length_i
+        if pad_len == 0:
+            padded.append(seq)
+            continue
+        padding = tp.full(
+            [pad_len, *trailing_dims],
+            padding_value,
+            dtype=seq.dtype,
+            device=seq.device,
+        )
+        if padding_side == "left":
+            padded.append(tp.cat([padding, seq], 0))
         else:
-            out.slice(0, start, start + length_i).select(1, i).copy_(seq)
-    return out
+            padded.append(tp.cat([seq, padding], 0))
+    return tp.stack(padded, 0 if batch_first else 1)
 
 
 def unpad_sequence(
