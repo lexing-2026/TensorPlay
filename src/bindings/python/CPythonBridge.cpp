@@ -1352,6 +1352,14 @@ Scalar as_scalar(PyObject* obj, const char* op, int idx) {
         return Scalar(std::complex<double>(PyComplex_RealAsDouble(obj),
                                            PyComplex_ImagAsDouble(obj)));
     }
+    // A zero-dimensional tensor is a scalar value in disguise; a tensor with
+    // payload is not, and is refused the same way as any other non-number.
+    if (is_tensor_object(obj)) {
+        const Tensor& value =
+            py::cast<const Tensor&>(py::reinterpret_borrow<py::object>(obj));
+        if (value.dim() != 0) cast_error(obj, "a Scalar");
+        return value.item();
+    }
     switch (numpy_scalar_kind(obj)) {
         case NumpyScalarKind::Bool: {
             int t = PyObject_IsTrue(obj);
