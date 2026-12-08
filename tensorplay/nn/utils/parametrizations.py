@@ -8,7 +8,7 @@ parametrization map.
 
 Available constraints:
 
-- :func:`orthogonal_`: matrices with orthonormal rows or columns.
+- :func:`orthogonal`: matrices with orthonormal rows or columns.
 - :func:`weight_norm`: weights split into a magnitude and a direction.
 - :func:`spectral_norm`: weights rescaled by their largest singular value.
 
@@ -26,7 +26,7 @@ from tensorplay.nn.modules import Module
 from tensorplay.nn.utils import parametrize
 
 
-__all__ = ["orthogonal_", "spectral_norm", "weight_norm"]
+__all__ = ["orthogonal", "spectral_norm", "weight_norm"]
 
 
 def _is_orthogonal(Q, eps=None):
@@ -194,7 +194,7 @@ class _Orthogonal(Module):
             return neg_Id
 
 
-def orthogonal_(
+def orthogonal(
     module: Module,
     name: str = "weight",
     orthogonal_map: str | None = None,
@@ -269,7 +269,7 @@ def orthogonal_(
 
     Example::
 
-        >>> orth_linear = orthogonal_(nn.Linear(20, 40))
+        >>> orth_linear = orthogonal(nn.Linear(20, 40))
         >>> Q = orth_linear.weight
         >>> tensorplay.dist(Q.T @ Q, tensorplay.eye(20))
         tensor(4.9332e-07)
@@ -304,6 +304,10 @@ def orthogonal_(
     orth = _Orthogonal(weight, orth_enum, use_trivialization=use_trivialization)
     parametrize.register_parametrization(module, name, orth, unsafe=True)
     return module
+
+
+# Early releases exposed the constraint under a trailing-underscore name.
+orthogonal_ = orthogonal
 
 
 class _WeightNorm(Module):
