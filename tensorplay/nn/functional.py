@@ -1435,21 +1435,7 @@ def multi_head_attention_forward(
         target_type=query.dtype,
     )
 
-    if is_causal and attn_mask is None and need_weights:
-        causal_rows = tensorplay.arange(
-            tgt_len, dtype=DType.int64, device=query.device).view(tgt_len, 1)
-        causal_columns = tensorplay.arange(
-            src_len, dtype=DType.int64, device=query.device).view(1, src_len)
-        causal_fill = tensorplay.full(
-            [tgt_len, src_len], float("-inf"), dtype=query.dtype,
-            device=query.device)
-        causal_mask = causal_rows < causal_columns
-        attn_mask = tensorplay.where(
-            causal_mask, causal_fill,
-            tensorplay.zeros([tgt_len, src_len], dtype=query.dtype,
-                             device=query.device))
-        is_causal = False
-    elif is_causal and attn_mask is None:
+    if is_causal and attn_mask is None:
         raise RuntimeError(
             "Need attn_mask if specifying the is_causal hint. "
             "You may use the Transformer module method "
