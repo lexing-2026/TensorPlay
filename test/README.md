@@ -56,8 +56,8 @@ a flat directory and run unchanged.
 | tensor creation and placement | `test_tensor_creation_ops.py`, `test_from_file.py`, `test_meta_device.py`, `test_tensor_device.py`, `test_tensor_to_memory_format.py` |
 | dtype and promotion | `test_type_promotion.py`, `test_dtype.py`, `test_reduced_width_formula_native.py`, `test_sym_scalar_native.py` |
 | binary arithmetic | `test_binary_arithmetic.py`, `test_arith_alias_native.py`, `test_inplace_binary_native.py`, `test_pointwise.py` |
-| reductions | `test_reduction.py`, `test_nan_reductions.py`, `test_statistical.py`, `test_cov_corrcoef_native.py` |
-| indexing and views | `test_indexing_ops.py`, `test_view_ops.py`, `test_view_rebase.py`, `test_masked.py`, `test_nested.py` |
+| reductions | `test_reductions.py`, `test_nan_reductions.py`, `test_statistical.py`, `test_cov_corrcoef_native.py` |
+| indexing and views | `test_indexing.py`, `test_view_ops.py`, `test_view_rebase.py`, `test_masked.py`, `test_nested.py` |
 | ordering and selection | `test_sort_semantics.py`, `test_sort_native.py`, `test_topk_semantics.py`, `test_topk_native.py`, `test_kthvalue_native.py`, `test_median_native.py`, `test_mode_native.py`, `test_searchsorted_bucketize.py` |
 | unique and bucketization | `test_unique_native.py`, `test_unique_dim.py`, `test_searchsorted_bucketize.py` |
 | scatter and segment | `test_scatter_reduce_semantics.py`, `test_scatter_reduce_native.py`, `test_segment_reduce.py` |
@@ -69,7 +69,7 @@ a flat directory and run unchanged.
 | convolution and pooling | `test_grid_sampler.py`, `test_max_unpool.py`, `test_fractional_max_pool.py` |
 | activation and thresholding | `test_shrink.py`, `test_relu_inplace.py`, `test_sgn.py` |
 | operator coverage sweeps | `test_op_coverage.py`, `test_ops.py`, `test_native_ops.py`, `test_native_composite_ops.py`, `test_native_source_ops.py`, `test_prev_kernel_less_ops.py`, `test_dead_end_bridge_kernels.py`, `test_kernel_contract_fixes.py` |
-| Python and dispatch surface | `test_python_tensor.py`, `test_python_dispatch.py`, `test_python_package.py`, `test_public_surface.py`, `test_tensor_methods.py`, `test_schema_check_mode.py`, `test_functionalize.py` |
+| Python and dispatch surface | `test_python_tensor.py`, `test_python_dispatch.py`, `test_python_package.py`, `test_public_surface.py`, `test_tensor_methods.py`, `test_schema_check_mode.py`, `test_functionalization.py` |
 | infrastructure self-checks | `test_testing_infra.py`, `test_module_contracts.py`, `test_optimizer_contracts.py` |
 
 Files ending in `_native.py` exercise a native kernel directly (values,
