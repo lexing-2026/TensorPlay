@@ -9,6 +9,12 @@ def dense_from_coo(t):
     return t.to_dense() if hasattr(t, "to_dense") else tp.to_dense(t)
 
 
+def make_coo():
+    indices = tp.tensor([[0, 1], [2, 0]], dtype=tp.int64)
+    values = tp.tensor([1.0, 2.0])
+    return sparse.sparse_coo_tensor(indices, values, (3, 4))
+
+
 class TestSparseCOO(unittest.TestCase):
     def test_construct_and_inference(self):
         indices = tp.tensor([[0, 1, 2], [3, 1, 0]], dtype=tp.int64)
@@ -285,3 +291,166 @@ class TestSpdiags(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSparseMetadata(unittest.TestCase):
+    def test_indices_and_values_shapes(self):
+        s = make_coo()
+        self.assertEqual(tuple(s.indices().shape), (2, 2))
+        self.assertEqual(tuple(s.values().shape), (2,))
+        self.assertEqual(s.indices().dtype, tp.int64)
+        self.assertEqual(s.values().dtype, tp.float32)
+
+    def test_sparse_and_dense_dimensions(self):
+        s = make_coo()
+        self.assertEqual(s.sparse_dim(), 2)
+        self.assertEqual(s.dense_dim(), 0)
+
+    def test_clone_keeps_layout_and_values(self):
+        s = make_coo()
+        clone = s.clone()
+        self.assertTrue(clone.is_sparse)
+        self.assertTrue(tp.equal(clone.values(), s.values()))
+        self.assertTrue(tp.allclose(clone.to_dense(), s.to_dense()))
+
+    def test_to_cast_keeps_layout(self):
+        s = make_coo()
+        cast = s.to(tp.float64)
+        self.assertEqual(cast.dtype, tp.float64)
+        self.assertTrue(cast.is_sparse)
+        self.assertTrue(tp.allclose(cast.to_dense(), s.to_dense().to(tp.float64)))
+
+    def test_empty_coo_round_trip(self):
+        s = sparse.sparse_coo_tensor(
+            tp.empty(2, 0, dtype=tp.int64), tp.empty(0), (2, 2)
+        )
+        self.assertEqual(s._nnz(), 0)
+        self.assertTrue(tp.equal(s.to_dense(), tp.zeros(2, 2)))
+
+
+class TestSparseCoalesceDetails(unittest.TestCase):
+    def test_coalesce_sorts_coordinates(self):
+        s = sparse.sparse_coo_tensor(
+            tp.tensor([[1, 0], [2, 0]], dtype=tp.int64),
+            tp.tensor([3.0, 1.0]),
+            (3, 4),
+        )
+        self.assertFalse(s.is_coalesced())
+        coalesced = s.coalesce()
+        self.assertTrue(coalesced.is_coalesced())
+        self.assertEqual(coalesced.indices().tolist(), [[0, 1], [0, 2]])
+        self.assertEqual(coalesced.values().tolist(), [1.0, 3.0])
+
+    def test_coalesce_is_idempotent(self):
+        coalesced = make_coo().coalesce()
+        again = coalesced.coalesce()
+        self.assertTrue(again.is_coalesced())
+        self.assertTrue(tp.equal(again.values(), coalesced.values()))
+
+
+class TestSparseLayouts(unittest.TestCase):
+    def test_csr_round_trip(self):
+        s = make_coo()
+        csr = s.to_sparse_csr()
+        self.assertTrue(csr.is_sparse_csr())
+        self.assertEqual(tuple(csr.shape), (3, 4))
+        self.assertTrue(tp.allclose(csr.to_dense(), s.to_dense()))
+        self.assertTrue(tp.allclose(csr.to_sparse().to_dense(), s.to_dense()))
+
+    def test_csr_crow_and_col_indices(self):
+        dense = tp.tensor([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
+        csr = dense.to_sparse_csr()
+        self.assertEqual(csr.crow_indices().tolist(), [0, 1, 2])
+        self.assertEqual(csr.col_indices().tolist(), [0, 1])
+        self.assertEqual(csr.values().tolist(), [1.0, 2.0])
+
+    def test_csc_round_trip(self):
+        dense = tp.tensor([[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]])
+        csc = dense.to_sparse_csc()
+        self.assertTrue(csc.is_sparse_csc())
+        self.assertTrue(tp.allclose(csc.to_dense(), dense))
+
+    def test_block_layouts_round_trip(self):
+        dense = tp.arange(64, dtype=tp.float32).reshape(8, 8)
+        self.assertTrue(tp.allclose(
+            dense.to_sparse_bsr((2, 2)).to_dense(), dense))
+        self.assertTrue(tp.allclose(
+            dense.to_sparse_bsc((2, 2)).to_dense(), dense))
+
+    def test_block_layout_requires_divisible_sizes(self):
+        with self.assertRaises(RuntimeError):
+            tp.ones(8, 8).to_sparse_bsr((3, 3))
+
+
+class TestSparseArithmeticDetails(unittest.TestCase):
+    def test_sparse_mm_with_dense(self):
+        s = make_coo()
+        dense = tp.ones(4, 2)
+        got = sparse.mm(s, dense)
+        expected = tp.tensor(s.to_dense().numpy() @ dense.numpy())
+        self.assertTrue(tp.allclose(got.to_dense(), expected))
+
+    def test_sparse_mm_requires_a_sparse_first_operand(self):
+        with self.assertRaises(RuntimeError):
+            sparse.mm(tp.ones(2, 3), make_coo())
+
+    def test_scalar_multiply(self):
+        s = make_coo()
+        scaled = s * 2.0
+        self.assertTrue(scaled.is_sparse)
+        self.assertTrue(tp.allclose(scaled.to_dense(), s.to_dense() * 2.0))
+
+    def test_sparse_add_matches_dense_add(self):
+        a = make_coo()
+        b = sparse.sparse_coo_tensor(
+            tp.tensor([[1, 2], [1, 3]], dtype=tp.int64),
+            tp.tensor([5.0, 6.0]),
+            (3, 4),
+        )
+        got = sparse.add(a, b).to_dense()
+        self.assertTrue(tp.allclose(got, a.to_dense() + b.to_dense()))
+
+    def test_sparse_mul_matches_the_intersection(self):
+        a = make_coo()
+        b = sparse.sparse_coo_tensor(
+            tp.tensor([[0, 2], [2, 3]], dtype=tp.int64),
+            tp.tensor([5.0, 6.0]),
+            (3, 4),
+        )
+        got = sparse.mul(a, b).to_dense()
+        expected = tp.zeros(3, 4)
+        expected[0, 2] = 5.0
+        self.assertTrue(tp.allclose(got, expected))
+
+    def test_sum_over_all_values(self):
+        s = make_coo()
+        self.assertTrue(tp.allclose(sparse.sum(s), tp.tensor(3.0)))
+
+    def test_sum_over_a_sparse_dimension(self):
+        s = make_coo()
+        got = sparse.sum(s, dim=0)
+        self.assertTrue(tp.allclose(got.to_dense(), s.to_dense().sum(0)))
+
+    def test_sum_honours_the_dtype(self):
+        s = make_coo()
+        total = sparse.sum(s, dtype=tp.float64)
+        self.assertEqual(total.dtype, tp.float64)
+        self.assertTrue(tp.allclose(total, tp.tensor(3.0, dtype=tp.float64)))
+
+
+class TestSparseValidation(unittest.TestCase):
+    def test_indices_must_be_two_dimensional(self):
+        with self.assertRaises(ValueError):
+            sparse.sparse_coo_tensor(tp.tensor([0, 1]), tp.tensor([1.0]), (2, 2))
+
+    def test_values_must_match_the_index_count(self):
+        with self.assertRaises(ValueError):
+            sparse.sparse_coo_tensor(
+                tp.tensor([[0], [0]], dtype=tp.int64), tp.tensor([1.0, 2.0]), (2, 2)
+            )
+
+    def test_indices_must_be_integral(self):
+        with self.assertRaises(TypeError):
+            sparse.sparse_coo_tensor(
+                tp.tensor([[0.0], [0.0]]), tp.tensor([1.0]), (2, 2)
+            )
