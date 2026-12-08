@@ -4892,6 +4892,7 @@
   dispatch:
     CPU: triplet_margin_loss_cpu
     CUDA: triplet_margin_loss_cuda
+    Vulkan: triplet_margin_loss_kernel
 
 - func: lstm(Tensor input, Tensor[] hx, Tensor[] params, bool has_biases=True, int num_layers=1, float dropout_p=0.0, bool training=False, bool bidirectional=False, bool batch_first=False) -> (Tensor output, Tensor hidden, Tensor cell)
   variants: function

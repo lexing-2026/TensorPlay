@@ -20279,6 +20279,71 @@ class TestVulkanResamplingFactors(unittest.TestCase):
             (image,))
 
 
+class TestVulkanTripletMargin(unittest.TestCase):
+    """The triplet loss measures a distance along the last axis.
+
+    Order zero counts the lanes that differ, an infinite order reads the
+    extreme absolute deviation, and every other order takes the root of the
+    summed powers.  The offset enters the deviation itself, so a lane whose
+    difference cancels it does not count, and the folded answer keeps the
+    single precision the distances were blended in even when the operands are
+    narrow.
+    """
+
+    def _agree(self, label, operands, **kwargs):
+        host = tensorplay.functional.triplet_margin_loss(
+            *[tensorplay.from_numpy(a.copy()) for a in operands], **kwargs)
+        device = tensorplay.functional.triplet_margin_loss(
+            *[tensorplay.from_numpy(a.copy()).to("vulkan") for a in operands],
+            **kwargs)
+        self.assertEqual(device.dtype, host.dtype)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg=f"{label} measured a different distance")
+
+    def test_every_order_and_reduction_answers_the_host(self):
+        rng = np.random.default_rng(31)
+        operands = [rng.standard_normal((5, 7)).astype(np.float32)
+                    for _ in range(3)]
+        for order in (0.0, 1.0, 2.0, 3.0, float("inf"), float("-inf")):
+            with self.subTest(order=order):
+                self._agree(f"order {order}", operands, p=order, reduction=0)
+        for reduction in (0, 1, 2):
+            with self.subTest(reduction=reduction):
+                self._agree(f"reduction {reduction}", operands,
+                            reduction=reduction)
+
+    def test_the_comparison_options_keep_their_meaning(self):
+        rng = np.random.default_rng(32)
+        operands = [rng.standard_normal((4, 6)).astype(np.float32)
+                    for _ in range(3)]
+        cases = (
+            ("swap", dict(swap=True, reduction=1)),
+            ("margin", dict(margin=5.0, reduction=0)),
+            ("offset", dict(eps=0.5, reduction=0)),
+            ("sum", dict(reduction=2)),
+        )
+        for label, kwargs in cases:
+            with self.subTest(case=label):
+                self._agree(label, operands, **kwargs)
+
+    def test_a_row_operand_broadcasts_over_the_batch(self):
+        rng = np.random.default_rng(33)
+        anchor = rng.standard_normal((1, 6)).astype(np.float32)
+        positive = rng.standard_normal((4, 6)).astype(np.float32)
+        negative = rng.standard_normal((4, 6)).astype(np.float32)
+        self._agree("broadcast", (anchor, positive, negative), reduction=1)
+
+    def test_a_narrow_operand_is_read_at_single_precision(self):
+        rng = np.random.default_rng(34)
+        operands = [rng.standard_normal((3, 5)).astype(np.float16)
+                    for _ in range(3)]
+        for reduction in (0, 1, 2):
+            with self.subTest(reduction=reduction):
+                self._agree(f"narrow {reduction}", operands,
+                            reduction=reduction)
+
+
 class TestVulkanResamplingModes(unittest.TestCase):
     """The finer resampling modes follow their own source mapping.
 

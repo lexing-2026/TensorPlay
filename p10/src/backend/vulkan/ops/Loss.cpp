@@ -8,6 +8,7 @@
 
 #include <Utils.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -1118,11 +1119,122 @@ Tensor kl_div_backward_kernel(
   return tpx::ops::to(gradient, input.dtype());
 }
 
+namespace {
+
+/*
+ * The distance the loss measures along the last axis.  Order zero counts the
+ * lanes that differ; an infinite order reads the largest absolute deviation,
+ * or the smallest for a negative one; every other order takes the root of the
+ * summed powers.  The offset rides the deviation itself, the way the formula
+ * reads it, so a lane whose difference cancels the offset does not count.
+ */
+Tensor triplet_row_distance(
+    const Tensor& lhs,
+    const Tensor& rhs,
+    double p,
+    double eps) {
+  const int64_t last_axis = lhs.dim() - 1;
+  const Tensor deviation =
+      tpx::ops::add(tpx::ops::sub(lhs, rhs), Scalar(eps));
+  if (p == 0.0) {
+    const Tensor differing = tpx::ops::to(
+        tpx::ops::ne(deviation, Scalar(0.0)), DType::Float32);
+    return tpx::ops::sum(differing, {last_axis}, /*keepdim=*/false);
+  }
+  const Tensor magnitude = tpx::ops::abs(deviation);
+  if (std::isinf(p)) {
+    return p > 0 ? tpx::ops::amax(magnitude, {last_axis})
+                 : tpx::ops::amin(magnitude, {last_axis});
+  }
+  if (p == 2.0) {
+    return tpx::ops::sqrt(
+        tpx::ops::sum(
+            tpx::ops::mul(magnitude, magnitude), {last_axis},
+            /*keepdim=*/false));
+  }
+  return tpx::ops::pow(
+      tpx::ops::sum(
+          tpx::ops::pow(magnitude, Scalar(p)), {last_axis},
+          /*keepdim=*/false),
+      Scalar(1.0 / p));
+}
+
+} // namespace
+
+/*
+ * A triplet loss pushes the anchor away from the negative operand by the margin
+ * more than it sits from the positive one.  The three operands broadcast, and
+ * the distance is measured along the last axis, so the leading axes index the
+ * rows the unreduced answer keeps.
+ */
+Tensor triplet_margin_loss_kernel(
+    const Tensor& anchor_arg,
+    const Tensor& positive_arg,
+    const Tensor& negative_arg,
+    double margin,
+    double p,
+    double eps,
+    bool swap,
+    int64_t reduction) {
+  constexpr const char* kName = "triplet_margin_loss";
+  TP_CHECK(
+      reduction >= 0 && reduction <= 2,
+      std::string("Vulkan ") + kName + ": invalid reduction mode");
+  TP_CHECK(
+      anchor_arg.dim() == positive_arg.dim() &&
+          positive_arg.dim() == negative_arg.dim(),
+      std::string("Vulkan ") + kName +
+          ": the three operands must have the same number of axes");
+  TP_CHECK(
+      anchor_arg.dim() >= 1,
+      std::string("Vulkan ") + kName +
+          ": the operands must carry a row axis");
+
+  // The distances blend in floating literals, so a narrow operand is read at
+  // single precision before the walk starts.
+  const Tensor anchor = loss_walk_operand(anchor_arg);
+  const Tensor positive = loss_walk_operand(positive_arg);
+  const Tensor negative = loss_walk_operand(negative_arg);
+  const std::vector<int64_t> shape = broadcast_shapes(
+      broadcast_shapes(
+          static_cast<std::vector<int64_t>>(anchor.shape()),
+          static_cast<std::vector<int64_t>>(positive.shape())),
+      static_cast<std::vector<int64_t>>(negative.shape()));
+  const Tensor widened_anchor = anchor.expand(shape);
+  const Tensor widened_positive = positive.expand(shape);
+  const Tensor widened_negative = negative.expand(shape);
+
+  Tensor other = triplet_row_distance(widened_anchor, widened_negative, p, eps);
+  if (swap) {
+    // Swapping compares the two orderings and keeps the closer negative.
+    other = tpx::ops::minimum(
+        other, triplet_row_distance(widened_positive, widened_negative, p, eps));
+  }
+  const Tensor loss = tpx::ops::clamp_min(
+      tpx::ops::add(
+          tpx::ops::sub(
+              triplet_row_distance(widened_anchor, widened_positive, p, eps),
+              other),
+          Scalar(margin)),
+      Scalar(0.0));
+
+  if (reduction == 0) {
+    return loss;
+  }
+  // A folded loss keeps the single precision the distances were blended in,
+  // even when the operands themselves are narrow.
+  return reduction == 1 ? tpx::ops::mean(loss) : tpx::ops::sum(loss);
+}
+
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
 
 TENSORPLAY_LIBRARY_IMPL(Vulkan, LossKernels) {
+  m.impl(
+      "triplet_margin_loss",
+      &tensorplay::vulkan::ops::triplet_margin_loss_kernel);
   m.impl("nll_loss_forward", &tensorplay::vulkan::ops::nll_loss_kernel);
   m.impl(
       "nll_loss_backward",
