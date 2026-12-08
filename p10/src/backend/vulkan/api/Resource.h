@@ -4,9 +4,11 @@
 
 #include "Allocator.h"
 #include "Exception.h"
+#include "MemoryStats.h"
 #include "Types.h"
 #include "Utils.h"
 
+#include <memory>
 #include <mutex>
 #include <stack>
 #include <unordered_map>
@@ -532,6 +534,10 @@ class MemoryAllocator final {
   VkPhysicalDevice physical_device_;
   VkDevice device_;
   VmaAllocator allocator_;
+  // Byte accounting for this allocator.  The block-level callbacks are
+  // installed at creation time and point at this object, so it must outlive
+  // vmaDestroyAllocator.
+  std::unique_ptr<MemoryTracker> memory_tracker_;
 
  public:
   MemoryAllocation create_allocation(
@@ -570,6 +576,10 @@ class MemoryAllocator final {
     VmaTotalStatistics stats = {};
     vmaCalculateStatistics(allocator_, &stats);
     return stats;
+  }
+
+  MemoryTracker* memory_tracker() const {
+    return memory_tracker_.get();
   }
 
   inline VmaAllocator handle() const {

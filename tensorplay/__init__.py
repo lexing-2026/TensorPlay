@@ -715,6 +715,7 @@ from . import profiler
 # -------------------------------------------------------------------------
 from . import cuda
 from . import mps
+from . import vulkan
 # Imported after the op names, nn, and cuda are bound: the multiprocessing
 # reducers pull in tensorplay.primitives (via nn) which references eager op
 # names, so this must not run during partial initialization.

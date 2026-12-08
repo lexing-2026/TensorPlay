@@ -3,6 +3,7 @@
 #define VMA_IMPLEMENTATION
 #include "Allocator.h"
 #include "Resource.h"
+#include "MemoryStats.h"
 #include "Exception.h"
 
 #include <utility>
@@ -10,6 +11,33 @@
 namespace tensorplay {
 namespace vulkan {
 namespace api {
+
+namespace {
+
+// Device-memory blocks are where the allocator's reserved bytes come from.
+// The callbacks fire from inside VMA while it grows or frees a block, so the
+// tracker must not call back into the allocator.
+void VKAPI_PTR on_device_memory_allocated(
+    VmaAllocator /*allocator*/,
+    uint32_t /*memory_type*/,
+    VkDeviceMemory /*memory*/,
+    VkDeviceSize size,
+    void* user_data) {
+  static_cast<MemoryTracker*>(user_data)->block_created(
+      static_cast<uint64_t>(size));
+}
+
+void VKAPI_PTR on_device_memory_freed(
+    VmaAllocator /*allocator*/,
+    uint32_t /*memory_type*/,
+    VkDeviceMemory /*memory*/,
+    VkDeviceSize size,
+    void* user_data) {
+  static_cast<MemoryTracker*>(user_data)->block_destroyed(
+      static_cast<uint64_t>(size));
+}
+
+} // namespace
 
 //
 // MemoryAllocator
@@ -22,7 +50,8 @@ MemoryAllocator::MemoryAllocator(
     : instance_(instance),
       physical_device_(physical_device),
       device_(device),
-      allocator_(VK_NULL_HANDLE) {
+      allocator_(VK_NULL_HANDLE),
+      memory_tracker_(std::make_unique<MemoryTracker>()) {
   VK_CHECK_COND(instance, "Vulkan invalid instance handle!");
   VK_CHECK_COND(physical_device, "Vulkan invalid physical device handle!");
   VK_CHECK_COND(device, "Vulkan invalid device handle!");
@@ -32,13 +61,19 @@ MemoryAllocator::MemoryAllocator(
       vkGetDeviceProcAddr,
   };
 
+  const VmaDeviceMemoryCallbacks device_memory_callbacks{
+      &on_device_memory_allocated, // pfnAllocate
+      &on_device_memory_freed, // pfnFree
+      memory_tracker_.get(), // pUserData
+  };
+
   const VmaAllocatorCreateInfo allocator_create_info{
       0u, // flags
       physical_device_,
       device_,
       VMA_DEFAULT_LARGE_HEAP_BLOCK_SIZE, // preferredLargeHeapBlockSize
       nullptr, // pAllocationCallbacks
-      nullptr, // pDeviceMemoryCallbacks
+      &device_memory_callbacks, // pDeviceMemoryCallbacks
       nullptr, // pHeapSizeLimit
       &vulkan_functions, // pVulkanFunctions
       instance,
@@ -47,13 +82,17 @@ MemoryAllocator::MemoryAllocator(
 
   VK_CHECK(vmaCreateAllocator(&allocator_create_info, &allocator_));
   VK_CHECK_COND(allocator_, "Invalid VMA allocator handle!");
+  // Published only once the allocator exists: resource hooks resolve the
+  // tracker through this handle.
+  MemoryTracker::register_allocator(allocator_, memory_tracker_.get());
 }
 
 MemoryAllocator::MemoryAllocator(MemoryAllocator&& other) noexcept
     : instance_(other.instance_),
       physical_device_(other.physical_device_),
       device_(other.device_),
-      allocator_(other.allocator_) {
+      allocator_(other.allocator_),
+      memory_tracker_(std::move(other.memory_tracker_)) {
   other.instance_ = VK_NULL_HANDLE;
   other.physical_device_ = VK_NULL_HANDLE;
   other.device_ = VK_NULL_HANDLE;
@@ -65,7 +104,11 @@ MemoryAllocator::~MemoryAllocator() {
     return;
   }
 
+  // Blocks freed during teardown still reach the tracker, so it must stay
+  // registered and alive until the allocator is gone.
   vmaDestroyAllocator(allocator_);
+  MemoryTracker::unregister_allocator(allocator_);
+  memory_tracker_.reset();
 
   allocator_ = VK_NULL_HANDLE;
 }

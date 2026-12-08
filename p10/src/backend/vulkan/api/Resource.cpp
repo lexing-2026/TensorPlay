@@ -1,6 +1,7 @@
 #ifdef USE_VULKAN
 
 #include "Resource.h"
+#include "MemoryStats.h"
 #include "Exception.h"
 
 #include <cstring>
@@ -28,8 +29,15 @@ MemoryAllocation::MemoryAllocation(
       create_info(create_info),
       allocator(allocator_handle),
       allocation{VK_NULL_HANDLE} {
+  VmaAllocationInfo allocation_info{};
   VK_CHECK(vmaAllocateMemory(
-      allocator_handle, &memory_requirements, &create_info, &allocation, nullptr));
+      allocator_handle,
+      &memory_requirements,
+      &create_info,
+      &allocation,
+      &allocation_info));
+  MemoryTracker::report_allocation_created(
+      allocator_handle, static_cast<uint64_t>(allocation_info.size));
 }
 
 MemoryAllocation::MemoryAllocation(MemoryAllocation&& other) noexcept
@@ -64,7 +72,11 @@ MemoryAllocation::~MemoryAllocation() {
     return;
   }
 
+  VmaAllocationInfo allocation_info{};
+  vmaGetAllocationInfo(allocator, allocation, &allocation_info);
   vmaFreeMemory(allocator, allocation);
+  MemoryTracker::report_allocation_destroyed(
+      allocator, static_cast<uint64_t>(allocation_info.size));
 
   allocation = VK_NULL_HANDLE;
 }
@@ -128,6 +140,11 @@ VulkanBuffer::VulkanBuffer(
     memory_.create_info = VmaAllocationCreateInfo(allocation_create_info);
     vmaGetAllocationMemoryProperties(
         allocator_, memory_.allocation, &memory_.create_info.requiredFlags);
+    // Buffers are accounted by their requested size, which is also what the
+    // reuse pools report when the resource is parked, so a resource's cache
+    // transitions stay byte-exact with its creation.
+    MemoryTracker::report_allocation_created(
+        allocator_, static_cast<uint64_t>(size));
   } else {
     VK_CHECK(vkCreateBuffer(
         device(),
@@ -182,7 +199,10 @@ VulkanBuffer::~VulkanBuffer() {
   }
 
   if (owns_memory_ && memory_.allocation) {
+    const uint64_t bytes =
+        static_cast<uint64_t>(buffer_properties_.size);
     vmaDestroyBuffer(allocator_, handle_, memory_.allocation);
+    MemoryTracker::report_allocation_destroyed(allocator_, bytes);
   } else {
     vkDestroyBuffer(device(), handle_, nullptr);
   }
@@ -475,6 +495,8 @@ VulkanImage::VulkanImage(
 
     // Only create the image view if the image has been bound to memory
     create_image_view();
+    MemoryTracker::report_allocation_created(
+        allocator_, static_cast<uint64_t>(allocation_info.size));
   } else {
     VK_CHECK(vkCreateImage(
         device(),
@@ -590,7 +612,11 @@ VulkanImage::~VulkanImage() {
   }
 
   if (owns_memory_ && memory_.allocation) {
+    VmaAllocationInfo allocation_info{};
+    vmaGetAllocationInfo(allocator_, memory_.allocation, &allocation_info);
     vmaDestroyImage(allocator_, handles_.image, memory_.allocation);
+    MemoryTracker::report_allocation_destroyed(
+        allocator_, static_cast<uint64_t>(allocation_info.size));
   } else {
     vkDestroyImage(device(), handles_.image, nullptr);
   }

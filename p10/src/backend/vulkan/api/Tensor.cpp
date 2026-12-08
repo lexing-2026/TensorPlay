@@ -440,17 +440,25 @@ vTensorStorage::~vTensorStorage() {
 void vTensorStorage::flush() {
   // Non-empty resources must be released via the context clearlist so that
   // they stay alive until all in-flight GPU work referencing them has
-  // completed.  Destruction happens on the next flush.
+  // completed.  Destruction happens on the next flush of that context.
+  //
+  // The context is the one whose queue last recorded an access, not the one
+  // that allocated the storage: a tensor handed to another thread is used
+  // there, and only that queue is guaranteed to observe the work that still
+  // references the resource.  With no recorded access the allocating context
+  // is the only one that could have touched it.
   //
   // The recorded access goes with them: work submitted against this storage
   // may still be pending when the resource is recycled, and whoever inherits
   // it has to barrier against that work rather than assume a fresh allocation.
-  if (context_) {
+  api::Context* const parked_with =
+      (last_user_ != nullptr) ? last_user_ : context_;
+  if (parked_with) {
     api::VulkanImage image = std::move(image_);
-    context_->register_image_cleanup(image, last_access_);
+    parked_with->register_image_cleanup(image, last_access_);
 
     api::VulkanBuffer buffer = std::move(buffer_);
-    context_->register_buffer_cleanup(buffer, last_access_);
+    parked_with->register_buffer_cleanup(buffer, last_access_);
   }
 }
 
@@ -459,6 +467,14 @@ void vTensorStorage::transition(
     const api::PipelineStageFlags stage,
     const api::MemoryAccessFlags access) {
   verify();
+
+  // The access below is about to be recorded on the calling thread's queue.
+  // Remember that queue: when this storage dies, the resource is parked with
+  // this context so that reuse or destruction waits for exactly the commands
+  // which reference it.
+  if (api::Context* const recording_context = api::context()) {
+    last_user_ = recording_context;
+  }
 
   const bool read = access & api::MemoryAccessType::READ;
   const bool write = access & api::MemoryAccessType::WRITE;
@@ -597,6 +613,9 @@ void vTensorStorage::discard_and_reallocate(
   }
 
   last_access_ = LastAccess{};
+  // The fresh resource has not been recorded against by any queue yet.  Until
+  // an access names one, the allocating context is the fallback for cleanup.
+  last_user_ = nullptr;
 }
 
 //

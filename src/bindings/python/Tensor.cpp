@@ -1107,30 +1107,23 @@ static PyObject* tpx_ndim_get(PyObject* self_obj, void*) {
     }
 }
 
-// ``T`` is the transposed view; a 0-d tensor is its own transpose.
+// ``T`` reverses every dimension, the NumPy spelling of transpose.  A 0-d or
+// 1-d tensor is already its own reverse.
 static PyObject* tpx_transpose_get(PyObject* self_obj, void*) {
     try {
         const Tensor& self = tpx_py_tensor_cref(self_obj);
-        if (self.dim() == 0) {
-            return wrap_fresh(self);
-        }
-        return wrap_fresh(tensorplay::tpx::ops::transpose(self, -2, -1));
+        return wrap_fresh(tensorplay::tpx::ops::numpy_T(self));
     } catch (const std::exception& e) {
         tpx_py_set_error(e);
         return nullptr;
     }
 }
 
-// ``H`` is the conjugate-transposed view; for non-complex dtypes it is ``T``.
+// ``H`` is the conjugate transpose of a matrix; batched input needs ``mH``.
 static PyObject* tpx_conjugate_transpose_get(PyObject* self_obj, void*) {
     try {
         const Tensor& self = tpx_py_tensor_cref(self_obj);
-        if (self.dim() == 0) {
-            return wrap_fresh(self);
-        }
-        Tensor base =
-            isComplexType(self.dtype()) ? tensorplay::tpx::ops::conj(self) : self;
-        return wrap_fresh(tensorplay::tpx::ops::transpose(base, -2, -1));
+        return wrap_fresh(tensorplay::tpx::ops::matrix_H(self));
     } catch (const std::exception& e) {
         tpx_py_set_error(e);
         return nullptr;

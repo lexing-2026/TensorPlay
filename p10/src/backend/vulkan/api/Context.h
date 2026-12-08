@@ -83,7 +83,9 @@ class Context final {
   // Memory Management.  A retired tensor resource keeps the access it was
   // last recorded against: that access can still be pending on the GPU when
   // the resource is handed to its next owner, which must therefore barrier
-  // against it.
+  // against it.  Entries are parked with the context whose queue recorded
+  // that access, so promotion and reuse wait on the queue that actually
+  // referenced the resource rather than on the queue that allocated it.
   template <typename Resource>
   struct Parked final {
     Resource resource;
@@ -94,6 +96,34 @@ class Context final {
   std::vector<Parked<VulkanBuffer>> buffers_to_clear_;
   std::mutex image_clearlist_mutex_;
   std::vector<Parked<VulkanImage>> images_to_clear_;
+  // Device-resource reuse pools.  The clearlists above only bridge one
+  // submission batch; once the queue drains, their entries move here and stay
+  // available to later tensors of the same shape.  Reusing across a
+  // synchronization point is safe because the recorded access travels with
+  // the resource and the next owner barriers against it, exactly as it does
+  // for an entry taken from the clearlist.  Both pools share the byte budget
+  // enforced at flush time; entries are dropped oldest-first so the working
+  // set of recent shapes survives.
+  std::vector<Parked<VulkanBuffer>> buffer_pool_;
+  std::vector<Parked<VulkanImage>> image_pool_;
+  size_t buffer_pool_bytes_{0};
+  size_t image_pool_bytes_{0};
+  // Promotes retired resources into the persistent pools and trims them to
+  // their byte budget.  Only legal with the queue idle.
+  void recycle_device_caches();
+  // Destroys every cached resource and returns the bytes it released.  Only
+  // legal with the queue idle.
+  size_t release_device_caches();
+  // Drops cached entries of one pool until it fits its budget.  Callers hold
+  // the matching pool mutex.
+  static void trim_buffer_pool_locked(
+      std::vector<Parked<VulkanBuffer>>& pool,
+      size_t& pooled_bytes,
+      size_t budget);
+  static void trim_image_pool_locked(
+      std::vector<Parked<VulkanImage>>& pool,
+      size_t& pooled_bytes,
+      size_t budget);
   // Host-visible buffer pools.  Staging and uniform-parameter buffers are
   // recycled across ops instead of being re-allocated per record.  A dead
   // buffer first lands in the pending list (its last recorded use may still
@@ -177,6 +207,14 @@ class Context final {
   void register_buffer_cleanup(
       VulkanBuffer& buffer,
       const LastAccess last_access) {
+    // Only resources that own their allocation are reusable and counted:
+    // a view borrows memory whose lifetime another storage controls.
+    const uint64_t bytes = (buffer.has_memory() && buffer.owns_memory())
+        ? static_cast<uint64_t>(buffer.mem_size())
+        : 0u;
+    if (bytes != 0u) {
+      MemoryTracker::report_cache_inserted(buffer.vma_allocator(), bytes);
+    }
     std::lock_guard<std::mutex> bufferlist_lock(buffer_clearlist_mutex_);
     buffers_to_clear_.emplace_back(
         Parked<VulkanBuffer>{std::move(buffer), last_access});
@@ -185,6 +223,13 @@ class Context final {
   void register_image_cleanup(
       VulkanImage& image,
       const LastAccess last_access) {
+    // See register_buffer_cleanup: views are never counted or reused.
+    const uint64_t bytes = (image.has_memory() && image.owns_memory())
+        ? static_cast<uint64_t>(image.mem_size())
+        : 0u;
+    if (bytes != 0u) {
+      MemoryTracker::report_cache_inserted(image.vma_allocator(), bytes);
+    }
     std::lock_guard<std::mutex> imagelist_lock(image_clearlist_mutex_);
     images_to_clear_.emplace_back(
         Parked<VulkanImage>{std::move(image), last_access});
@@ -216,11 +261,23 @@ class Context final {
   // larger allocation would silently break them — or an empty handle when no
   // entry matches (the caller then allocates fresh).
   void release_staging_buffer(VulkanBuffer& buffer) {
+    const uint64_t bytes = buffer.has_memory()
+        ? static_cast<uint64_t>(buffer.mem_size())
+        : 0u;
+    if (bytes != 0u) {
+      MemoryTracker::report_cache_inserted(buffer.vma_allocator(), bytes);
+    }
     std::lock_guard<std::mutex> lock(staging_pool_mutex_);
     staging_pending_.emplace_back(std::move(buffer));
   }
 
   void release_params_buffer(VulkanBuffer& buffer) {
+    const uint64_t bytes = buffer.has_memory()
+        ? static_cast<uint64_t>(buffer.mem_size())
+        : 0u;
+    if (bytes != 0u) {
+      MemoryTracker::report_cache_inserted(buffer.vma_allocator(), bytes);
+    }
     std::lock_guard<std::mutex> lock(params_pool_mutex_);
     params_pending_.emplace_back(std::move(buffer));
   }
@@ -229,11 +286,15 @@ class Context final {
     std::lock_guard<std::mutex> lock(staging_pool_mutex_);
     for (auto it = staging_pool_.begin(); it != staging_pool_.end(); ++it) {
       if (it->mem_size() == size) {
+        const uint64_t bytes = static_cast<uint64_t>(size);
+        MemoryTracker::report_cache_taken(it->vma_allocator(), bytes);
+        MemoryTracker::report_cache_hit(it->vma_allocator(), bytes);
         VulkanBuffer buffer(std::move(*it));
         staging_pool_.erase(it);
         return buffer;
       }
     }
+    MemoryTracker::report_cache_miss(adapter_p_->vma().handle());
     return VulkanBuffer{};
   }
 
@@ -241,11 +302,15 @@ class Context final {
     std::lock_guard<std::mutex> lock(params_pool_mutex_);
     for (auto it = params_pool_.begin(); it != params_pool_.end(); ++it) {
       if (it->mem_size() >= size) {
+        const uint64_t bytes = static_cast<uint64_t>(it->mem_size());
+        MemoryTracker::report_cache_taken(it->vma_allocator(), bytes);
+        MemoryTracker::report_cache_hit(it->vma_allocator(), bytes);
         VulkanBuffer buffer(std::move(*it));
         params_pool_.erase(it);
         return buffer;
       }
     }
+    MemoryTracker::report_cache_miss(adapter_p_->vma().handle());
     return VulkanBuffer{};
   }
 
@@ -304,6 +369,11 @@ class Context final {
   // submission must have completed, as resetting a pool a pending batch still
   // reads is undefined.
   void recycle_synced_state();
+
+  // Destroys every resource parked for reuse, after the queue reaches idle.
+  // Allocations in use are untouched.  This is the explicit cache release a
+  // caller uses to give memory back to the driver.
+  void empty_device_cache();
 
   // Promotes over-budget pending staging buffers and clears retired tensor
   // resources after the queue drains; called from submit_cmd_to_gpu so

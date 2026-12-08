@@ -3,6 +3,7 @@
 #include "Context.h"
 #include "Exception.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <sstream>
@@ -16,6 +17,12 @@
 // small budget captures virtually all reuse; larger transfers simply
 // allocate fresh and are destroyed at flush.
 constexpr size_t kHostVisiblePoolByteBudget = 256u * 1024u * 1024u;
+// Byte budget of the device-resource reuse pools.  Tensors of a shape that
+// recurs every step reuse their backing buffer/image across synchronization
+// points instead of re-allocating it; the budget keeps that working set
+// bounded.  A value of zero disables cross-flush reuse, leaving only the
+// per-batch clearlist.  Overridable with TP_VULKAN_CACHE_BUDGET_MB.
+constexpr size_t kDevicePoolDefaultByteBudget = 512u * 1024u * 1024u;
 // The descriptor pool is finite, so recycling cannot wait for the byte
 // budget alone: long device-side chains (e.g. backward passes) accumulate
 // many small tensor resources whose descriptor sets would exhaust the pool
@@ -29,6 +36,26 @@ constexpr VkDeviceSize kReusableBufferSlack = 512u * 1024u;
 namespace tensorplay {
 namespace vulkan {
 namespace api {
+
+namespace {
+
+size_t device_pool_byte_budget() {
+  static const size_t budget = []() -> size_t {
+    const char* spec = std::getenv("TP_VULKAN_CACHE_BUDGET_MB");
+    if (spec == nullptr || *spec == '\0') {
+      return kDevicePoolDefaultByteBudget;
+    }
+    char* end = nullptr;
+    const unsigned long long megabytes = std::strtoull(spec, &end, 10);
+    if (end == spec || *end != '\0') {
+      return kDevicePoolDefaultByteBudget;
+    }
+    return static_cast<size_t>(megabytes) * 1024u * 1024u;
+  }();
+  return budget;
+}
+
+} // namespace
 
 Context::Context(size_t adapter_i, const ContextConfig& config)
     : config_(config),
@@ -51,11 +78,19 @@ Context::Context(size_t adapter_i, const ContextConfig& config)
       buffer_clearlist_mutex_{},
       buffers_to_clear_{},
       image_clearlist_mutex_{},
-      images_to_clear_{} {}
+      images_to_clear_{},
+      buffer_pool_{},
+      image_pool_{},
+      buffer_pool_bytes_{0u},
+      image_pool_bytes_{0u} {}
 
 Context::~Context() {
   try {
     flush();
+    // Drop every parked resource while the allocator still reports on it, so
+    // shutting one thread's context down does not leave its cached bytes in
+    // the process-wide accounting.
+    empty_device_cache();
     // Let the device know the context is done with the queue
     adapter_p_->return_queue(queue_);
   } catch (...) {
@@ -201,32 +236,32 @@ void Context::recycle_pending_resources() {
   // ops without any .cpu()/item() reads).
   VK_CHECK(vkQueueWaitIdle(queue()));
 
-  std::lock_guard<std::mutex> lock(staging_pool_mutex_);
-  staging_pool_.insert(
-      staging_pool_.end(),
-      std::make_move_iterator(staging_pending_.begin()),
-      std::make_move_iterator(staging_pending_.end()));
-  staging_pending_.clear();
-  size_t pooled_bytes = 0u;
-  for (const VulkanBuffer& buffer : staging_pool_) {
-    pooled_bytes += static_cast<size_t>(buffer.mem_size());
-  }
-  while (!staging_pool_.empty() &&
-         pooled_bytes > kHostVisiblePoolByteBudget) {
-    pooled_bytes -= static_cast<size_t>(staging_pool_.back().mem_size());
-    staging_pool_.pop_back();
+  {
+    std::lock_guard<std::mutex> lock(staging_pool_mutex_);
+    staging_pool_.insert(
+        staging_pool_.end(),
+        std::make_move_iterator(staging_pending_.begin()),
+        std::make_move_iterator(staging_pending_.end()));
+    staging_pending_.clear();
+    size_t pooled_bytes = 0u;
+    for (const VulkanBuffer& buffer : staging_pool_) {
+      pooled_bytes += static_cast<size_t>(buffer.mem_size());
+    }
+    while (!staging_pool_.empty() &&
+           pooled_bytes > kHostVisiblePoolByteBudget) {
+      const uint64_t bytes = static_cast<uint64_t>(staging_pool_.back().mem_size());
+      pooled_bytes -= static_cast<size_t>(bytes);
+      if (bytes != 0u) {
+        MemoryTracker::report_cache_dropped(
+            staging_pool_.back().vma_allocator(), bytes);
+      }
+      staging_pool_.pop_back();
+    }
   }
 
-  // The queue is idle, so every cleared tensor resource can be destroyed
-  // now instead of waiting for an explicit flush.
-  {
-    std::lock_guard<std::mutex> lock(buffer_clearlist_mutex_);
-    buffers_to_clear_.clear();
-  }
-  {
-    std::lock_guard<std::mutex> lock(image_clearlist_mutex_);
-    images_to_clear_.clear();
-  }
+  // The queue is idle, so retired tensor resources can move into the
+  // persistent pools now instead of waiting for an explicit flush.
+  recycle_device_caches();
 
   command_pool_.flush();
   descriptor_pool_.flush();
@@ -241,10 +276,13 @@ bool Context::acquire_reusable_buffer(
     LastAccess& last_access) {
   std::lock_guard<std::mutex> lock(buffer_clearlist_mutex_);
   // Search newest-first so the most recently released resource is reused
-  // (LIFO).  This keeps the clearlist small and bounds reserved device
-  // memory to the live working set instead of accumulating stale entries.
+  // (LIFO).  This keeps the working set small and bounds reserved device
+  // memory to the live shapes instead of accumulating stale entries.
   for (auto it = buffers_to_clear_.rbegin(); it != buffers_to_clear_.rend();
        ++it) {
+    if (!it->resource.owns_memory()) {
+      continue;
+    }
     const VkDeviceSize candidate_size = it->resource.mem_size();
     if (candidate_size >= size &&
         candidate_size <= size + kReusableBufferSlack) {
@@ -254,9 +292,31 @@ bool Context::acquire_reusable_buffer(
       // new owner inserts is derived from it.
       last_access = it->last_access;
       buffers_to_clear_.erase(std::next(it).base());
+      const uint64_t bytes = static_cast<uint64_t>(candidate_size);
+      MemoryTracker::report_cache_taken(buffer.vma_allocator(), bytes);
+      MemoryTracker::report_cache_hit(buffer.vma_allocator(), bytes);
       return true;
     }
   }
+  // Then the persistent pool, which survives flushes.
+  for (auto it = buffer_pool_.rbegin(); it != buffer_pool_.rend(); ++it) {
+    if (!it->resource.owns_memory()) {
+      continue;
+    }
+    const VkDeviceSize candidate_size = it->resource.mem_size();
+    if (candidate_size >= size &&
+        candidate_size <= size + kReusableBufferSlack) {
+      buffer = std::move(it->resource);
+      last_access = it->last_access;
+      buffer_pool_bytes_ -= static_cast<size_t>(candidate_size);
+      buffer_pool_.erase(std::next(it).base());
+      const uint64_t bytes = static_cast<uint64_t>(candidate_size);
+      MemoryTracker::report_cache_taken(buffer.vma_allocator(), bytes);
+      MemoryTracker::report_cache_hit(buffer.vma_allocator(), bytes);
+      return true;
+    }
+  }
+  MemoryTracker::report_cache_miss(adapter_p_->vma().handle());
   return false;
 }
 
@@ -266,19 +326,221 @@ bool Context::acquire_reusable_image(
     VulkanImage& image,
     LastAccess& last_access) {
   std::lock_guard<std::mutex> lock(image_clearlist_mutex_);
-  // Newest-first reuse (LIFO), same as buffers: keeps the clearlist small.
+  // Newest-first reuse (LIFO), same as buffers: keeps the working set small.
   for (auto it = images_to_clear_.rbegin(); it != images_to_clear_.rend();
        ++it) {
+    if (!it->resource.owns_memory()) {
+      continue;
+    }
     const VkExtent3D e = it->resource.extents();
     if (e.width == extents[0u] && e.height == extents[1u] &&
         e.depth == extents[2u] && it->resource.format() == format) {
       image = std::move(it->resource);
       last_access = it->last_access;
+      const uint64_t bytes =
+          static_cast<uint64_t>(image.mem_size());
       images_to_clear_.erase(std::next(it).base());
+      MemoryTracker::report_cache_taken(image.vma_allocator(), bytes);
+      MemoryTracker::report_cache_hit(image.vma_allocator(), bytes);
       return true;
     }
   }
+  // Then the persistent pool, which survives flushes.
+  for (auto it = image_pool_.rbegin(); it != image_pool_.rend(); ++it) {
+    if (!it->resource.owns_memory()) {
+      continue;
+    }
+    const VkExtent3D e = it->resource.extents();
+    if (e.width == extents[0u] && e.height == extents[1u] &&
+        e.depth == extents[2u] && it->resource.format() == format) {
+      image = std::move(it->resource);
+      last_access = it->last_access;
+      const uint64_t bytes =
+          static_cast<uint64_t>(image.mem_size());
+      image_pool_bytes_ -= static_cast<size_t>(bytes);
+      image_pool_.erase(std::next(it).base());
+      MemoryTracker::report_cache_taken(image.vma_allocator(), bytes);
+      MemoryTracker::report_cache_hit(image.vma_allocator(), bytes);
+      return true;
+    }
+  }
+  MemoryTracker::report_cache_miss(adapter_p_->vma().handle());
   return false;
+}
+
+void Context::trim_buffer_pool_locked(
+    std::vector<Parked<VulkanBuffer>>& pool,
+    size_t& pooled_bytes,
+    size_t budget) {
+  // Drop oldest-first: the newest shapes are the ones the next step is most
+  // likely to ask for again.
+  while (!pool.empty() && pooled_bytes > budget) {
+    const uint64_t bytes =
+        (pool.front().resource.has_memory() &&
+         pool.front().resource.owns_memory())
+        ? static_cast<uint64_t>(pool.front().resource.mem_size())
+        : 0u;
+    if (bytes != 0u) {
+      MemoryTracker::report_cache_dropped(
+          pool.front().resource.vma_allocator(), bytes);
+    }
+    pooled_bytes -= (bytes < pooled_bytes)
+        ? static_cast<size_t>(bytes)
+        : pooled_bytes;
+    pool.erase(pool.begin());
+  }
+}
+
+void Context::trim_image_pool_locked(
+    std::vector<Parked<VulkanImage>>& pool,
+    size_t& pooled_bytes,
+    size_t budget) {
+  while (!pool.empty() && pooled_bytes > budget) {
+    const uint64_t bytes =
+        (pool.front().resource.has_memory() &&
+         pool.front().resource.owns_memory())
+        ? static_cast<uint64_t>(pool.front().resource.mem_size())
+        : 0u;
+    if (bytes != 0u) {
+      MemoryTracker::report_cache_dropped(
+          pool.front().resource.vma_allocator(), bytes);
+    }
+    pooled_bytes -= (bytes < pooled_bytes)
+        ? static_cast<size_t>(bytes)
+        : pooled_bytes;
+    pool.erase(pool.begin());
+  }
+}
+
+void Context::recycle_device_caches() {
+  // The queue is idle, so retired resources are safe to keep for later
+  // tensors.  Promotion records no cache transition: the resources already
+  // counted as cached when their owner parked them.
+  const size_t budget = device_pool_byte_budget();
+  {
+    std::lock_guard<std::mutex> lock(buffer_clearlist_mutex_);
+    for (Parked<VulkanBuffer>& parked : buffers_to_clear_) {
+      buffer_pool_bytes_ +=
+          (parked.resource.has_memory() && parked.resource.owns_memory())
+          ? static_cast<size_t>(parked.resource.mem_size())
+          : 0u;
+      buffer_pool_.push_back(std::move(parked));
+    }
+    buffers_to_clear_.clear();
+    trim_buffer_pool_locked(buffer_pool_, buffer_pool_bytes_, budget);
+  }
+  {
+    std::lock_guard<std::mutex> lock(image_clearlist_mutex_);
+    for (Parked<VulkanImage>& parked : images_to_clear_) {
+      image_pool_bytes_ +=
+          (parked.resource.has_memory() && parked.resource.owns_memory())
+          ? static_cast<size_t>(parked.resource.mem_size())
+          : 0u;
+      image_pool_.push_back(std::move(parked));
+    }
+    images_to_clear_.clear();
+    trim_image_pool_locked(image_pool_, image_pool_bytes_, budget);
+  }
+}
+
+size_t Context::release_device_caches() {
+  size_t released = 0u;
+  {
+    std::lock_guard<std::mutex> lock(buffer_clearlist_mutex_);
+    const auto drop = [&released](std::vector<Parked<VulkanBuffer>>& list) {
+      for (Parked<VulkanBuffer>& parked : list) {
+        if (!parked.resource.has_memory() ||
+            !parked.resource.owns_memory()) {
+          continue;
+        }
+        const uint64_t bytes =
+            static_cast<uint64_t>(parked.resource.mem_size());
+        if (bytes != 0u) {
+          MemoryTracker::report_cache_dropped(
+              parked.resource.vma_allocator(), bytes);
+          released += static_cast<size_t>(bytes);
+        }
+      }
+      list.clear();
+    };
+    drop(buffers_to_clear_);
+    drop(buffer_pool_);
+    buffer_pool_bytes_ = 0u;
+  }
+  {
+    std::lock_guard<std::mutex> lock(image_clearlist_mutex_);
+    const auto drop = [&released](std::vector<Parked<VulkanImage>>& list) {
+      for (Parked<VulkanImage>& parked : list) {
+        if (!parked.resource.has_memory() ||
+            !parked.resource.owns_memory()) {
+          continue;
+        }
+        const uint64_t bytes =
+            static_cast<uint64_t>(parked.resource.mem_size());
+        if (bytes != 0u) {
+          MemoryTracker::report_cache_dropped(
+              parked.resource.vma_allocator(), bytes);
+          released += static_cast<size_t>(bytes);
+        }
+      }
+      list.clear();
+    };
+    drop(images_to_clear_);
+    drop(image_pool_);
+    image_pool_bytes_ = 0u;
+  }
+  return released;
+}
+
+void Context::empty_device_cache() {
+  // Everything parked may still be referenced by recorded work; drain first.
+  submit_cmd_to_gpu();
+  VK_CHECK(vkQueueWaitIdle(queue()));
+  // Promotes the clearlists into the pools so a single release covers both.
+  recycle_synced_state();
+
+  size_t released = release_device_caches();
+
+  {
+    std::lock_guard<std::mutex> lock(staging_pool_mutex_);
+    const auto drop = [&released](std::vector<VulkanBuffer>& list) {
+      for (VulkanBuffer& buffer : list) {
+        if (!buffer.has_memory()) {
+          continue;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(buffer.mem_size());
+        if (bytes != 0u) {
+          MemoryTracker::report_cache_dropped(buffer.vma_allocator(), bytes);
+          released += static_cast<size_t>(bytes);
+        }
+      }
+      list.clear();
+    };
+    drop(staging_pending_);
+    drop(staging_pool_);
+  }
+  {
+    std::lock_guard<std::mutex> lock(params_pool_mutex_);
+    const auto drop = [&released](std::vector<VulkanBuffer>& list) {
+      for (VulkanBuffer& buffer : list) {
+        if (!buffer.has_memory()) {
+          continue;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(buffer.mem_size());
+        if (bytes != 0u) {
+          MemoryTracker::report_cache_dropped(buffer.vma_allocator(), bytes);
+          released += static_cast<size_t>(bytes);
+        }
+      }
+      list.clear();
+    };
+    drop(params_pending_);
+    drop(params_pool_);
+  }
+
+  if (MemoryTracker* tracker = adapter_p_->vma().memory_tracker()) {
+    tracker->emptied(released);
+  }
 }
 
 void Context::flush() {
@@ -323,14 +585,12 @@ void Context::recycle_synced_state() {
     cmd_.invalidate();
   }
 
-  std::lock_guard<std::mutex> bufferlist_lock(buffer_clearlist_mutex_);
-  std::lock_guard<std::mutex> imagelist_lock(image_clearlist_mutex_);
-  buffers_to_clear_.clear();
-  images_to_clear_.clear();
+  // Move retired tensor resources into the persistent pools (the queue is
+  // idle here, so any recorded use has completed) and enforce their budget.
+  recycle_device_caches();
 
-  // Promote dead host-visible buffers into the reuse pools (the queue is
-  // idle here, so any recorded use has completed), then enforce the byte
-  // budget by destroying the oldest entries.
+  // Promote dead host-visible buffers into the reuse pools, then enforce the
+  // byte budget by destroying the oldest entries.
   {
     std::lock_guard<std::mutex> lock(staging_pool_mutex_);
     staging_pool_.insert(
@@ -344,7 +604,13 @@ void Context::recycle_synced_state() {
     }
     while (!staging_pool_.empty() &&
            pooled_bytes > kHostVisiblePoolByteBudget) {
-      pooled_bytes -= static_cast<size_t>(staging_pool_.back().mem_size());
+      const uint64_t bytes =
+          static_cast<uint64_t>(staging_pool_.back().mem_size());
+      pooled_bytes -= static_cast<size_t>(bytes);
+      if (bytes != 0u) {
+        MemoryTracker::report_cache_dropped(
+            staging_pool_.back().vma_allocator(), bytes);
+      }
       staging_pool_.pop_back();
     }
   }
@@ -361,7 +627,13 @@ void Context::recycle_synced_state() {
     }
     while (!params_pool_.empty() &&
            pooled_bytes > kHostVisiblePoolByteBudget) {
-      pooled_bytes -= static_cast<size_t>(params_pool_.back().mem_size());
+      const uint64_t bytes =
+          static_cast<uint64_t>(params_pool_.back().mem_size());
+      pooled_bytes -= static_cast<size_t>(bytes);
+      if (bytes != 0u) {
+        MemoryTracker::report_cache_dropped(
+            params_pool_.back().vma_allocator(), bytes);
+      }
       params_pool_.pop_back();
     }
   }

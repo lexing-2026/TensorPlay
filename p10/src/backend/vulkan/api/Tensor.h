@@ -68,6 +68,12 @@ class vTensorStorage final {
  private:
   // Context
   api::Context* context_{};
+  // Context whose queue last recorded a command against this storage.  A
+  // storage can be handed to another thread, whose context records on a
+  // different queue; the resource must then be parked with that context,
+  // because only its queue can tell when the last command referencing it has
+  // completed.  Null until the first recorded access.
+  api::Context* last_user_{};
 
   api::StorageType storage_type_;
   api::GPUMemoryLayout gpu_memory_layout_;
