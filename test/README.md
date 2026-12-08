@@ -35,7 +35,7 @@ component happens to implement it.
 | `random/` | 3 | generator state, reproducibility and in-place sampling |
 | `foreach/` | 2 | batched foreach entry points |
 | `optim/` | 2 | optimizer contracts and state dictionaries |
-| `distributions/` | 2 | distribution semantics and sampling |
+| `distributions/` | 3 | distribution semantics and sampling |
 | `numpy_compat/` | 3 | array-protocol and NumPy interop |
 | `export/` | 1 | exported-program surface |
 | `onnx/` | 2 | graph export and operator mapping |
