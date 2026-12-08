@@ -82,13 +82,15 @@ struct ScanBlock final {
 };
 
 /*
- * Row-walking scan over linear storage.  One invocation owns one scan row: it
- * accumulates the running total along the axis and writes it at every position
- * of that row, so the walk is serial only within a row and the launch covers
- * the rows in parallel.  A half payload shares one 32-bit word between two
- * neighbouring inner positions, which belong to different rows, so that build
- * runs one pass per word lane; a single-precision word and a 64-bit pair of
- * words are each owned by one position, so they need a single pass.
+ * Chunked scan over linear storage.  A workgroup owns one scan row and its 256
+ * lanes split the axis into four-position segments, so a workgroup folds a
+ * whole chunk at a time instead of one lane walking the row serially; the
+ * chunk total carries into the next chunk.  The launch names one workgroup per
+ * row, so the dispatch call receives the invocation count and divides it by the
+ * local size.  A half payload shares one 32-bit word between two neighbouring
+ * inner positions, which belong to different rows, so that build runs one pass
+ * per word lane; a single-precision word and a 64-bit pair of words are each
+ * owned by one position, so they need a single pass.
  */
 Tensor cumsum_linear(const Tensor& payload, const int64_t axis) {
   api::Context* const context = api::context();
@@ -133,7 +135,7 @@ Tensor cumsum_linear(const Tensor& payload, const int64_t axis) {
                 : (is_half ? VK_KERNEL_FROM_STR("cumsum_buffer_half")
                            : VK_KERNEL(cumsum_buffer)),
         pipeline_barrier,
-        {static_cast<uint32_t>(rows), 1u, 1u},
+        {static_cast<uint32_t>(rows) * 256u, 1u, 1u},
         {256u, 1u, 1u},
         VK_NULL_HANDLE,
         v_output.buffer(
