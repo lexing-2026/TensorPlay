@@ -1347,11 +1347,14 @@ def einsum(*operands, out=None, dtype=None, order="K", casting="safe", optimize=
 
     tensors = _util.typecast_tensors(tensors, target_dtype, casting)
 
-    from tensorplay.backends import opt_einsum
+    try:
+        from tensorplay.backends import opt_einsum
+    except ImportError:
+        opt_einsum = None
 
     try:
         # set the global state to handle the optimize=... argument, restore on exit
-        if opt_einsum.is_available():
+        if opt_einsum is not None and opt_einsum.is_available():
             old_strategy = tensorplay.backends.opt_einsum.strategy
             old_enabled = tensorplay.backends.opt_einsum.enabled
 
@@ -1380,7 +1383,7 @@ def einsum(*operands, out=None, dtype=None, order="K", casting="safe", optimize=
             result = tensorplay.einsum(subscripts, *tensors)
 
     finally:
-        if opt_einsum.is_available():
+        if opt_einsum is not None and opt_einsum.is_available():
             tensorplay.backends.opt_einsum.strategy = old_strategy
             tensorplay.backends.opt_einsum.enabled = old_enabled
 
