@@ -119,6 +119,7 @@ Tensor quantized_max_pool3d_cuda(
 }
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, QuantPoolKernels) {
+    m.impl("quantized_max_pool1d", quantized_max_pool1d_cuda);
     m.impl("quantized_max_pool2d", quantized_max_pool2d_cuda);
     m.impl("quantized_max_pool3d", quantized_max_pool3d_cuda);
 }

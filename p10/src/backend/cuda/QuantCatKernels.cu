@@ -190,6 +190,8 @@ Tensor quantized_cat_relu_cuda(const std::vector<Tensor>& tensors,
 }
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, QuantCatKernels) {
+    m.impl("quantized_cat", quantized_cat_cuda);
+    m.impl("quantized_cat_relu", quantized_cat_relu_cuda);
 }
 
 } // namespace cuda
