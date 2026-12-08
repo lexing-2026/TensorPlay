@@ -915,6 +915,47 @@ Tensor conv1d_kernel(
   return convert(v_output);
 }
 
+/*
+ * A length axis is the width axis of a one-row image, so the 1d transposed
+ * form lifts the operands to four dimensions, runs the 2d kernel with a
+ * unit height stride, padding, dilation and output padding, and drops the
+ * row again.
+ */
+Tensor conv_transpose1d_kernel(
+    const Tensor& input_arg,
+    const Tensor& weight_arg,
+    const Tensor& bias_tensor,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& output_padding,
+    int64_t groups,
+    const std::vector<int64_t>& dilation) {
+  TP_CHECK(
+      input_arg.dim() == 3,
+      "Vulkan conv_transpose1d requires a 3d input");
+  TP_CHECK(
+      weight_arg.dim() == 3,
+      "Vulkan conv_transpose1d requires a 3d weight");
+  const auto along_length =
+      [](const std::vector<int64_t>& param, int64_t identity) {
+        // The 2d kernels address the width axis first and the height second,
+        // so the length value fills the width slot while the single row keeps
+        // the value that leaves it untouched on the height axis.
+        return std::vector<int64_t>{
+            param.empty() ? identity : param[0u], identity};
+      };
+  const Tensor widened = conv_transpose2d_kernel(
+      input_arg.unsqueeze(2),
+      weight_arg.unsqueeze(2),
+      bias_tensor,
+      along_length(stride, 1),
+      along_length(padding, 0),
+      along_length(output_padding, 0),
+      groups,
+      along_length(dilation, 1));
+  return widened.squeeze(2);
+}
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
@@ -923,6 +964,9 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, ConvKernels) {
   m.impl("conv1d", &tensorplay::vulkan::ops::conv1d_kernel);
   m.impl("conv2d", &tensorplay::vulkan::ops::conv2d_kernel);
   m.impl("conv_transpose2d", &tensorplay::vulkan::ops::conv_transpose2d_kernel);
+  m.impl(
+      "conv_transpose1d",
+      &tensorplay::vulkan::ops::conv_transpose1d_kernel);
 }
 
 #endif /* USE_VULKAN */

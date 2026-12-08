@@ -20268,5 +20268,50 @@ class TestVulkanResamplingFactors(unittest.TestCase):
             (image,))
 
 
+class TestVulkanLengthAxisOperands(unittest.TestCase):
+    """A length axis is resampled and transposed as a one-row image.
+
+    The 1d forms reuse the 2d kernels over a height of one, so they must land
+    on the same values the host produces without any special casing.
+    """
+
+    def _agree(self, label, call, operands):
+        host = call(*[tensorplay.from_numpy(a.copy()) for a in operands])
+        device = call(
+            *[tensorplay.from_numpy(a.copy()).to("vulkan") for a in operands])
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-5, atol=1e-6,
+            err_msg=f"{label} answered differently over a length axis")
+
+    def test_a_length_axis_resamples_like_a_single_row(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(13)
+        sequence = rng.random((2, 3, 9)).astype(np.float32)
+        for mode in ("nearest", "linear"):
+            for factor in (2, 1.5):
+                with self.subTest(mode=mode, factor=factor):
+                    self._agree(
+                        f"{mode} x{factor}",
+                        lambda x, m=mode, f=factor: nnF.interpolate(
+                            x, scale_factor=f, mode=m),
+                        (sequence,))
+        self._agree(
+            "linear x2 corner-aligned",
+            lambda x: nnF.interpolate(
+                x, scale_factor=2, mode="linear", align_corners=True),
+            (sequence,))
+
+    def test_a_length_axis_convolution_transposes(self):
+        nnF = tensorplay.nn.functional
+        rng = np.random.default_rng(14)
+        sequence = rng.random((2, 3, 9)).astype(np.float32)
+        tap = rng.random((3, 4, 3)).astype(np.float32)
+        self._agree(
+            "conv_transpose1d",
+            lambda x, w: nnF.conv_transpose1d(
+                x, w, stride=2, padding=1, output_padding=1),
+            (sequence, tap))
+
+
 if __name__ == "__main__":
     unittest.main()

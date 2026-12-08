@@ -167,11 +167,59 @@ Tensor upsample_bilinear2d_kernel(
   return convert(v_output);
 }
 
+/*
+ * A length axis is the width axis of a one-row image, so the 1d forms lift
+ * the operand to four dimensions, resample along width, and drop the row
+ * again.  The height factors are absent because the single row maps onto
+ * itself whichever alignment is in force.
+ */
+Tensor upsample_nearest1d_kernel(
+    const Tensor& self,
+    const std::vector<int64_t>& output_size,
+    std::optional<double> scales) {
+  TP_CHECK(
+      self.dim() == 3, "Vulkan upsample_nearest1d requires a 3d tensor");
+  TP_CHECK(
+      output_size.size() == 1u,
+      "Vulkan upsample_nearest1d expects a one-value output size");
+  const Tensor widened = upsample_nearest2d_kernel(
+      self.unsqueeze(2),
+      {1, output_size[0u]},
+      std::nullopt,
+      scales);
+  return widened.squeeze(2);
+}
+
+Tensor upsample_linear1d_kernel(
+    const Tensor& self,
+    const std::vector<int64_t>& output_size,
+    bool align_corners,
+    std::optional<double> scales) {
+  TP_CHECK(
+      self.dim() == 3, "Vulkan upsample_linear1d requires a 3d tensor");
+  TP_CHECK(
+      output_size.size() == 1u,
+      "Vulkan upsample_linear1d expects a one-value output size");
+  const Tensor widened = upsample_bilinear2d_kernel(
+      self.unsqueeze(2),
+      {1, output_size[0u]},
+      align_corners,
+      std::nullopt,
+      scales);
+  return widened.squeeze(2);
+}
+
 } // namespace ops
 } // namespace vulkan
 } // namespace tensorplay
 
 TENSORPLAY_LIBRARY_IMPL(Vulkan, UpsampleKernels) {
+  m.impl(
+      "upsample_nearest1d",
+      &tensorplay::vulkan::ops::upsample_nearest1d_kernel);
+  m.impl(
+      "upsample_linear1d",
+      &tensorplay::vulkan::ops::upsample_linear1d_kernel);
   m.impl(
       "upsample_nearest2d",
       &tensorplay::vulkan::ops::upsample_nearest2d_kernel);
