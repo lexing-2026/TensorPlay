@@ -375,6 +375,8 @@ Tensor empty_kernel(const std::vector<int64_t>& size, DType dtype, Device device
 
 Tensor eye_kernel(int64_t n, int64_t m, DType dtype, Device device) {
     if (m < 0) m = n;
+    // An unspecified element type takes the process-wide default.
+    if (dtype == DType::Undefined) dtype = globalContext().defaultDType();
     Tensor t = Tensor::zeros({n, m}, dtype, device);
     const int64_t min_dim = std::min(n, m);
     if (min_dim == 0) return t;
