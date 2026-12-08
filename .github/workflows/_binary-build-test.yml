@@ -173,7 +173,8 @@ on:
           {"name":"module-contracts","test_files":"test/test_module_contracts.py test/test_optimizer_contracts.py test/nn/test_module_hooks.py test/nn/test_lazy_modules.py test/nn/test_dropout.py test/nn/test_packed_sequence.py test/nn/test_load_state_dict.py test/nn/test_multihead_attention.py test/nn/test_parametrization.py test/nn/test_convolution.py test/ao/test_ao_pruning.py"},
           {"name":"optim","test_files":"test/optim/test_optim.py test/optim/test_optim_algorithms.py test/optim/test_optim_stateless.py test/optim/test_optim_swa_utils.py test/optim/test_lr_scheduler.py"},
           {"name":"profiler","test_files":"test/profiler/test_profiler_native.py"},
-          {"name":"package","test_files":"test/package/test_package_internals.py"}]
+          {"name":"package","test_files":"test/package/test_package_internals.py"},
+          {"name":"transforms","test_files":"test/functorch/test_vmap.py test/functorch/test_eager_transforms.py"}]
         description: JSON array of test shard names and space-separated test files
       run_test_suite:
         required: false

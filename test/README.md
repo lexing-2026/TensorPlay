@@ -42,6 +42,7 @@ component happens to implement it.
 | `package/` | 3 | packaged programs and their loaders |
 | `profiler/` | 2 | trace collection and event statistics |
 | `higher_order_ops/` | 1 | transforms over transforms |
+| `functorch/` | 2 | vectorizing maps and eager function transforms |
 | `custom_operator/` | 2 | operator registration from Python |
 | `data/`, `expect/`, `cpp/` | — | fixtures, expected-output data and C++ sources |
 
