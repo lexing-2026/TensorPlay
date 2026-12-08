@@ -3937,14 +3937,8 @@ def rms_norm(input, normalized_shape, weight=None, eps=None):
     return scaled.to(input.dtype)
 
 
-@register_decomposition(ops.tp_l1_loss.default)
-def tp_l1_loss(input, target, reduction=1):
-    return _reduce(tp.abs(input - target), reduction)
-
-
 @register_decomposition(ops.kl_div.default)
-@register_decomposition(ops.tp_kl_div.default)
-def tp_kl_div(input, target, reduction=1, log_target=False):
+def kl_div(input, target, reduction=1, log_target=False):
     if log_target:
         loss = tp.exp(target) * (target - input)
     else:
@@ -3952,27 +3946,8 @@ def tp_kl_div(input, target, reduction=1, log_target=False):
     return _reduce(loss, reduction)
 
 
-@register_decomposition(ops.tp_margin_ranking_loss.default)
-def tp_margin_ranking_loss(input1, input2, target, margin=0.0, reduction=1):
-    return _reduce(tp.clamp(-target * (input1 - input2) + margin, min=0), reduction)
-
-
-@register_decomposition(ops.tp_soft_margin_loss.default)
-def tp_soft_margin_loss(input, target, reduction=1):
-    return _reduce(tp.log1p(tp.exp(-target * input)), reduction)
-
-
-@register_decomposition(ops.tp_hinge_embedding_loss.default)
-def tp_hinge_embedding_loss(input, target, margin=1.0, reduction=1):
-    zeros = tp.zeros_like(input)
-    margin_part = tp.where(target != 1, tp.clamp(margin - input, min=0), zeros)
-    self_part = tp.where(target != -1, input, zeros)
-    return _reduce(margin_part + self_part, reduction)
-
-
 @register_decomposition(ops.poisson_nll_loss.default)
-@register_decomposition(ops.tp_poisson_nll_loss.default)
-def tp_poisson_nll_loss(input, target, log_input=True, full=False, eps=1e-08, reduction=1):
+def poisson_nll_loss(input, target, log_input=True, full=False, eps=1e-08, reduction=1):
     if log_input:
         loss = tp.exp(input) - target * input
     else:

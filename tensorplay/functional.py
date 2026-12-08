@@ -3781,103 +3781,47 @@ def _scaled_dot_product_attention_backward_with_lse(grad_output, query, key, val
             return _captured
     return _C._scaled_dot_product_attention_backward_with_lse(grad_output, query, key, value, output, logsumexp, is_causal, impl)
 
-def tp_l1_loss(input, target, reduction=1):
+def l1_loss_backward(grad_output, input, target, reduction=1):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_l1_loss, (input, target, reduction), {})
+        _captured = _capture_call(l1_loss_backward, (grad_output, input, target, reduction), {})
         if _captured is not None:
             return _captured
-    return _C.tp_l1_loss(input, target, reduction)
+    return _C.l1_loss_backward(grad_output, input, target, reduction)
 
-def tp_l1_loss_backward(grad_output, input, target, reduction=1):
+def kl_div_backward(grad_output, input, target, reduction=1, log_target=False):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_l1_loss_backward, (grad_output, input, target, reduction), {})
+        _captured = _capture_call(kl_div_backward, (grad_output, input, target, reduction, log_target), {})
         if _captured is not None:
             return _captured
-    return _C.tp_l1_loss_backward(grad_output, input, target, reduction)
+    return _C.kl_div_backward(grad_output, input, target, reduction, log_target)
 
-def tp_kl_div(input, target, reduction=1, log_target=False):
+def margin_ranking_loss_backward(grad_output, input1, input2, target, margin=0.0, reduction=1):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_kl_div, (input, target, reduction, log_target), {})
+        _captured = _capture_call(margin_ranking_loss_backward, (grad_output, input1, input2, target, margin, reduction), {})
         if _captured is not None:
             return _captured
-    return _C.tp_kl_div(input, target, reduction, log_target)
+    return _C.margin_ranking_loss_backward(grad_output, input1, input2, target, margin, reduction)
 
-def tp_kl_div_backward(grad_output, input, target, reduction=1, log_target=False):
+def hinge_embedding_loss_backward(grad_output, input, target, margin=1.0, reduction=1):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_kl_div_backward, (grad_output, input, target, reduction, log_target), {})
+        _captured = _capture_call(hinge_embedding_loss_backward, (grad_output, input, target, margin, reduction), {})
         if _captured is not None:
             return _captured
-    return _C.tp_kl_div_backward(grad_output, input, target, reduction, log_target)
+    return _C.hinge_embedding_loss_backward(grad_output, input, target, margin, reduction)
 
-def tp_margin_ranking_loss(input1, input2, target, margin=0.0, reduction=1):
+def cosine_embedding_loss_backward(grad_output, input1, input2, target, margin=0.0, reduction=1):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_margin_ranking_loss, (input1, input2, target, margin, reduction), {})
+        _captured = _capture_call(cosine_embedding_loss_backward, (grad_output, input1, input2, target, margin, reduction), {})
         if _captured is not None:
             return _captured
-    return _C.tp_margin_ranking_loss(input1, input2, target, margin, reduction)
+    return _C.cosine_embedding_loss_backward(grad_output, input1, input2, target, margin, reduction)
 
-def tp_margin_ranking_loss_backward(grad_output, input1, input2, target, margin=0.0, reduction=1):
+def poisson_nll_loss_backward(grad_output, input, target, log_input=True, full=False, eps=1e-08, reduction=1):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_margin_ranking_loss_backward, (grad_output, input1, input2, target, margin, reduction), {})
+        _captured = _capture_call(poisson_nll_loss_backward, (grad_output, input, target, log_input, full, eps, reduction), {})
         if _captured is not None:
             return _captured
-    return _C.tp_margin_ranking_loss_backward(grad_output, input1, input2, target, margin, reduction)
-
-def tp_hinge_embedding_loss(input, target, margin=1.0, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_hinge_embedding_loss, (input, target, margin, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_hinge_embedding_loss(input, target, margin, reduction)
-
-def tp_hinge_embedding_loss_backward(grad_output, input, target, margin=1.0, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_hinge_embedding_loss_backward, (grad_output, input, target, margin, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_hinge_embedding_loss_backward(grad_output, input, target, margin, reduction)
-
-def tp_soft_margin_loss(input, target, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_soft_margin_loss, (input, target, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_soft_margin_loss(input, target, reduction)
-
-def tp_soft_margin_loss_backward(grad_output, input, target, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_soft_margin_loss_backward, (grad_output, input, target, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_soft_margin_loss_backward(grad_output, input, target, reduction)
-
-def tp_cosine_embedding_loss(input1, input2, target, margin=0.0, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_cosine_embedding_loss, (input1, input2, target, margin, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_cosine_embedding_loss(input1, input2, target, margin, reduction)
-
-def tp_cosine_embedding_loss_backward(grad_output, input1, input2, target, margin=0.0, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_cosine_embedding_loss_backward, (grad_output, input1, input2, target, margin, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_cosine_embedding_loss_backward(grad_output, input1, input2, target, margin, reduction)
-
-def tp_poisson_nll_loss(input, target, log_input=True, full=False, eps=1e-08, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_poisson_nll_loss, (input, target, log_input, full, eps, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_poisson_nll_loss(input, target, log_input, full, eps, reduction)
-
-def tp_poisson_nll_loss_backward(grad_output, input, target, log_input=True, full=False, eps=1e-08, reduction=1):
-    if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(tp_poisson_nll_loss_backward, (grad_output, input, target, log_input, full, eps, reduction), {})
-        if _captured is not None:
-            return _captured
-    return _C.tp_poisson_nll_loss_backward(grad_output, input, target, log_input, full, eps, reduction)
+    return _C.poisson_nll_loss_backward(grad_output, input, target, log_input, full, eps, reduction)
 
 def fft_fft(input, n=-1, dim=-1, norm='backward', *, out=None):
     if out is not None:

@@ -400,18 +400,18 @@ SAMPLES = {
     ),
     "rms_norm.default": lambda: ((_t(3, 4), [4], _unit(4), 1e-5), {}),
     # Losses (reduction 1 is the mean).
-    "tp_l1_loss.default": lambda: ((_t(3, 4), _t(3, 4), 1), {}),
-    "tp_kl_div.default": lambda: (
+    "l1_loss.default": lambda: ((_t(3, 4), _t(3, 4), 1), {}),
+    "kl_div.default": lambda: (
         (tp.log_softmax(_t(3, 4), 1), tp.softmax(_t(3, 4), 1), 1, False), {}
     ),
-    "tp_poisson_nll_loss.default": lambda: ((_t(3, 4), _unit(3, 4) * 4, True, True, 1e-8, 1), {}),
-    "tp_soft_margin_loss.default": lambda: (
+    "poisson_nll_loss.default": lambda: ((_t(3, 4), _unit(3, 4) * 4, True, True, 1e-8, 1), {}),
+    "soft_margin_loss.default": lambda: (
         (_t(3, 4), tp.tensor([[1.0, -1.0, 1.0, -1.0]] * 3), 1), {}
     ),
-    "tp_hinge_embedding_loss.default": lambda: (
+    "hinge_embedding_loss.default": lambda: (
         (_t(3, 4), tp.tensor([[1.0, -1.0, -1.0, 1.0]] * 3), 0.5, 1), {}
     ),
-    "tp_margin_ranking_loss.default": lambda: (
+    "margin_ranking_loss.default": lambda: (
         (_t(5), _t(5), tp.tensor([1.0, -1.0, 1.0, 1.0, -1.0]), 0.2, 1), {}
     ),
     # Activations, losses, and their backward plumbing.

@@ -675,22 +675,15 @@ TENSORPLAY_LIBRARY_IMPL(CUDA, LossKernels) {
            multilabel_soft_margin_loss_backward_cuda);
     m.impl("multilabel_soft_margin_loss_target_backward",
            multilabel_soft_margin_loss_target_backward_cuda);
-    m.impl("tp_l1_loss", tp_l1_loss_cuda);
-    m.impl("tp_l1_loss_backward", tp_l1_loss_backward_cuda);
-    m.impl("tp_kl_div", tp_kl_div_cuda);
-    m.impl("tp_kl_div_backward", tp_kl_div_backward_cuda);
-    m.impl("tp_margin_ranking_loss", tp_margin_ranking_loss_cuda);
-    m.impl("tp_margin_ranking_loss_backward", tp_margin_ranking_loss_backward_cuda);
-    m.impl("tp_hinge_embedding_loss", tp_hinge_embedding_loss_cuda);
-    m.impl("tp_hinge_embedding_loss_backward", tp_hinge_embedding_loss_backward_cuda);
-    m.impl("tp_soft_margin_loss", tp_soft_margin_loss_cuda);
-    m.impl("tp_soft_margin_loss_backward", tp_soft_margin_loss_backward_cuda);
-    m.impl("tp_cosine_embedding_loss", tp_cosine_embedding_loss_cuda);
-    m.impl("tp_cosine_embedding_loss_backward", tp_cosine_embedding_loss_backward_cuda);
-    m.impl("tp_poisson_nll_loss", tp_poisson_nll_loss_cuda);
-    m.impl("tp_poisson_nll_loss_backward", tp_poisson_nll_loss_backward_cuda);
+    m.impl("l1_loss_backward", tp_l1_loss_backward_cuda);
+    m.impl("kl_div_backward", tp_kl_div_backward_cuda);
+    m.impl("margin_ranking_loss_backward", tp_margin_ranking_loss_backward_cuda);
+    m.impl("hinge_embedding_loss_backward", tp_hinge_embedding_loss_backward_cuda);
+    m.impl("cosine_embedding_loss_backward", tp_cosine_embedding_loss_backward_cuda);
+    m.impl("poisson_nll_loss_backward", tp_poisson_nll_loss_backward_cuda);
 
-    // The plain names answer the same walk with the same reduction argument.
+    // The forward and backward entry points answer the same walk through the
+    // same kernels.
     m.impl("l1_loss", tp_l1_loss_cuda);
     m.impl("kl_div", tp_kl_div_cuda);
     m.impl("margin_ranking_loss", tp_margin_ranking_loss_cuda);

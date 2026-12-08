@@ -1147,9 +1147,8 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, LossKernels) {
       "binary_cross_entropy_with_logits_target_backward",
       &tensorplay::vulkan::ops::
           binary_cross_entropy_with_logits_target_backward_kernel);
-  m.impl("tp_l1_loss", &tensorplay::vulkan::ops::l1_loss_kernel);
   m.impl(
-      "tp_l1_loss_backward",
+      "l1_loss_backward",
       &tensorplay::vulkan::ops::l1_loss_backward_kernel);
   m.impl("l1_loss", &tensorplay::vulkan::ops::l1_loss_kernel);
   m.impl(
@@ -1162,9 +1161,8 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, LossKernels) {
   m.impl(
       "huber_loss_backward",
       &tensorplay::vulkan::ops::huber_loss_backward_kernel);
-  m.impl("tp_kl_div", &tensorplay::vulkan::ops::kl_div_kernel);
   m.impl(
-      "tp_kl_div_backward",
+      "kl_div_backward",
       &tensorplay::vulkan::ops::kl_div_backward_kernel);
   m.impl("kl_div", &tensorplay::vulkan::ops::kl_div_kernel);
 }

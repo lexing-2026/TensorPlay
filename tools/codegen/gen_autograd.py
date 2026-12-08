@@ -663,10 +663,10 @@ MANUAL_DERIVATIVES: dict[str, dict] = {
     "linalg_qr": {"saved": ["mode"], "saved_outputs": ["Q", "R"]},
     # The two-output loss backward kernels return one gradient per input
     # (LossBackward.h); the node receives one incoming gradient for each.
-    "tp_margin_ranking_loss_backward": {
+    "margin_ranking_loss_backward": {
         "saved": ["grad_output", "input1", "input2", "target", "margin", "reduction"],
         "node": "TpMarginRankingLossBackwardBackward"},
-    "tp_cosine_embedding_loss_backward": {
+    "cosine_embedding_loss_backward": {
         "saved": ["grad_output", "input1", "input2", "target", "margin", "reduction"],
         "node": "TpCosineEmbeddingLossBackwardBackward"},
     # Convolution and normalization backward kernels return one gradient per

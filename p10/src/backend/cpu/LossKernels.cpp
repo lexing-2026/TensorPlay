@@ -1639,29 +1639,21 @@ TENSORPLAY_LIBRARY_IMPL(CPU, LossKernels) {
     m.impl("mse_loss", mse_loss_kernel);
     m.impl("mse_loss_backward", mse_loss_backward_kernel);
 
-    m.impl("tp_l1_loss", l1_loss_kernel);
-    m.impl("tp_l1_loss_backward", l1_loss_backward_kernel);
+    m.impl("l1_loss_backward", l1_loss_backward_kernel);
     m.impl("smooth_l1_loss", smooth_l1_loss_cpu);
     m.impl("smooth_l1_loss_backward", smooth_l1_loss_backward_cpu);
     m.impl("huber_loss", huber_loss_cpu);
     m.impl("huber_loss_backward", huber_loss_backward_cpu);
-    m.impl("tp_kl_div", kl_div_kernel);
-    m.impl("tp_kl_div_backward", kl_div_backward_kernel);
+    m.impl("kl_div_backward", kl_div_backward_kernel);
     m.impl("binary_cross_entropy", binary_cross_entropy_cpu);
     m.impl("binary_cross_entropy_backward", binary_cross_entropy_backward_cpu);
-    m.impl("tp_margin_ranking_loss", margin_ranking_loss_kernel);
-    m.impl("tp_margin_ranking_loss_backward", margin_ranking_loss_backward_kernel);
-    m.impl("tp_hinge_embedding_loss", hinge_embedding_loss_kernel);
-    m.impl("tp_hinge_embedding_loss_backward", hinge_embedding_loss_backward_kernel);
-    m.impl("tp_soft_margin_loss", soft_margin_loss_kernel);
-    m.impl("tp_soft_margin_loss_backward", soft_margin_loss_backward_kernel);
-    m.impl("tp_cosine_embedding_loss", cosine_embedding_loss_kernel);
-    m.impl("tp_cosine_embedding_loss_backward", cosine_embedding_loss_backward_kernel);
-    m.impl("tp_poisson_nll_loss", poisson_nll_loss_kernel);
-    m.impl("tp_poisson_nll_loss_backward", poisson_nll_loss_backward_kernel);
+    m.impl("margin_ranking_loss_backward", margin_ranking_loss_backward_kernel);
+    m.impl("hinge_embedding_loss_backward", hinge_embedding_loss_backward_kernel);
+    m.impl("cosine_embedding_loss_backward", cosine_embedding_loss_backward_kernel);
+    m.impl("poisson_nll_loss_backward", poisson_nll_loss_backward_kernel);
 
-    // The plain names answer the same walk with the same reduction argument:
-    // the two spellings differ only in that the folded twins were added later.
+    // The forward and backward entry points answer the same walk through the
+    // same kernels.
     m.impl("l1_loss", l1_loss_kernel);
     m.impl("kl_div", kl_div_kernel);
     m.impl("margin_ranking_loss", margin_ranking_loss_kernel);

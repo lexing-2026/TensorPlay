@@ -19261,7 +19261,7 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
             deviation = self._deviation(payload, labels)
             for reduction in (0, 1, 2):
                 with self.subTest(shape=shape, reduction=reduction):
-                    got = F.tp_l1_loss(
+                    got = F.l1_loss(
                         self._device(payload), self._device(labels),
                         reduction).cpu().numpy()
                     np.testing.assert_allclose(
@@ -19276,10 +19276,10 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
         deviation = self._deviation(payload, labels)
         for reduction in (0, 1, 2):
             with self.subTest(reduction=reduction):
-                on_device = F.tp_l1_loss(
+                on_device = F.l1_loss(
                     self._device(payload), self._device(labels),
                     reduction).cpu().numpy()
-                answered = F.tp_l1_loss(
+                answered = F.l1_loss(
                     self._host(payload), self._host(labels),
                     reduction).cpu().numpy()
                 np.testing.assert_allclose(
@@ -19294,12 +19294,12 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
         payload = self._plane(rng, (2, 3, 4))
         labels = self._plane(rng, (3, 1))
         with self.subTest(kind="a plane narrower than the payload"):
-            got = F.tp_l1_loss(self._device(payload), self._device(labels), 1)
+            got = F.l1_loss(self._device(payload), self._device(labels), 1)
             np.testing.assert_allclose(
                 got.cpu().numpy(), self._deviation(payload, labels).mean(),
                 rtol=2e-3, atol=2e-3)
         with self.subTest(kind="a label lane that repeats"):
-            got = F.tp_l1_loss(
+            got = F.l1_loss(
                 self._device(np.array([1.5, -2.0, 0.25], np.float32)),
                 self._device(np.array(0.5, np.float32)), 2)
             np.testing.assert_allclose(
@@ -19315,7 +19315,7 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
             incoming = (rng.random(shape) - 0.5).astype(np.float32)
             for reduction in (0, 1, 2):
                 with self.subTest(shape=shape, reduction=reduction):
-                    got = F.tp_l1_loss_backward(
+                    got = F.l1_loss_backward(
                         self._device(incoming), self._device(payload),
                         self._device(labels), reduction).cpu().numpy()
                     np.testing.assert_allclose(
@@ -19326,7 +19326,7 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
         with self.subTest(kind="an incoming carried as one lane"):
             payload = self._plane(rng, (2, 5))
             labels = self._plane(rng, (2, 5))
-            got = F.tp_l1_loss_backward(
+            got = F.l1_loss_backward(
                 self._device(np.array(0.75, np.float32)),
                 self._device(payload), self._device(labels), 1).cpu().numpy()
             np.testing.assert_allclose(
@@ -19334,7 +19334,7 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
                 self._deviation_gradient(payload, labels, 0.75, 1),
                 rtol=2e-3, atol=2e-3)
         with self.subTest(kind="a lane that matches exactly"):
-            got = F.tp_l1_loss_backward(
+            got = F.l1_loss_backward(
                 self._device(np.ones(3, np.float32)),
                 self._device(np.array([1.0, 2.0, 3.0], np.float32)),
                 self._device(np.array([1.0, 0.0, 0.0], np.float32)),
@@ -19362,18 +19362,18 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
         payload = self._plane(rng, (3, 4)).astype(np.float16)
         labels = self._plane(rng, (3, 4)).astype(np.float16)
         with self.subTest(kind="an unreduced deviation kept narrow"):
-            answered = F.tp_l1_loss(self._device(payload), self._device(labels), 0)
+            answered = F.l1_loss(self._device(payload), self._device(labels), 0)
             self.assertEqual(answered.dtype, tensorplay.float16)
         with self.subTest(kind="an average kept narrow"):
-            average = F.tp_l1_loss(self._device(payload), self._device(labels), 1)
+            average = F.l1_loss(self._device(payload), self._device(labels), 1)
             self.assertEqual(average.dtype, tensorplay.float16)
         with self.subTest(kind="a gradient kept narrow"):
-            gradient = F.tp_l1_loss_backward(
+            gradient = F.l1_loss_backward(
                 self._device(np.ones((3, 4), np.float16)),
                 self._device(payload), self._device(labels), 1)
             self.assertEqual(gradient.dtype, tensorplay.float16)
         with self.subTest(kind="a narrow answer close to the wide one"):
-            narrow = F.tp_l1_loss(
+            narrow = F.l1_loss(
                 self._device(payload), self._device(labels), 1).cpu().numpy()
             np.testing.assert_allclose(
                 narrow,
@@ -19385,14 +19385,14 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
         import tensorplay.functional as F
         empty = np.zeros((0, 4), np.float32)
         with self.subTest(kind="an average of nothing"):
-            average = F.tp_l1_loss(self._device(empty), self._device(empty), 1)
+            average = F.l1_loss(self._device(empty), self._device(empty), 1)
             self.assertEqual(tuple(average.shape), ())
             self.assertTrue(np.isnan(average.cpu().numpy()))
         with self.subTest(kind="a total of nothing"):
-            total = F.tp_l1_loss(self._device(empty), self._device(empty), 2)
+            total = F.l1_loss(self._device(empty), self._device(empty), 2)
             self.assertEqual(float(total.cpu().numpy()), 0.0)
         with self.subTest(kind="an unreduced plane of nothing"):
-            answered = F.tp_l1_loss(self._device(empty), self._device(empty), 0)
+            answered = F.l1_loss(self._device(empty), self._device(empty), 0)
             self.assertEqual(tuple(answered.shape), (0, 4))
 
     def test_a_lane_that_is_not_a_number_carries_through(self):
@@ -19402,18 +19402,18 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
         payload = np.array([0.5, np.nan, -1.0], np.float32)
         labels = np.array([0.0, 1.0, 2.0], np.float32)
         with self.subTest(kind="an unreduced deviation"):
-            got = F.tp_l1_loss(self._device(payload), self._device(labels), 0)
+            got = F.l1_loss(self._device(payload), self._device(labels), 0)
             np.testing.assert_allclose(
                 got.cpu().numpy(), np.array([0.5, np.nan, 3.0]),
                 rtol=2e-3, atol=2e-3, equal_nan=True)
         with self.subTest(kind="an average that carries it"):
-            average = F.tp_l1_loss(self._device(payload), self._device(labels), 1)
+            average = F.l1_loss(self._device(payload), self._device(labels), 1)
             self.assertTrue(np.isnan(float(average.cpu().numpy())))
         with self.subTest(kind="a gradient on the missing lane"):
             # The fold a gradient is taken from answers zero for a lane that is
             # not a number, so the missing lane hands back no slope rather than
             # carrying the gap into the gradient.
-            gradient = F.tp_l1_loss_backward(
+            gradient = F.l1_loss_backward(
                 self._device(np.ones(3, np.float32)), self._device(payload),
                 self._device(labels), 0).cpu().numpy()
             np.testing.assert_allclose(gradient, np.array([1.0, 0.0, -1.0]))
@@ -19424,19 +19424,19 @@ class TestVulkanAbsoluteDeviationLoss(unittest.TestCase):
         labels = self._device(np.array([0.0, 1.0], np.float32))
         with self.subTest(kind="an unknown reduction"):
             with self.assertRaisesRegex(RuntimeError, "invalid reduction mode"):
-                F.tp_l1_loss(payload, labels, 5)
+                F.l1_loss(payload, labels, 5)
         with self.subTest(kind="a gradient with an unknown reduction"):
             with self.assertRaisesRegex(RuntimeError, "invalid reduction mode"):
-                F.tp_l1_loss_backward(
+                F.l1_loss_backward(
                     self._device(np.ones(2, np.float32)), payload, labels, 3)
         with self.subTest(kind="a count"):
             with self.assertRaisesRegex(RuntimeError, "Float32 and Float16"):
-                F.tp_l1_loss(
+                F.l1_loss(
                     self._device(np.arange(4, dtype=np.int64)),
                     self._device(np.zeros(4, dtype=np.int64)), 1)
         with self.subTest(kind="a count being graduated"):
             with self.assertRaisesRegex(RuntimeError, "Float32 and Float16"):
-                F.tp_l1_loss_backward(
+                F.l1_loss_backward(
                     self._device(np.ones(4, np.float32)),
                     self._device(np.arange(4, dtype=np.int32)),
                     self._device(np.zeros(4, dtype=np.int32)), 1)
@@ -19806,7 +19806,7 @@ class TestVulkanDivergenceLoss(unittest.TestCase):
                 for reduction in (0, 1, 2):
                     with self.subTest(shape=shape, reduction=reduction,
                                       log_weights=log_weights):
-                        got = F.tp_kl_div(
+                        got = F.kl_div(
                             self._device(read), self._device(weights),
                             reduction, log_weights).cpu().numpy()
                         np.testing.assert_allclose(
@@ -19821,13 +19821,13 @@ class TestVulkanDivergenceLoss(unittest.TestCase):
         weights = np.array([0.0, 0.0, 0.0, 1.0, 0.5, 0.5], np.float32)
         with self.subTest(kind="a weight of nothing on a plain read"):
             np.testing.assert_allclose(
-                F.tp_kl_div(self._device(read), self._device(weights), 0,
+                F.kl_div(self._device(read), self._device(weights), 0,
                             False).cpu().numpy(),
                 self._divergence(read, weights, False),
                 rtol=2e-3, atol=2e-3, equal_nan=True)
         with self.subTest(kind="the same read taken as a log-likelihood"):
             np.testing.assert_allclose(
-                F.tp_kl_div(self._device(read), self._device(weights), 0,
+                F.kl_div(self._device(read), self._device(weights), 0,
                             True).cpu().numpy(),
                 self._divergence(read, weights, True),
                 rtol=2e-3, atol=2e-3, equal_nan=True)
@@ -19845,7 +19845,7 @@ class TestVulkanDivergenceLoss(unittest.TestCase):
                 for reduction in (0, 1, 2):
                     with self.subTest(shape=shape, reduction=reduction,
                                       log_weights=log_weights):
-                        got = F.tp_kl_div_backward(
+                        got = F.kl_div_backward(
                             self._device(incoming), self._device(read),
                             self._device(weights), reduction,
                             log_weights).cpu().numpy()
@@ -19867,19 +19867,19 @@ class TestVulkanDivergenceLoss(unittest.TestCase):
                 with self.subTest(kind="the loss", reduction=reduction,
                                   log_weights=log_weights):
                     np.testing.assert_allclose(
-                        F.tp_kl_div(self._device(read), self._device(weights),
+                        F.kl_div(self._device(read), self._device(weights),
                                     reduction, log_weights).cpu().numpy(),
-                        F.tp_kl_div(self._host(read), self._host(weights),
+                        F.kl_div(self._host(read), self._host(weights),
                                     reduction, log_weights).cpu().numpy(),
                         rtol=2e-3, atol=2e-3)
                 with self.subTest(kind="the gradient", reduction=reduction,
                                   log_weights=log_weights):
                     np.testing.assert_allclose(
-                        F.tp_kl_div_backward(
+                        F.kl_div_backward(
                             self._device(incoming), self._device(read),
                             self._device(weights), reduction,
                             log_weights).cpu().numpy(),
-                        F.tp_kl_div_backward(
+                        F.kl_div_backward(
                             self._host(incoming), self._host(read),
                             self._host(weights), reduction,
                             log_weights).cpu().numpy(),
@@ -19891,20 +19891,20 @@ class TestVulkanDivergenceLoss(unittest.TestCase):
         read = self._read(rng, (2, 5)).astype(np.float16)
         weights = self._carried(rng, (2, 5)).astype(np.float16)
         with self.subTest(kind="an unreduced divergence kept narrow"):
-            answered = F.tp_kl_div(self._device(read), self._device(weights), 0,
+            answered = F.kl_div(self._device(read), self._device(weights), 0,
                                    False)
             self.assertEqual(answered.dtype, tensorplay.float16)
         with self.subTest(kind="an averaged divergence kept narrow"):
-            average = F.tp_kl_div(self._device(read), self._device(weights), 1,
+            average = F.kl_div(self._device(read), self._device(weights), 1,
                                   True)
             self.assertEqual(average.dtype, tensorplay.float16)
         with self.subTest(kind="a gradient kept narrow"):
-            gradient = F.tp_kl_div_backward(
+            gradient = F.kl_div_backward(
                 self._device(np.ones((2, 5), np.float16)), self._device(read),
                 self._device(weights), 1, False)
             self.assertEqual(gradient.dtype, tensorplay.float16)
         with self.subTest(kind="a narrow answer close to the wide one"):
-            narrow = F.tp_kl_div(
+            narrow = F.kl_div(
                 self._device(read), self._device(weights), 1,
                 False).cpu().numpy()
             np.testing.assert_allclose(
@@ -19918,16 +19918,16 @@ class TestVulkanDivergenceLoss(unittest.TestCase):
         import tensorplay.functional as F
         empty = np.zeros((0, 4), np.float32)
         with self.subTest(kind="an average of nothing"):
-            average = F.tp_kl_div(self._device(empty), self._device(empty), 1,
+            average = F.kl_div(self._device(empty), self._device(empty), 1,
                                   False)
             self.assertEqual(tuple(average.shape), ())
             self.assertTrue(np.isnan(average.cpu().numpy()))
         with self.subTest(kind="a total of nothing"):
-            total = F.tp_kl_div(self._device(empty), self._device(empty), 2,
+            total = F.kl_div(self._device(empty), self._device(empty), 2,
                                 False)
             self.assertEqual(float(total.cpu().numpy()), 0.0)
         with self.subTest(kind="an unreduced plane of nothing"):
-            answered = F.tp_kl_div(self._device(empty), self._device(empty), 0,
+            answered = F.kl_div(self._device(empty), self._device(empty), 0,
                                    True)
             self.assertEqual(tuple(answered.shape), (0, 4))
 
@@ -19956,20 +19956,20 @@ class TestVulkanDivergenceLoss(unittest.TestCase):
         weights = self._device(np.array([0.4, 0.6], np.float32))
         with self.subTest(kind="an unknown reduction"):
             with self.assertRaisesRegex(RuntimeError, "invalid reduction mode"):
-                F.tp_kl_div(read, weights, 5, False)
+                F.kl_div(read, weights, 5, False)
         with self.subTest(kind="a gradient with an unknown reduction"):
             with self.assertRaisesRegex(RuntimeError, "invalid reduction mode"):
-                F.tp_kl_div_backward(
+                F.kl_div_backward(
                     self._device(np.ones(2, np.float32)), read, weights, 3,
                     False)
         with self.subTest(kind="a count being read"):
             with self.assertRaisesRegex(RuntimeError, "Float32 and Float16"):
-                F.tp_kl_div(
+                F.kl_div(
                     self._device(np.arange(4, dtype=np.int64)),
                     self._device(np.zeros(4, dtype=np.int64)), 1, False)
         with self.subTest(kind="a count carrying the weight"):
             with self.assertRaisesRegex(RuntimeError, "Float32 and Float16"):
-                F.tp_kl_div(
+                F.kl_div(
                     self._device(np.zeros(4, np.float32)),
                     self._device(np.arange(4, dtype=np.int32)), 1, True)
 

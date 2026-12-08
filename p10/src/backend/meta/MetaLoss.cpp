@@ -592,17 +592,10 @@ TENSORPLAY_LIBRARY_IMPL(Meta, MetaLoss) {
     m.impl("mse_loss", mse_loss_kernel);
     m.impl("binary_cross_entropy", binary_cross_entropy_kernel);
     m.impl("smooth_l1_loss", smooth_l1_loss_kernel);
-    m.impl("tp_l1_loss", l1_loss_kernel);
-    m.impl("tp_kl_div", kl_div_kernel);
-    m.impl("tp_poisson_nll_loss", poisson_nll_loss_kernel);
     m.impl("nll_loss_forward", nll_loss_kernel);
     m.impl("huber_loss", huber_loss_kernel);
     m.impl("huber_loss_backward", huber_loss_backward_kernel);
     m.impl("smooth_l1_loss_backward", smooth_l1_loss_backward_kernel);
-    m.impl("tp_soft_margin_loss", soft_margin_loss_kernel);
-    m.impl("tp_hinge_embedding_loss", hinge_embedding_loss_kernel);
-    m.impl("tp_margin_ranking_loss", margin_ranking_loss_kernel);
-    m.impl("tp_cosine_embedding_loss", cosine_embedding_loss_kernel);
     m.impl("multi_margin_loss", multi_margin_loss_kernel);
     m.impl("multilabel_margin_loss_forward",
            multilabel_margin_loss_forward_kernel);

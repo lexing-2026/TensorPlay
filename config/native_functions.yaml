@@ -2792,72 +2792,32 @@
 # the enum form (0=none, 1=mean, 2=sum).
 # ---------------------------------------------------------------------------
 
-- func: tp_l1_loss(Tensor input, Tensor target, int64_t reduction=1) -> Tensor
-  variants: function
-  dispatch:
-    CPU: l1_loss_kernel
-
-- func: tp_l1_loss_backward(Tensor grad_output, Tensor input, Tensor target, int64_t reduction=1) -> Tensor
+- func: l1_loss_backward(Tensor grad_output, Tensor input, Tensor target, int64_t reduction=1) -> Tensor
   variants: function
   dispatch:
     CPU: l1_loss_backward_kernel
 
-- func: tp_kl_div(Tensor input, Tensor target, int64_t reduction=1, bool log_target=false) -> Tensor
-  variants: function
-  dispatch:
-    CPU: kl_div_kernel
-
-- func: tp_kl_div_backward(Tensor grad_output, Tensor input, Tensor target, int64_t reduction=1, bool log_target=false) -> Tensor
+- func: kl_div_backward(Tensor grad_output, Tensor input, Tensor target, int64_t reduction=1, bool log_target=false) -> Tensor
   variants: function
   dispatch:
     CPU: kl_div_backward_kernel
 
-- func: tp_margin_ranking_loss(Tensor input1, Tensor input2, Tensor target, float margin=0.0, int64_t reduction=1) -> Tensor
-  variants: function
-  dispatch:
-    CPU: margin_ranking_loss_kernel
-
-- func: tp_margin_ranking_loss_backward(Tensor grad_output, Tensor input1, Tensor input2, Tensor target, float margin=0.0, int64_t reduction=1) -> (Tensor grad_input1, Tensor grad_input2)
+- func: margin_ranking_loss_backward(Tensor grad_output, Tensor input1, Tensor input2, Tensor target, float margin=0.0, int64_t reduction=1) -> (Tensor grad_input1, Tensor grad_input2)
   variants: function
   dispatch:
     CPU: margin_ranking_loss_backward_kernel
 
-- func: tp_hinge_embedding_loss(Tensor input, Tensor target, float margin=1.0, int64_t reduction=1) -> Tensor
-  variants: function
-  dispatch:
-    CPU: hinge_embedding_loss_kernel
-
-- func: tp_hinge_embedding_loss_backward(Tensor grad_output, Tensor input, Tensor target, float margin=1.0, int64_t reduction=1) -> Tensor
+- func: hinge_embedding_loss_backward(Tensor grad_output, Tensor input, Tensor target, float margin=1.0, int64_t reduction=1) -> Tensor
   variants: function
   dispatch:
     CPU: hinge_embedding_loss_backward_kernel
 
-- func: tp_soft_margin_loss(Tensor input, Tensor target, int64_t reduction=1) -> Tensor
-  variants: function
-  dispatch:
-    CPU: soft_margin_loss_kernel
-
-- func: tp_soft_margin_loss_backward(Tensor grad_output, Tensor input, Tensor target, int64_t reduction=1) -> Tensor
-  variants: function
-  dispatch:
-    CPU: soft_margin_loss_backward_kernel
-
-- func: tp_cosine_embedding_loss(Tensor input1, Tensor input2, Tensor target, float margin=0.0, int64_t reduction=1) -> Tensor
-  variants: function
-  dispatch:
-    CPU: cosine_embedding_loss_kernel
-
-- func: tp_cosine_embedding_loss_backward(Tensor grad_output, Tensor input1, Tensor input2, Tensor target, float margin=0.0, int64_t reduction=1) -> (Tensor grad_input1, Tensor grad_input2)
+- func: cosine_embedding_loss_backward(Tensor grad_output, Tensor input1, Tensor input2, Tensor target, float margin=0.0, int64_t reduction=1) -> (Tensor grad_input1, Tensor grad_input2)
   variants: function
   dispatch:
     CPU: cosine_embedding_loss_backward_kernel
 
-- func: tp_poisson_nll_loss(Tensor input, Tensor target, bool log_input=true, bool full=false, float eps=1e-08, int64_t reduction=1) -> Tensor
-  variants: function
-  dispatch:
-    CPU: poisson_nll_loss_kernel
-
-- func: tp_poisson_nll_loss_backward(Tensor grad_output, Tensor input, Tensor target, bool log_input=true, bool full=false, float eps=1e-08, int64_t reduction=1) -> Tensor
+- func: poisson_nll_loss_backward(Tensor grad_output, Tensor input, Tensor target, bool log_input=true, bool full=false, float eps=1e-08, int64_t reduction=1) -> Tensor
   variants: function
   dispatch:
     CPU: poisson_nll_loss_backward_kernel
