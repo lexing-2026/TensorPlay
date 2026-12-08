@@ -552,6 +552,8 @@ Tensor extremum_one_axis(
     buffer_shader = is_half ? "reduce_max_buffer_half" : "reduce_max_buffer";
   } else if (kind == ExtremumKind::kMin) {
     buffer_shader = is_half ? "reduce_min_buffer_half" : "reduce_min_buffer";
+  } else if (kind == ExtremumKind::kProd && !is_half) {
+    buffer_shader = "reduce_prod_buffer";
   }
   if (v_input.storage_type() == api::StorageType::BUFFER &&
       buffer_shader != nullptr) {

@@ -2317,6 +2317,10 @@ reduce_extremum_buffer:
     GREATER: 1
   - NAME: reduce_min_buffer
     GREATER: 0
+reduce_prod_buffer:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: reduce_prod_buffer
 reduce_extremum_buffer_half:
   parameter_names_with_default_values:
     GREATER: 1
