@@ -1655,9 +1655,11 @@ std::tuple<Tensor, Tensor> histogram_bin_ct_kernel(
                 lo = static_cast<float>(outer.first);
                 hi = static_cast<float>(outer.second);
             }
+            // The outer pair already widened an empty or degenerate range,
+            // so an empty walk or an all-equal input takes it as it stands.
             if (!(n > 0) || !(hi > lo)) {
-                lo = static_cast<float>(outer.first) - 0.5f;
-                hi = static_cast<float>(outer.second) + 0.5f;
+                lo = static_cast<float>(outer.first);
+                hi = static_cast<float>(outer.second);
             }
             for (int64_t i = 0; i <= bins; ++i)
                 ep[i] = lo + (hi - lo) * static_cast<float>(i) / static_cast<float>(bins);
@@ -1687,8 +1689,8 @@ std::tuple<Tensor, Tensor> histogram_bin_ct_kernel(
                 hi = outer.second;
             }
             if (!(n > 0) || !(hi > lo)) {
-                lo = outer.first - 0.5;
-                hi = outer.second + 0.5;
+                lo = outer.first;
+                hi = outer.second;
             }
             for (int64_t i = 0; i <= bins; ++i)
                 ep[i] = lo + (hi - lo) * static_cast<double>(i) / static_cast<double>(bins);
