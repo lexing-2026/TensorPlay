@@ -22021,5 +22021,125 @@ class TestVulkanPad(unittest.TestCase):
                 self._forward(f"{mode} float16", halves, (1, 2, 2, 1), mode)
 
 
+class TestVulkanRandomizedRelu(unittest.TestCase):
+    """The randomized rectifier draws its slope and keeps it for the gradient.
+
+    Training writes one factor per non-positive element into the noise plane
+    and a unit factor wherever the value already passes through; the answer
+    repeats that plane.  Eval draws nothing and scales the non-positive side
+    by the midpoint of the bounds, and the gradient follows whichever factor
+    the forward pass left in the plane.
+    """
+
+    def _pair(self, operand, lower, upper):
+        host = tensorplay.from_numpy(operand.copy()).requires_grad_(True)
+        device = tensorplay.from_numpy(operand.copy()).to(
+            "vulkan").requires_grad_(True)
+        return host, device
+
+    def test_eval_agrees_with_the_host(self):
+        rng = np.random.default_rng(31)
+        operand = rng.standard_normal((2, 3, 4)).astype(np.float32)
+        operand[0, 0, 0] = 0.0
+        for dtype in (np.float32, np.float16):
+            values = operand.astype(dtype)
+            lower, upper = 0.1, 0.3
+            host, device = self._pair(values, lower, upper)
+            host_answer = tensorplay.nn.functional.rrelu(
+                host, lower, upper, False)
+            device_answer = tensorplay.nn.functional.rrelu(
+                device, lower, upper, False)
+            tolerance = 1e-3 if dtype == np.float16 else 1e-6
+            np.testing.assert_allclose(
+                device_answer.detach().cpu().numpy().astype(np.float32),
+                host_answer.detach().numpy().astype(np.float32),
+                rtol=tolerance, atol=tolerance,
+                err_msg=f"{dtype.__name__}: the eval answer differs")
+            incoming = rng.standard_normal(
+                tuple(host_answer.shape)).astype(dtype)
+            host_answer.backward(
+                tensorplay.from_numpy(incoming.copy()))
+            device_answer.backward(
+                tensorplay.from_numpy(incoming.copy()).to("vulkan"))
+            np.testing.assert_allclose(
+                device.grad.cpu().numpy().astype(np.float32),
+                host.grad.numpy().astype(np.float32),
+                rtol=tolerance, atol=tolerance,
+                err_msg=f"{dtype.__name__}: the eval gradient differs")
+
+    def test_training_keeps_one_factor_per_element(self):
+        rng = np.random.default_rng(32)
+        operand = rng.standard_normal((3, 4)).astype(np.float32)
+        operand[0, 0] = 0.0
+        lower, upper = 0.125, 0.3
+        for dtype, torch_dtype in ((np.float32, tensorplay.float32),
+                                   (np.float16, tensorplay.float16)):
+            values = operand.astype(dtype)
+            slice_ = tensorplay.from_numpy(values.copy()).to("vulkan")
+            noise = tensorplay.zeros((3, 4), dtype=torch_dtype,
+                                     device="vulkan")
+            answer = tensorplay.rrelu_with_noise(
+                slice_, noise, lower, upper, True)
+            drawn = noise.cpu().numpy().astype(np.float32)
+            answer_values = answer.cpu().numpy().astype(np.float32)
+            tolerance = 1e-3 if dtype == np.float16 else 1e-6
+            np.testing.assert_array_equal(
+                drawn[operand > 0], np.ones_like(drawn[operand > 0]),
+                err_msg=f"{dtype.__name__}: a positive value kept a slope")
+            non_positive = drawn[operand <= 0]
+            self.assertTrue(
+                np.all(non_positive >= lower) and
+                np.all(non_positive <= upper),
+                f"{dtype.__name__}: a drawn slope left the bounds")
+            expected = np.where(operand > 0, operand,
+                                operand * drawn)
+            np.testing.assert_allclose(
+                answer_values, expected, rtol=tolerance, atol=tolerance,
+                err_msg=f"{dtype.__name__}: the answer ignores the slope")
+
+    def test_the_gradient_reads_the_saved_slope(self):
+        rng = np.random.default_rng(33)
+        operand = rng.standard_normal((3, 4)).astype(np.float32)
+        lower, upper = 0.1, 0.3
+        noise_values = rng.uniform(lower, upper, (3, 4)).astype(np.float32)
+        noise_values[operand > 0] = 1.0
+        incoming = rng.standard_normal((3, 4)).astype(np.float32)
+        device_grad = tensorplay.rrelu_with_noise_backward(
+            tensorplay.from_numpy(incoming.copy()).to("vulkan"),
+            tensorplay.from_numpy(operand.copy()).to("vulkan"),
+            tensorplay.from_numpy(noise_values.copy()).to("vulkan"),
+            lower, upper, True, False)
+        np.testing.assert_allclose(
+            device_grad.cpu().numpy(), incoming * noise_values,
+            rtol=1e-6, atol=1e-6,
+            err_msg="the gradient ignored the saved slope")
+
+        # Eval reads the midpoint slope instead of the plane.
+        mean = (lower + upper) / 2.0
+        expected = incoming * np.where(operand > 0, 1.0, mean)
+        device_eval = tensorplay.rrelu_with_noise_backward(
+            tensorplay.from_numpy(incoming.copy()).to("vulkan"),
+            tensorplay.from_numpy(operand.copy()).to("vulkan"),
+            tensorplay.from_numpy(noise_values.copy()).to("vulkan"),
+            lower, upper, False, False)
+        np.testing.assert_allclose(
+            device_eval.cpu().numpy(), expected, rtol=1e-6, atol=1e-6,
+            err_msg="the eval gradient used the wrong slope")
+
+    def test_the_in_place_form_answers_in_the_same_tensor(self):
+        rng = np.random.default_rng(34)
+        operand = rng.standard_normal((2, 5)).astype(np.float32)
+        lower, upper = 0.1, 0.3
+        device = tensorplay.from_numpy(operand.copy()).to("vulkan")
+        answer = tensorplay.nn.functional.rrelu(
+            device, lower, upper, False, inplace=True)
+        self.assertIs(answer, device)
+        host = tensorplay.nn.functional.rrelu(
+            tensorplay.from_numpy(operand.copy()), lower, upper, False)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.numpy(), rtol=1e-6, atol=1e-6,
+            err_msg="the in-place form swept a different branch")
+
+
 if __name__ == "__main__":
     unittest.main()
