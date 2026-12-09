@@ -22141,5 +22141,183 @@ class TestVulkanRandomizedRelu(unittest.TestCase):
             err_msg="the in-place form swept a different branch")
 
 
+class TestVulkanUnfoldFold(unittest.TestCase):
+    """The unfolding and the folding walk one element per position.
+
+    Unfolding answers each window slot from the single operand element the
+    window places there, and folding answers each operand position with the
+    sum of every window that reached it.  Neither walk assigns two results to
+    one position, so overlapping windows need no accumulation order.
+    """
+
+    def _device(self, array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array)).to("vulkan")
+
+    def _host(self, array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array))
+
+    def test_the_unfolding_copies_the_host(self):
+        rng = np.random.default_rng(41)
+        cases = [
+            ((3, 5, 6), (3, 3), (1, 1), (1, 1), (1, 1)),
+            ((1, 3, 7, 7), (3, 3), (1, 1), (1, 1), (2, 2)),
+            ((2, 4, 6, 5), (2, 3), (2, 1), (0, 1), (1, 2)),
+            ((2, 2, 4, 4), (1, 1), (1, 1), (0, 0), (1, 1)),
+            ((1, 1, 3, 9), (3, 2), (1, 3), (2, 0), (1, 4)),
+        ]
+        for shape, kernel, dilation, padding, stride in cases:
+            values = rng.standard_normal(shape).astype(np.float32)
+            with self.subTest(shape=shape, kernel=kernel, stride=stride):
+                host = tensorplay.im2col(
+                    self._host(values), list(kernel), list(dilation),
+                    list(padding), list(stride))
+                device = tensorplay.im2col(
+                    self._device(values), list(kernel), list(dilation),
+                    list(padding), list(stride))
+                self.assertEqual(tuple(device.shape), tuple(host.shape))
+                np.testing.assert_array_equal(
+                    device.cpu().numpy(), host.numpy(),
+                    err_msg="the unfolding placed a different element")
+
+    def test_the_folding_sums_every_window(self):
+        rng = np.random.default_rng(42)
+        cases = [
+            ((3, 5, 6), (3, 3), (1, 1), (1, 1), (1, 1)),
+            ((1, 3, 7, 7), (3, 3), (1, 1), (1, 1), (2, 2)),
+            ((2, 4, 6, 5), (2, 3), (2, 1), (0, 1), (1, 2)),
+            ((2, 2, 4, 4), (2, 2), (1, 1), (1, 1), (2, 2)),
+        ]
+        for shape, kernel, dilation, padding, stride in cases:
+            values = rng.standard_normal(shape).astype(np.float32)
+            spatial = list(shape[-2:])
+            window = list(kernel)
+            sheet = tensorplay.im2col(
+                self._host(values), window, list(dilation), list(padding),
+                list(stride))
+            folded = rng.standard_normal(
+                tuple(sheet.shape)).astype(np.float32)
+            with self.subTest(shape=shape, kernel=kernel, stride=stride):
+                host = tensorplay.col2im(
+                    self._host(folded), spatial, window, list(dilation),
+                    list(padding), list(stride))
+                device = tensorplay.col2im(
+                    self._device(folded), spatial, window, list(dilation),
+                    list(padding), list(stride))
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.numpy(), rtol=1e-6, atol=1e-6,
+                    err_msg="the folding dropped a covering window")
+
+    def test_the_gradient_swaps_the_two_walks(self):
+        rng = np.random.default_rng(43)
+        values = rng.standard_normal((2, 3, 5, 5)).astype(np.float32)
+        host = self._host(values).requires_grad_(True)
+        device = self._device(values).requires_grad_(True)
+        host_sheet = tensorplay.im2col(host, [3, 3], [1, 1], [1, 1], [2, 2])
+        device_sheet = tensorplay.im2col(device, [3, 3], [1, 1], [1, 1], [2, 2])
+        incoming = rng.standard_normal(
+            tuple(host_sheet.shape)).astype(np.float32)
+        host_sheet.backward(self._host(incoming))
+        device_sheet.backward(self._device(incoming))
+        np.testing.assert_allclose(
+            device.grad.cpu().numpy(), host.grad.numpy(), rtol=1e-6,
+            atol=1e-6, err_msg="the unfolding gradient is not a folding")
+
+        folded = rng.standard_normal((2, 3 * 9, 25)).astype(np.float32)
+        host_c = self._host(folded).requires_grad_(True)
+        device_c = self._device(folded).requires_grad_(True)
+        host_out = tensorplay.col2im(host_c, [5, 5], [3, 3], [1, 1], [1, 1],
+                                     [1, 1])
+        device_out = tensorplay.col2im(device_c, [5, 5], [3, 3], [1, 1],
+                                       [1, 1], [1, 1])
+        incoming = rng.standard_normal(
+            tuple(host_out.shape)).astype(np.float32)
+        host_out.backward(self._host(incoming))
+        device_out.backward(self._device(incoming))
+        np.testing.assert_allclose(
+            device_c.grad.cpu().numpy(), host_c.grad.numpy(), rtol=1e-6,
+            atol=1e-6, err_msg="the folding gradient is not an unfolding")
+
+    def test_the_narrow_plan_is_widened_once(self):
+        rng = np.random.default_rng(44)
+        values = rng.standard_normal((1, 2, 6, 6)).astype(np.float16)
+        host = tensorplay.im2col(self._host(values), [3, 3], [1, 1], [1, 1],
+                                 [2, 2])
+        device = tensorplay.im2col(self._device(values), [3, 3], [1, 1],
+                                   [1, 1], [2, 2])
+        self.assertEqual(device.dtype, tensorplay.float16)
+        np.testing.assert_allclose(
+            device.cpu().numpy().astype(np.float32),
+            host.numpy().astype(np.float32), rtol=2e-3, atol=2e-3,
+            err_msg="the narrow unfolding was not widened before the walk")
+
+        folded = rng.standard_normal(
+            tuple(host.shape)).astype(np.float16)
+        host_out = tensorplay.col2im(self._host(folded), [6, 6], [3, 3],
+                                     [1, 1], [1, 1], [2, 2])
+        device_out = tensorplay.col2im(self._device(folded), [6, 6], [3, 3],
+                                       [1, 1], [1, 1], [2, 2])
+        self.assertEqual(device_out.dtype, tensorplay.float16)
+        np.testing.assert_allclose(
+            device_out.cpu().numpy().astype(np.float32),
+            host_out.numpy().astype(np.float32), rtol=2e-3, atol=2e-3,
+            err_msg="the narrow folding was not widened before the walk")
+
+    def test_a_window_wider_than_tall_is_read_in_row_major_order(self):
+        rng = np.random.default_rng(45)
+        values = rng.standard_normal((2, 3, 6, 5)).astype(np.float32)
+        for shape, kernel, dilation, padding, stride in (
+                ((2, 3, 6, 5), (3, 2), (1, 1), (1, 0), (2, 1)),
+                ((1, 2, 9, 3), (2, 1), (1, 3), (0, 2), (4, 1)),
+                ((2, 2, 5, 9), (4, 5), (2, 1), (1, 2), (1, 2))):
+            sheet = rng.standard_normal(shape).astype(np.float32)
+            with self.subTest(shape=shape, kernel=kernel):
+                host = tensorplay.im2col(
+                    self._host(sheet), list(kernel), list(dilation),
+                    list(padding), list(stride))
+                device = tensorplay.im2col(
+                    self._device(sheet), list(kernel), list(dilation),
+                    list(padding), list(stride))
+                np.testing.assert_array_equal(
+                    device.cpu().numpy(), host.numpy(),
+                    err_msg="the window offsets were swapped")
+
+    def test_the_public_walks_cover_padding_and_dilation(self):
+        rng = np.random.default_rng(46)
+        values = rng.standard_normal((2, 3, 8, 8)).astype(np.float32)
+        host_sheet = tensorplay.nn.functional.unfold(
+            self._host(values), 3, dilation=2, padding=2, stride=2)
+        device_sheet = tensorplay.nn.functional.unfold(
+            self._device(values), 3, dilation=2, padding=2, stride=2)
+        np.testing.assert_array_equal(
+            device_sheet.cpu().numpy(), host_sheet.numpy(),
+            err_msg="the public unfolding swept a different grid")
+
+        folded = rng.standard_normal(
+            tuple(host_sheet.shape)).astype(np.float32)
+        host_out = tensorplay.nn.functional.fold(
+            self._host(folded), (8, 8), 3, dilation=2, padding=2, stride=2)
+        device_out = tensorplay.nn.functional.fold(
+            self._device(folded), (8, 8), 3, dilation=2, padding=2, stride=2)
+        np.testing.assert_allclose(
+            device_out.cpu().numpy(), host_out.numpy(), rtol=1e-6, atol=1e-6,
+            err_msg="the public folding covered a different grid")
+
+    def test_a_malformed_window_is_rejected(self):
+        device = self._device(np.zeros((1, 1, 4, 4), dtype=np.float32))
+        with self.assertRaises(ValueError):
+            tensorplay.im2col(device, [3, 3, 3], [1, 1], [0, 0], [1, 1])
+        with self.assertRaises(ValueError):
+            tensorplay.im2col(device, [3, 3], [1], [0, 0], [1, 1])
+        with self.assertRaises(ValueError):
+            tensorplay.im2col(device, [0, 3], [1, 1], [0, 0], [1, 1])
+        with self.assertRaises(ValueError):
+            tensorplay.im2col(
+                self._device(np.zeros((4, 4), dtype=np.float32)), [3, 3],
+                [1, 1], [0, 0], [1, 1])
+        with self.assertRaises(RuntimeError):
+            tensorplay.col2im(device.reshape(1, 9, 3), [4, 4], [3, 3],
+                              [1, 1], [0, 0], [1, 1])
+
+
 if __name__ == "__main__":
     unittest.main()

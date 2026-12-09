@@ -946,6 +946,7 @@ if(USE_VULKAN)
         src/backend/vulkan/ops/Pad.cpp
         src/backend/vulkan/ops/ParamCache.cpp
         src/backend/vulkan/ops/Comparison.cpp
+        src/backend/vulkan/ops/ColIm.cpp
         src/backend/vulkan/ops/Indexing.cpp
         src/backend/vulkan/ops/Loss.cpp
         src/backend/vulkan/ops/Upsample.cpp

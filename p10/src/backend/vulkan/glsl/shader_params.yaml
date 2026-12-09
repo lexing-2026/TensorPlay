@@ -1857,6 +1857,14 @@ cat_buffer_to_buffer_half:
   parameter_names_with_default_values: {}
   shader_variants:
   - NAME: cat_buffer_to_buffer_half
+im2col_gather:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: im2col_gather
+col2im_gather:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: col2im_gather
 pad_nd_gather:
   parameter_names_with_default_values:
     PAD_MODE: 0
