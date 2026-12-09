@@ -241,8 +241,10 @@ std::tuple<Tensor, Tensor> kthvalue_kernel(
     int64_t dim,
     bool keepdim) {
   TP_CHECK(
-      self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
-      "Vulkan kthvalue supports Float32 and Float16 payloads only");
+      self.dtype() == DType::Float32 || self.dtype() == DType::Float16 ||
+          self.dtype() == DType::Int32 || self.dtype() == DType::Int64,
+      "Vulkan kthvalue supports Float32, Float16, Int32 and Int64 payloads "
+      "only");
   const int64_t rank = self.dim();
   if (rank == 0) {
     // A lone entry has one axis to name and one rank to hold.

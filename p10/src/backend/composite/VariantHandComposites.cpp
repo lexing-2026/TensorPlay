@@ -273,8 +273,22 @@ std::tuple<Tensor, Tensor> var_mean_correction_native(
 std::tuple<Tensor, Tensor> median_dim_native(const Tensor& self, int64_t dim, bool keepdim) {
     // the lower of the two central order statistics, i.e. the
     // ((n + 1) / 2)-th smallest element along the dimension
-    const int64_t n = self.size(wrap_dim(dim, self.dim()));
-    return ops::kthvalue(self, (n + 1) / 2, dim, keepdim);
+    const int64_t axis = wrap_dim(dim, self.dim());
+    const int64_t n = self.size(axis);
+    auto selected = ops::kthvalue(self, (n + 1) / 2, axis, keepdim);
+    if (!isFloatingType(self.dtype()) || self.dim() == 0) {
+        return selected;
+    }
+    // A span holding a lane that is not a number answers that lane, at the
+    // first position it occupies, rather than its central order statistic.
+    const Tensor missing = ops::isnan(self);
+    const Tensor present = ops::any(missing, axis, keepdim);
+    const Tensor first = ops::argmax(missing.to(DType::Float32), axis, keepdim);
+    Tensor values = ops::masked_fill(
+        std::get<0>(selected), present,
+        Scalar(std::numeric_limits<double>::quiet_NaN()));
+    Tensor indices = ops::where(present, first, std::get<1>(selected));
+    return {values, indices};
 }
 
 std::tuple<Tensor, Tensor> median_dim_values_native(const Tensor& self, int64_t dim,
