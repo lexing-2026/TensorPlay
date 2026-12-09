@@ -1,388 +1,622 @@
-"""The checkpoint process and its asynchronous executor."""
+"""Process-backed checkpoint workers.
 
-import dataclasses
+The worker loop and the parent-side handle are exercised against in-memory
+pipes so no real child process is required; a separate check drives the real
+spawn context only when it is available.
+"""
+
 from concurrent.futures import Future
-from types import SimpleNamespace
 
 import pytest
 
-from tensorplay.distributed.checkpoint import _async_process_executor as executor
-from tensorplay.distributed.checkpoint import state_dict_saver
-from tensorplay.distributed.checkpoint.metadata import Metadata
+from tensorplay.distributed.checkpoint._experimental import checkpoint_process as module
+from tensorplay.distributed.checkpoint._experimental.checkpoint_process import (
+    CheckpointProcess,
+    CheckpointProcessConfig,
+    RequestType,
+    WorkerRequest,
+    WorkerResponse,
+    _call_writer_factory,
+    _subprocess_entry,
+)
+from tensorplay.distributed.checkpoint._experimental.types import RankInfo
+
+RANK = RankInfo(global_rank=0, global_world_size=1)
 
 
-def metadata():
-    return Metadata({})
+# --- configuration and messages -------------------------------------------
+
+
+def test_process_defaults_match_the_process_start_method():
+    config = CheckpointProcessConfig()
+
+    assert config.process_start_method == "spawn"
+    assert config.subprocess_init_timeout_secs == 30.0
+    assert config.subprocess_shutdown_timeout_secs == 60.0
+
+
+def test_request_types_have_concise_aliases():
+    assert RequestType.WRITE is RequestType.WRITE_CHECKPOINT
+    assert RequestType.CLOSE is RequestType.TERMINATE_PROCESS
+    assert RequestType.PING.value == "ping"
+
+
+def test_responses_expose_their_error_message():
+    response = WorkerResponse(RequestType.WRITE, False, error_msg="boom")
+
+    assert response.error == "boom"
+    assert WorkerResponse(RequestType.PING, True).error is None
+
+
+# --- writer construction --------------------------------------------------
+
+
+class _Writer:
+    def __init__(self):
+        self.writes = []
+        self.closed = False
+        self.close_count = 0
+
+    def write(self, **kwargs):
+        self.writes.append(kwargs)
+
+    def close(self):
+        self.closed = True
+        self.close_count += 1
+
+
+def test_factories_receive_keyword_arguments():
+    writer = _Writer()
+    seen = []
+
+    def factory(**kwargs):
+        seen.append(kwargs)
+        return writer
+
+    result = _call_writer_factory(factory, RANK, {"root": "path"})
+
+    assert result is writer
+    assert seen == [{"root": "path", "rank_info": RANK}]
+
+
+def test_factories_can_require_a_positional_rank():
+    writer = _Writer()
+    seen = []
+
+    def factory(info, **kwargs):
+        seen.append((info, kwargs))
+        return writer
+
+    result = _call_writer_factory(factory, RANK, {"root": "path"})
+
+    assert result is writer
+    assert seen == [(RANK, {"root": "path"})]
+
+
+def test_explicit_rank_arguments_are_not_retried():
+    def factory(rank_info, **kwargs):
+        raise TypeError("keyword rank not accepted")
+
+    with pytest.raises(TypeError, match="keyword rank not accepted"):
+        _call_writer_factory(factory, RANK, {"rank_info": RANK})
+
+
+def test_failed_fallbacks_keep_the_keyword_error():
+    def factory(*, rank_info=None, **kwargs):
+        raise TypeError("keyword rank not accepted")
+
+    with pytest.raises(TypeError, match="keyword rank not accepted"):
+        _call_writer_factory(factory, RANK, {})
+
+
+def test_invalid_writer_objects_are_rejected():
+    with pytest.raises(TypeError, match="invalid writer"):
+        _call_writer_factory(lambda **kwargs: object(), RANK, {})
+
+
+def test_duck_typed_writers_are_accepted():
+    writer = _Writer()
+
+    assert _call_writer_factory(lambda **kwargs: writer, RANK, {}) is writer
+
+
+# --- worker loop ----------------------------------------------------------
 
 
 class _Pipe:
-    def __init__(self, payload=None, error=None, poll=True):
-        self.payload = payload
-        self.error = error
-        self.poll_result = poll
+    def __init__(self, requests=(), fail_send_once=False):
+        self.requests = list(requests)
         self.sent = []
-        self.timeouts = []
-        self.send_error = None
-
-    def poll(self, timeout=None):
-        self.timeouts.append(timeout)
-        return self.poll_result
+        self.closed = False
+        self.fail_send_once = fail_send_once
+        self.received = 0
 
     def recv(self):
-        if self.error is not None:
-            raise self.error
-        return self.payload
+        self.received += 1
+        return self.requests.pop(0)
 
     def send(self, value):
-        if self.send_error is not None:
-            raise self.send_error
+        if self.fail_send_once:
+            self.fail_send_once = False
+            raise BrokenPipeError("closed")
         self.sent.append(value)
+
+    def close(self):
+        self.closed = True
+
+
+def _entry(pipe, writer, init=None):
+    calls = []
+
+    def factory(**kwargs):
+        calls.append(kwargs)
+        return writer
+
+    _subprocess_entry(
+        RANK,
+        pipe,
+        init if init is not None else (lambda *args: calls.append(args)),
+        ("init-arg",),
+        factory,
+        {"writer": "arg"},
+    )
+    return calls
+
+
+def test_workers_ping_write_and_close():
+    writer = _Writer()
+    pipe = _Pipe(
+        [
+            WorkerRequest(RequestType.PING, {}),
+            WorkerRequest(
+                RequestType.WRITE,
+                {"path": "/tmp/state", "state_dict": {"a": 1}, "kwargs": {"tag": 2}},
+            ),
+            WorkerRequest(RequestType.CLOSE, {}),
+        ]
+    )
+
+    calls = _entry(pipe, writer)
+
+    assert pipe.sent[0] == WorkerResponse(RequestType.PING, True)
+    assert pipe.sent[1] == WorkerResponse(RequestType.WRITE, True)
+    assert writer.writes == [
+        {"path": "/tmp/state", "state_dict": {"a": 1}, "tag": 2}
+    ]
+    assert ("init-arg",) in calls
+    assert {"writer": "arg", "rank_info": RANK} in calls
+    assert writer.close_count == 2
+    assert pipe.closed is True
+
+
+def test_workers_wait_for_asynchronous_writes():
+    completed = []
+
+    class _AsyncWriter(_Writer):
+        def write(self, **kwargs):
+            future = Future()
+            future.set_result("done")
+            completed.append(future)
+            return future
+
+    pipe = _Pipe(
+        [
+            WorkerRequest(RequestType.WRITE, {"path": "/tmp/x", "state_dict": {}}),
+            WorkerRequest(RequestType.CLOSE, {}),
+        ]
+    )
+
+    _entry(pipe, _AsyncWriter())
+
+    assert len(completed) == 1
+    assert completed[0].done()
+    assert pipe.sent[0].success is True
+
+
+def test_invalid_requests_are_reported():
+    pipe = _Pipe([object()])
+
+    _entry(pipe, _Writer())
+
+    response = pipe.sent[-1]
+    assert response.success is False
+    assert response.request_type is RequestType.PING
+    assert "invalid request" in response.error_msg
+    assert pipe.closed is True
+
+
+def test_unknown_request_types_are_reported():
+    pipe = _Pipe([WorkerRequest("mystery", {})])
+
+    _entry(pipe, _Writer())
+
+    response = pipe.sent[-1]
+    assert response.success is False
+    assert "unknown checkpoint worker request" in response.error
+    assert "mystery" in response.error
+
+
+def test_initialisation_errors_are_reported():
+    def fail(*args):
+        raise RuntimeError("cannot initialise")
+
+    pipe = _Pipe()
+
+    _entry(pipe, _Writer(), init=fail)
+
+    response = pipe.sent[-1]
+    assert response.success is False
+    assert response.error == "RuntimeError: cannot initialise"
+    assert pipe.closed is True
+
+
+def test_writer_errors_are_reported_and_the_writer_closes():
+    class _FailingWriter(_Writer):
+        def write(self, **kwargs):
+            raise ValueError("write failed")
+
+    writer = _FailingWriter()
+    pipe = _Pipe(
+        [WorkerRequest(RequestType.WRITE, {"path": "/tmp/x", "state_dict": {}})]
+    )
+
+    _entry(pipe, writer)
+
+    response = pipe.sent[-1]
+    assert response.success is False
+    assert response.error == "ValueError: write failed"
+    assert writer.closed is True
+
+
+def test_broken_pipes_do_not_mask_worker_failures():
+    def fail(*args):
+        raise RuntimeError("boom")
+
+    pipe = _Pipe(fail_send_once=True)
+
+    _entry(pipe, _Writer(), init=fail)
+
+    assert pipe.sent == []
+    assert pipe.closed is True
+
+
+# --- parent handle --------------------------------------------------------
+
+
+class _Connection:
+    def __init__(self, responses=None, fail_send=None):
+        self.responses = list(responses or [])
+        self.sent = []
+        self.closed = False
+        self.fail_send = fail_send
+
+    def send(self, value):
+        if self.fail_send is not None:
+            raise self.fail_send
+        self.sent.append(value)
+
+    def recv(self):
+        return self.responses.pop(0)
+
+    def poll(self, timeout=None):
+        return bool(self.responses)
+
+    def close(self):
+        self.closed = True
 
 
 class _Process:
-    def __init__(self, alive=True, exitcode=None):
-        self._alive = alive
-        self.exitcode = exitcode
-        self.joined = False
+    def __init__(self, target=None, args=(), daemon=False):
+        self.target = target
+        self.args = args
+        self.daemon = daemon
+        self.started = False
+        self.alive = True
+        self.joins = []
         self.terminated = False
+        self.killed = False
+
+    def start(self):
+        self.started = True
 
     def is_alive(self):
-        return self._alive
+        return self.alive
 
     def join(self, timeout=None):
-        self.joined = True
+        self.joins.append(timeout)
 
     def terminate(self):
         self.terminated = True
+        self.alive = False
+
+    def kill(self):
+        self.killed = True
+        self.alive = False
 
 
-def process_object(pipe, process):
-    instance = object.__new__(executor._AsyncCheckpointProcess)
-    instance._process_pipe = pipe
-    instance._save_process = process
-    return instance
+class _Context:
+    def __init__(self, responses):
+        self.responses = responses
+        self.pipes = []
+        self.process = None
+
+    def Pipe(self, duplex=True):
+        parent = _Connection(self.responses)
+        child = _Connection()
+        self.pipes.append((parent, child))
+        return parent, child
+
+    def Process(self, target=None, args=(), daemon=False):
+        self.process = _Process(target, args, daemon)
+        return self.process
 
 
-def set_env(monkeypatch, **values):
-    for name, value in values.items():
-        monkeypatch.setenv(name, value)
+class _InlineExecutor:
+    def __init__(self, max_workers=1):
+        self.shutdown_called = False
+
+    def submit(self, function, *args, **kwargs):
+        future = Future()
+        try:
+            future.set_result(function(*args, **kwargs))
+        except BaseException as error:
+            future.set_exception(error)
+        return future
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        self.shutdown_called = True
 
 
-# --- small data types ------------------------------------------------------
-
-def test_control_messages_have_compatibility_aliases():
-    options = executor._CheckpointSaveProcessControlOpts
-
-    assert options.START is options.INIT_COMPLETE
-    assert options.STOP is options.TERMINATE
-    assert options.SAVE.value == "save"
-
-
-def test_a_request_identifier_gets_a_fresh_uuid():
-    first = executor._CheckpointRequestIdentifier("id")
-    second = executor._CheckpointRequestIdentifier("id")
-
-    assert first.checkpoint_id == "id"
-    assert first.uuid != second.uuid
-    assert hash(first) != hash(second)
+@pytest.fixture
+def process_setup(monkeypatch):
+    responses = [WorkerResponse(RequestType.PING, True)]
+    context = _Context(responses)
+    monkeypatch.setattr(module, "ThreadPoolExecutor", _InlineExecutor)
+    monkeypatch.setattr(module.mp, "get_context", lambda method: context)
+    return context, responses
 
 
-def test_a_request_identifier_is_immutable():
-    identifier = executor._CheckpointRequestIdentifier(None)
-
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        identifier.uuid = "other"
+def _make(context, **config_overrides):
+    config = CheckpointProcessConfig(**config_overrides)
+    return CheckpointProcess(RANK, config, lambda: None, (), lambda **kwargs: _Writer(), {})
 
 
-def test_an_async_request_has_conservative_defaults():
-    request = executor._AsyncCheckpointRequest(
-        staged_state_dict={}, checkpoint_request_id=None
+def test_timeouts_must_be_positive(process_setup):
+    context, _ = process_setup
+
+    with pytest.raises(ValueError, match="init_timeout_secs must be positive"):
+        _make(context, subprocess_init_timeout_secs=0)
+    with pytest.raises(ValueError, match="shutdown_timeout_secs must be positive"):
+        _make(context, subprocess_shutdown_timeout_secs=-1)
+
+
+def test_creation_starts_a_child_and_pings_it(process_setup):
+    context, _ = process_setup
+
+    handle = _make(context)
+    handle.process_creation_future.result()
+
+    parent, child = context.pipes[0]
+    assert context.process.started is True
+    assert context.process.daemon is True
+    assert child.closed is True
+    assert parent.sent[0].request_type is RequestType.PING
+    assert handle.process is context.process
+
+
+def test_unknown_start_methods_are_rejected(monkeypatch):
+    def fail(method):
+        raise ValueError("unknown method")
+
+    monkeypatch.setattr(module.mp, "get_context", fail)
+    monkeypatch.setattr(module, "ThreadPoolExecutor", _InlineExecutor)
+    handle = CheckpointProcess(
+        RANK,
+        CheckpointProcessConfig(),
+        lambda: None,
+        (),
+        lambda **kwargs: _Writer(),
+        {},
     )
 
-    assert request.storage_writer is None
-    assert request.planner is None
-    assert request.no_dist is False
-    assert request.use_collectives is True
+    with pytest.raises(ValueError, match="unknown checkpoint process start method 'spawn'"):
+        handle.process_creation_future.result()
 
 
-# --- process group information --------------------------------------------
+def test_creation_after_closing_is_rejected(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
+    handle._closed = True
 
-def test_the_default_ranks_describe_a_single_process(monkeypatch):
-    monkeypatch.setattr(executor.dist, "is_available", lambda: False)
-    monkeypatch.setattr(executor.dist, "is_initialized", lambda: False)
-    set_env(monkeypatch, LOCAL_RANK="0", MASTER_ADDR="host", MASTER_PORT="29500")
+    with pytest.raises(RuntimeError, match="checkpoint process is closing"):
+        handle._create_subprocess()
 
-    info = executor._ProcessGroupInitInfo()
-
-    assert (info.local_rank, info.global_rank, info.world_size) == (0, 0, 1)
-    assert info.tcp_store_master_addr == "host"
-    assert info.tcp_store_master_port == 29500
+    for connection in context.pipes[-1]:
+        assert connection.closed is True
 
 
-def test_store_flags_come_from_the_environment(monkeypatch):
-    monkeypatch.setattr(executor.dist, "is_available", lambda: False)
-    monkeypatch.setattr(executor.dist, "is_initialized", lambda: False)
-    set_env(
-        monkeypatch,
-        MASTER_PORT="29500",
-        DCP_USE_PREFIX_STORE="1",
-        DCP_DISABLE_AUTOMATIC_GC="1",
-        DCP_DISABLE_MANUAL_GC="1",
-    )
+def test_writes_are_forwarded_to_the_worker(process_setup):
+    context, responses = process_setup
+    responses.append(WorkerResponse(RequestType.WRITE, True, payload="saved"))
+    handle = _make(context)
 
-    info = executor._ProcessGroupInitInfo()
+    future = handle.write({"a": 1}, "/tmp/state", tag=2)
 
-    assert info.use_prefix_store is True
-    assert info.disable_automatic_gc is True
-    assert info.disable_manual_gc is True
-
-
-def test_a_non_integer_port_is_rejected(monkeypatch):
-    monkeypatch.setattr(executor.dist, "is_available", lambda: False)
-    monkeypatch.setattr(executor.dist, "is_initialized", lambda: False)
-    set_env(monkeypatch, MASTER_PORT="abc")
-
-    with pytest.raises(ValueError, match="must be an integer"):
-        executor._ProcessGroupInitInfo()
-
-
-def test_a_port_outside_the_valid_range_is_rejected(monkeypatch):
-    monkeypatch.setattr(executor.dist, "is_available", lambda: False)
-    monkeypatch.setattr(executor.dist, "is_initialized", lambda: False)
-    set_env(monkeypatch, MASTER_PORT="0")
-
-    with pytest.raises(ValueError, match="valid range"):
-        executor._ProcessGroupInitInfo()
-
-
-def test_a_missing_address_falls_back_to_the_host_name(monkeypatch):
-    monkeypatch.setattr(executor.dist, "is_available", lambda: False)
-    monkeypatch.setattr(executor.dist, "is_initialized", lambda: False)
-    monkeypatch.delenv("MASTER_ADDR", raising=False)
-    set_env(monkeypatch, MASTER_PORT="29500")
-
-    info = executor._ProcessGroupInitInfo()
-
-    assert info.tcp_store_master_addr
-
-
-# --- saving ----------------------------------------------------------------
-
-def test_saving_without_distributed_delegates_to_the_writer(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        state_dict_saver,
-        "save",
-        lambda state_dict, **kwargs: calls.append((state_dict, kwargs)) or metadata(),
-    )
-    identifier = executor._CheckpointRequestIdentifier("run/checkpoint")
-
-    result = executor._execute_save(
-        {"w": 1},
-        checkpoint_request_id=identifier,
-        storage_writer="writer",
-        planner="planner",
-        no_dist=True,
-        use_collectives=False,
-    )
-
-    assert isinstance(result, Metadata)
-    state_dict, kwargs = calls[0]
-    assert state_dict == {"w": 1}
-    assert kwargs == {
-        "checkpoint_id": "run/checkpoint",
-        "storage_writer": "writer",
-        "planner": "planner",
-        "no_dist": True,
-        "use_collectives": False,
+    assert future.result() == "saved"
+    parent, _ = context.pipes[0]
+    request = parent.sent[-1]
+    assert request.request_type is RequestType.WRITE
+    assert request.payload == {
+        "path": "/tmp/state",
+        "state_dict": {"a": 1},
+        "kwargs": {"tag": 2},
     }
 
 
-def test_saving_must_produce_metadata(monkeypatch):
-    monkeypatch.setattr(state_dict_saver, "save", lambda *a, **k: {"not": "metadata"})
+def test_paths_can_come_first(process_setup):
+    context, responses = process_setup
+    responses.append(WorkerResponse(RequestType.WRITE, True, payload="saved"))
+    handle = _make(context)
 
-    with pytest.raises(TypeError, match="checkpoint save returned"):
-        executor._execute_save(
-            {}, checkpoint_request_id=executor._CheckpointRequestIdentifier(None)
-        )
+    future = handle.write("/tmp/state", {"a": 1})
 
-
-# --- process communication ------------------------------------------------
-
-def test_a_broken_pipe_is_reported():
-    pipe = _Pipe()
-    pipe.send_error = BrokenPipeError()
-    instance = process_object(pipe, _Process())
-
-    with pytest.raises(RuntimeError, match="terminated unexpectedly"):
-        instance._send("payload")
+    assert future.result() == "saved"
+    assert context.pipes[0][0].sent[-1].payload["path"] == "/tmp/state"
 
 
-def test_a_dead_process_is_reported():
-    process = _Process(alive=False, exitcode=17)
-    instance = process_object(_Pipe(), process)
+def test_write_states_can_be_futures(process_setup):
+    context, responses = process_setup
+    responses.append(WorkerResponse(RequestType.WRITE, True, payload="saved"))
+    handle = _make(context)
+    state = Future()
+    state.set_result({"a": 2})
 
-    with pytest.raises(RuntimeError, match="exit code 17"):
-        instance._wait_for_response()
-    assert process.joined is True
+    handle.write(state, "/tmp/state").result()
 
-
-def test_waiting_can_time_out():
-    instance = process_object(_Pipe(poll=False), _Process())
-
-    with pytest.raises(TimeoutError, match="timed out"):
-        instance._wait_for_response(timeout=2)
-
-    assert instance._process_pipe.timeouts == [2]
+    assert context.pipes[0][0].sent[-1].payload["state_dict"] == {"a": 2}
 
 
-def test_a_dropped_connection_is_reported():
-    instance = process_object(_Pipe(error=EOFError()), _Process())
+def test_future_states_must_resolve_to_dictionaries(process_setup):
+    context, responses = process_setup
+    responses.append(WorkerResponse(RequestType.WRITE, True, payload="saved"))
+    handle = _make(context)
+    state = Future()
+    state.set_result([1, 2])
 
-    with pytest.raises(RuntimeError, match="terminated unexpectedly"):
-        instance._wait_for_response()
+    future = handle.write(state, "/tmp/state")
 
-
-def test_an_exception_from_the_child_is_raised():
-    instance = process_object(_Pipe(payload=ValueError("child failed")), _Process())
-
-    with pytest.raises(ValueError, match="child failed"):
-        instance._wait_for_response()
-
-
-def test_a_response_is_returned_verbatim():
-    instance = process_object(_Pipe(payload="payload"), _Process())
-
-    assert instance._wait_for_response(timeout=1) == "payload"
-
-
-# --- save requests ---------------------------------------------------------
-
-def test_a_save_request_is_forwarded_and_returns_metadata():
-    pipe = _Pipe(payload=metadata())
-    instance = process_object(pipe, _Process())
-
-    result = instance.save({"w": 1}, checkpoint_id="id", no_dist=True)
-
-    assert isinstance(result, Metadata)
-    request = pipe.sent[0]
-    assert isinstance(request, executor._AsyncCheckpointRequest)
-    assert request.staged_state_dict == {"w": 1}
-    assert request.checkpoint_request_id.checkpoint_id == "id"
-    assert request.no_dist is True
-
-
-def test_a_save_request_must_return_metadata():
-    instance = process_object(_Pipe(payload="nope"), _Process())
-
-    with pytest.raises(TypeError, match="checkpoint process returned"):
-        instance.save({})
-
-
-# --- executor --------------------------------------------------------------
-
-class _FakeChild:
-    def __init__(self, result=None):
-        self.result = result
-        self.calls = []
-
-    def save(self, state_dict, **kwargs):
-        self.calls.append((state_dict, kwargs))
-        return self.result if self.result is not None else metadata()
-
-
-def test_the_executor_requires_process_initialization(monkeypatch):
-    monkeypatch.setattr(executor, "_CHECKPOINT_PROCESS", None)
-
-    with pytest.raises(RuntimeError, match="initialization is missing"):
-        executor._ProcessBasedAsyncCheckpointExecutor._execute_save_impl(
-            pg_init_info=None, staging_future_or_state_dict={}
-        )
-
-
-def test_the_executor_waits_for_a_staged_future(monkeypatch):
-    child = _FakeChild()
-    monkeypatch.setattr(executor, "_CHECKPOINT_PROCESS", child)
-    staged = Future()
-    staged.set_result({"w": 2})
-
-    result = executor._ProcessBasedAsyncCheckpointExecutor._execute_save_impl(
-        pg_init_info=None,
-        staging_future_or_state_dict=staged,
-        checkpoint_id="id",
-        storage_writer="writer",
-    )
-
-    assert isinstance(result, Metadata)
-    state_dict, kwargs = child.calls[0]
-    assert state_dict == {"w": 2}
-    assert kwargs["checkpoint_id"] == "id"
-    assert kwargs["storage_writer"] == "writer"
-
-
-def test_the_executor_accepts_a_plain_dictionary(monkeypatch):
-    child = _FakeChild()
-    monkeypatch.setattr(executor, "_CHECKPOINT_PROCESS", child)
-
-    executor._ProcessBasedAsyncCheckpointExecutor._execute_save_impl(
-        pg_init_info=None, staging_future_or_state_dict={"w": 3}
-    )
-
-    assert child.calls[0][0] == {"w": 3}
-
-
-def test_the_executive_returns_a_pending_future(monkeypatch):
-    child = _FakeChild()
-    monkeypatch.setattr(executor, "_CHECKPOINT_PROCESS", child)
-    instance = executor._ProcessBasedAsyncCheckpointExecutor()
-
-    future = instance.execute_save({"w": 4})
-
-    assert future.result().state_dict_metadata == {}
-    assert child.calls[0][0] == {"w": 4}
-
-
-def test_a_failing_save_is_reported_through_the_future(monkeypatch):
-    class Broken(_FakeChild):
-        def save(self, state_dict, **kwargs):
-            raise RuntimeError("save failed")
-
-    monkeypatch.setattr(executor, "_CHECKPOINT_PROCESS", Broken())
-    instance = executor._ProcessBasedAsyncCheckpointExecutor()
-
-    future = instance.execute_save({})
-
-    with pytest.raises(RuntimeError, match="save failed"):
+    with pytest.raises(TypeError, match="must resolve to a dictionary"):
         future.result()
 
 
-def test_closing_the_executor_is_safe():
-    instance = executor._ProcessBasedAsyncCheckpointExecutor()
+def test_write_arguments_are_validated(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
 
-    instance.close()
-    instance.close()
-
-
-def test_the_daemon_process_is_created_once(monkeypatch):
-    child = _FakeChild()
-    monkeypatch.setattr(executor, "_CHECKPOINT_PROCESS", child)
-
-    assert executor.create_checkpoint_daemon_process() is child
+    with pytest.raises(TypeError, match="path must be a string"):
+        handle.write({"a": 1})
+    with pytest.raises(TypeError, match="state_dict must be a dictionary or Future"):
+        handle.write("/tmp/state", [1, 2])
 
 
-def test_a_missing_daemon_is_constructed_from_the_init_info(monkeypatch):
-    created = []
+def test_sending_requires_an_initialised_open_process(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
 
-    class Child(_FakeChild):
-        def __init__(self, info):
-            super().__init__()
-            created.append(info)
+    handle._closed = True
+    with pytest.raises(RuntimeError, match="checkpoint process is closed"):
+        handle._send(RequestType.PING, {})
+    handle._closed = False
+    handle._parent_end = None
+    with pytest.raises(RuntimeError, match="not initialized"):
+        handle._send(RequestType.PING, {})
 
-    monkeypatch.setattr(executor, "_CHECKPOINT_PROCESS", None)
-    monkeypatch.setattr(executor, "_AsyncCheckpointProcess", Child)
 
-    result = executor.create_checkpoint_daemon_process()
+def test_broken_connections_are_reported(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
+    handle._parent_end.fail_send = BrokenPipeError("gone")
 
-    assert isinstance(result, Child)
-    assert len(created) == 1
-    assert isinstance(created[0], executor._ProcessGroupInitInfo)
+    with pytest.raises(RuntimeError, match="terminated unexpectedly"):
+        handle._send(RequestType.PING, {})
+
+
+def test_receiving_requires_an_initialised_process(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
+    handle._parent_end = None
+
+    with pytest.raises(RuntimeError, match="not initialized"):
+        handle._recv()
+
+
+def test_receiving_rejects_negative_timeouts(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
+
+    with pytest.raises(ValueError, match="timeout must be non-negative"):
+        handle._recv(-1)
+
+
+def test_receiving_times_out_without_a_response(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
+
+    with pytest.raises(TimeoutError, match="Timed out"):
+        handle._recv(0.01)
+
+
+def test_invalid_responses_are_rejected(process_setup):
+    context, responses = process_setup
+    responses.append("not a response")
+    handle = _make(context)
+
+    with pytest.raises(RuntimeError, match="invalid response"):
+        handle._recv()
+
+
+def test_failed_responses_are_raised(process_setup):
+    context, responses = process_setup
+    responses.append(WorkerResponse(RequestType.PING, False, error_msg="bad"))
+    handle = _make(context)
+
+    with pytest.raises(RuntimeError, match="bad"):
+        handle._recv()
+
+
+def test_failed_responses_without_messages_use_a_default(process_setup):
+    context, responses = process_setup
+    responses.append(WorkerResponse(RequestType.PING, False))
+    handle = _make(context)
+
+    with pytest.raises(RuntimeError, match="checkpoint worker failed"):
+        handle._recv()
+
+
+def test_closing_shuts_the_worker_down(process_setup):
+    context, responses = process_setup
+    responses.append(WorkerResponse(RequestType.CLOSE, True))
+    handle = _make(context)
+
+    handle.close()
+
+    parent, _ = context.pipes[0]
+    assert parent.sent[-1].request_type is RequestType.CLOSE
+    assert context.process.terminated is True
+    assert parent.closed is True
+    assert handle._closed is True
+
+    handle.close()
+    assert handle._closed is True
+
+
+def test_closing_after_a_failed_start_is_harmless(monkeypatch, process_setup):
+    context, responses = process_setup
+
+    def fail(method):
+        raise ValueError("unknown")
+
+    monkeypatch.setattr(module.mp, "get_context", fail)
+    handle = CheckpointProcess(
+        RANK,
+        CheckpointProcessConfig(),
+        lambda: None,
+        (),
+        lambda **kwargs: _Writer(),
+        {},
+    )
+
+    handle.close()
+
+    assert handle._closed is True
+
+
+def test_writes_after_closing_are_rejected(process_setup):
+    context, _ = process_setup
+    handle = _make(context)
+    handle._closed = True
+
+    future = handle.write({"a": 1}, "/tmp/state")
+
+    with pytest.raises(RuntimeError, match="closed"):
+        future.result()
