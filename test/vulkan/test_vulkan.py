@@ -23870,3 +23870,273 @@ class TestVulkanDotAndDistance(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVulkanViewBackward(unittest.TestCase):
+    # Reversing a rearrangement maps every position back where it was read
+    # from, so each of these adjoints answers the same numbers on both
+    # backends.
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _check(self, label, forward, values, atol=1e-6):
+        results = []
+        for build in (self._host, self._device):
+            x = build(values)
+            x.requires_grad = True
+            forward(x).sum().backward()
+            results.append(x.grad.cpu().numpy())
+        np.testing.assert_allclose(
+            results[0], results[1], rtol=1e-6, atol=atol, err_msg=label)
+
+    def test_a_permutation_is_undone_by_its_inverse(self):
+        values = np.random.RandomState(1).randn(2, 3, 4).astype(np.float32)
+        self._check("permute", lambda x: x.permute(2, 0, 1), values)
+        self._check("permute swap", lambda x: x.permute(1, 0, 2), values)
+
+    def test_a_diagonal_read_is_written_back_down_the_band(self):
+        square = np.random.RandomState(2).randn(4, 4).astype(np.float32)
+        stacked = np.random.RandomState(3).randn(2, 3, 3).astype(np.float32)
+        self._check("diagonal", lambda x: x.diagonal(1), square)
+        self._check("diagonal pair", lambda x: x.diagonal(0, 1, 2), stacked)
+
+    def test_a_squeeze_of_unit_axes_restores_them(self):
+        values = np.random.RandomState(4).randn(1, 3, 1).astype(np.float32)
+        self._check("squeeze", lambda x: x.squeeze(), values)
+
+    def test_a_kept_range_gathers_its_gradient_back(self):
+        values = np.random.RandomState(5).randn(4, 4).astype(np.float32)
+        self._check("narrow", lambda x: x.narrow(0, 1, 2), values)
+
+    def test_a_pad_is_undone_by_the_matching_crop(self):
+        values = np.random.RandomState(6).randn(2, 3).astype(np.float32)
+        self._check(
+            "pad",
+            lambda x: tensorplay.nn.functional.pad(
+                x, (1, 2, 1, 1), value=1.0),
+            values)
+
+    def test_every_window_adds_its_share_back(self):
+        values = np.random.RandomState(7).randn(1, 4, 4).astype(np.float32)
+        self._check("unfold", lambda x: x.unfold(2, 2, 2), values)
+
+    def test_the_adjoint_swaps_the_last_two_axes(self):
+        values = np.random.RandomState(8).randn(2, 3, 4).astype(np.float32)
+
+        def forward(x):
+            answer = x.adjoint()
+            self.assertIsNotNone(answer)
+            return answer
+
+        self._check("adjoint", forward, values)
+
+
+class TestVulkanInnerGradient(unittest.TestCase):
+    # inner() pairs the flattened rows of its operands, so each gradient is
+    # the flattened gradient against the other side.
+
+    VALUES = np.random.RandomState(9).randn(3, 4).astype(np.float32)
+    OTHER = np.random.RandomState(10).randn(3, 4).astype(np.float32)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def test_both_operands_receive_a_gradient(self):
+        answers = []
+        for build in (self._host, self._device):
+            left = build(self.VALUES)
+            right = build(self.OTHER)
+            left.requires_grad = True
+            right.requires_grad = True
+            tensorplay.inner(left, right).sum().backward()
+            answers.append(
+                (left.grad.cpu().numpy(), right.grad.cpu().numpy()))
+        np.testing.assert_allclose(answers[0][0], answers[1][0], rtol=1e-6)
+        np.testing.assert_allclose(answers[0][1], answers[1][1], rtol=1e-6)
+
+    def test_a_batched_bilinear_gradient_flows_to_all_three_inputs(self):
+        left_values = np.random.RandomState(11).randn(2, 4).astype(np.float32)
+        right_values = np.random.RandomState(12).randn(2, 3).astype(np.float32)
+        weight_values = np.random.RandomState(13).randn(5, 4, 3).astype(np.float32)
+        answers = []
+        for build in (self._host, self._device):
+            left = build(left_values)
+            right = build(right_values)
+            weight = build(weight_values)
+            for t in (left, right, weight):
+                t.requires_grad = True
+            tensorplay.nn.functional.bilinear(left, right, weight).sum().backward()
+            answers.append(
+                tuple(t.grad.cpu().numpy() for t in (left, right, weight)))
+        for host, device in zip(answers[0], answers[1]):
+            np.testing.assert_allclose(host, device, rtol=1e-5, atol=1e-5)
+
+
+class TestVulkanPdistQuantile(unittest.TestCase):
+    # pdist keeps the upper triangle of the full distance plane, and quantile
+    # picks ranks out of the sorted rows.
+
+    VALUES = np.random.RandomState(14).randn(4, 3).astype(np.float32)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def test_the_condensed_distances_match_the_plane(self):
+        answers = []
+        for build in (self._host, self._device):
+            values = build(self.VALUES)
+            plane = tensorplay.cdist(values, values)
+            keep = np.triu(np.ones((4, 4), dtype=bool), 1)
+            answers.append(
+                (tensorplay.pdist(values).cpu().numpy(),
+                 plane.cpu().numpy()[keep]))
+        np.testing.assert_allclose(answers[0][0], answers[1][0], rtol=1e-6)
+        np.testing.assert_allclose(answers[0][1], answers[1][1], rtol=1e-6)
+
+    def test_the_condensed_gradient_reaches_the_rows(self):
+        answers = []
+        for build in (self._host, self._device):
+            values = build(self.VALUES)
+            values.requires_grad = True
+            tensorplay.pdist(values).sum().backward()
+            answers.append(values.grad.cpu().numpy())
+        np.testing.assert_allclose(answers[0], answers[1], rtol=1e-6, atol=1e-6)
+
+    def test_a_rank_is_picked_from_the_sorted_rows(self):
+        for label, call in (
+                ("scalar", lambda t, q: tensorplay.quantile(t, 0.5)),
+                ("list", lambda t, q: tensorplay.quantile(t, q, 1)),
+                ("kept", lambda t, q: tensorplay.quantile(t, q, 1, True)),
+                ("nan", lambda t, q: tensorplay.nanquantile(t, 0.5))):
+            answers = []
+            for build in (self._host, self._device):
+                q = build(np.array([0.3, 0.7], dtype=np.float32))
+                answers.append(call(build(self.VALUES), q).cpu().numpy())
+            np.testing.assert_allclose(
+                answers[0], answers[1], rtol=1e-5, atol=1e-6, err_msg=label)
+
+    def test_a_median_gradient_lands_on_the_winning_slot(self):
+        values = np.random.RandomState(15).randn(3, 5).astype(np.float32)
+        answers = []
+        for build in (self._host, self._device):
+            t = build(values)
+            t.requires_grad = True
+            tensorplay.median(t, dim=1)[0].sum().backward()
+            answers.append(t.grad.cpu().numpy())
+        np.testing.assert_allclose(answers[0], answers[1], rtol=1e-6)
+        self.assertEqual(float(answers[0].sum()), 3.0)
+
+
+class TestVulkanScalarReductions(unittest.TestCase):
+    # A payload with no axis carries one lane, so every fold answers either
+    # that lane or the empty identity of the fold.
+
+    def _pair(self, make, values=2.5):
+        answers = []
+        for device in (None, "vulkan"):
+            t = tensorplay.from_numpy(np.array(values, dtype=np.float32))
+            if device:
+                t = t.to(device)
+            answers.append(make(t))
+        return answers
+
+    def _same(self, label, make, values=2.5):
+        host, device = self._pair(make, values)
+        self.assertEqual(device.shape, host.shape, msg=label)
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-6,
+            equal_nan=True, err_msg=label)
+
+    def test_the_folds_answer_the_lane_itself(self):
+        for label, make in (
+                ("sum", lambda t: t.sum()),
+                ("mean", lambda t: t.mean()),
+                ("max", lambda t: t.max()),
+                ("min", lambda t: t.min()),
+                ("prod", lambda t: t.prod()),
+                ("amax", lambda t: t.amax()),
+                ("amin", lambda t: t.amin()),
+                ("logsumexp", lambda t: t.logsumexp(0)),
+                ("sum over the axis", lambda t: t.sum(0)),
+                ("mean over the axis", lambda t: t.mean(0))):
+            self._same(label, make)
+
+    def test_a_kept_axis_turns_the_scalar_into_a_vector(self):
+        self._same("sum kept", lambda t: t.sum(0, keepdim=True))
+        self._same("mean kept", lambda t: t.mean(0, keepdim=True))
+
+    def test_the_spread_of_one_lane_is_a_corrected_zero(self):
+        self._same("var", lambda t: t.var())
+        self._same("std", lambda t: t.std())
+        self._same("var uncorrected", lambda t: t.var(correction=0))
+
+    def test_the_boolean_folds_answer_the_lane(self):
+        self._same("all", lambda t: t.all())
+        self._same("any", lambda t: t.any())
+        self._same("count", lambda t: tensorplay.count_nonzero(t))
+        self._same("argmax", lambda t: t.argmax())
+        self._same("argmin", lambda t: t.argmin())
+
+    def test_a_counted_lane_multiplies_as_its_count(self):
+        for dtype, value in ((bool, True), (np.int32, 3), (np.int64, 3)):
+            answers = []
+            for device in (None, "vulkan"):
+                t = tensorplay.from_numpy(np.array(value, dtype=dtype))
+                if device:
+                    t = t.to(device)
+                answers.append(t.prod())
+            self.assertEqual(answers[0].dtype, answers[1].dtype)
+            np.testing.assert_array_equal(
+                answers[0].cpu().numpy(), answers[1].cpu().numpy())
+
+    def test_a_counted_lane_folds_to_the_default_float(self):
+        for dtype, value in ((bool, True), (np.int32, 3), (np.int64, 3)):
+            answers = []
+            for device in (None, "vulkan"):
+                t = tensorplay.from_numpy(np.array(value, dtype=dtype))
+                if device:
+                    t = t.to(device)
+                answers.append(t.logsumexp(0))
+            self.assertEqual(answers[0].dtype, answers[1].dtype)
+            np.testing.assert_array_equal(
+                answers[0].cpu().numpy(), answers[1].cpu().numpy())
+
+    def test_an_extremum_ignores_the_only_axis(self):
+        for label, make in (
+                ("axis", lambda t: t.amax(0)),
+                ("kept axis", lambda t: t.amax(0, True)),
+                ("negative axis", lambda t: t.amin(-1))):
+            self._same(label, make)
+
+    def test_an_axis_past_the_only_one_is_refused(self):
+        for axis in (1, -2):
+            with self.assertRaises(Exception):
+                self._pair(lambda t: t.amax(axis))
+
+    def test_a_counted_lane_sums_in_the_requested_width(self):
+        for dtype in (np.int64, np.int32, bool):
+            answers = []
+            for device in (None, "vulkan"):
+                t = tensorplay.from_numpy(np.array(3, dtype=dtype))
+                if device:
+                    t = t.to(device)
+                answers.append(t.sum(dtype=tensorplay.int32))
+            self.assertEqual(answers[0].dtype, answers[1].dtype)
+            np.testing.assert_array_equal(
+                answers[0].cpu().numpy(), answers[1].cpu().numpy())
