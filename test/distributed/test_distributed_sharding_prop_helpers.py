@@ -7,7 +7,12 @@ import pytest
 
 from tensorplay.distributed.tensor import _sharding_prop as prop
 from tensorplay.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
-from tensorplay.distributed.tensor._op_schema import OpSchema, OpSpec, OpStrategy
+from tensorplay.distributed.tensor._op_schema import (
+    OpSchema,
+    OpSpec,
+    OpStrategy,
+    RuntimeSchemaInfo,
+)
 from tensorplay.distributed.tensor.placement_types import (
     Replicate,
     Shard,
@@ -411,3 +416,74 @@ def test_zero_costs_without_a_schema_pick_the_first():
     strategy = OpStrategy([first, second])
 
     assert prop._select_min_cost_strategy(strategy) is first
+
+
+# --- schema equality -------------------------------------------------------
+
+def test_schema_equality_checks_nested_spec_lists():
+    spec = DTensorSpec(mesh=None, placements=(), tensor_meta=None)
+    shorter = OpSchema(op=None, args_schema=(spec, [spec]), kwargs_schema={})
+    longer = OpSchema(op=None, args_schema=(spec, [spec, spec]), kwargs_schema={})
+
+    assert shorter != longer
+    assert hash(shorter) != hash(longer)
+
+
+def test_schema_equality_respects_static_arguments_and_kwargs():
+    def schemas(static_arg, static_kwarg):
+        spec = DTensorSpec(mesh=None, placements=(), tensor_meta=None)
+        info = RuntimeSchemaInfo(static_argnum=2, static_kwargkey=["statickwarg"])
+        return [
+            (False, False, None),
+            (True, False, RuntimeSchemaInfo(static_argnum=2)),
+            (False, True, RuntimeSchemaInfo(static_kwargkey=["statickwarg"])),
+            (True, True, info),
+        ], OpSchema(
+            op=None,
+            args_schema=(spec, 1, static_arg),
+            kwargs_schema={"ignored": 7, "statickwarg": static_kwarg},
+        )
+
+    variants, _ = schemas(1, 2)
+    for has_arg, has_kwarg, info in variants:
+        lhs = OpSchema(
+            op=None,
+            args_schema=(DTensorSpec(mesh=None, placements=(), tensor_meta=None), 1, 1),
+            kwargs_schema={"ignored": 7, "statickwarg": 2},
+            schema_info=info,
+        )
+        same = OpSchema(
+            op=None,
+            args_schema=(DTensorSpec(mesh=None, placements=(), tensor_meta=None), 99, 1),
+            kwargs_schema={"ignored": 8, "statickwarg": 2},
+            schema_info=info,
+        )
+        assert lhs == same
+
+        changed_arg = OpSchema(
+            op=None,
+            args_schema=(DTensorSpec(mesh=None, placements=(), tensor_meta=None), 1, 3),
+            kwargs_schema={"ignored": 7, "statickwarg": 2},
+            schema_info=info,
+        )
+        assert (lhs == changed_arg) is (not has_arg)
+
+        changed_kwarg = OpSchema(
+            op=None,
+            args_schema=(DTensorSpec(mesh=None, placements=(), tensor_meta=None), 1, 1),
+            kwargs_schema={"ignored": 7, "statickwarg": 4},
+            schema_info=info,
+        )
+        assert (lhs == changed_kwarg) is (not has_kwarg)
+
+
+def test_schema_comparison_key_is_available_after_construction():
+    schema = OpSchema(
+        op=None,
+        args_schema=(DTensorSpec(mesh=None, placements=(), tensor_meta=None), 1),
+        kwargs_schema={},
+    )
+
+    assert schema._comparison_key is not None
+    first = schema._comparison_key
+    assert hash(schema) == hash((schema.func, first))
