@@ -1379,14 +1379,14 @@ inline Tensor prod_backward(Tensor grad, const Tensor& input, Tensor result,
     if (nd == 0) return grad;
     dims = wrap_dims(dims, nd);
     if (dims.empty()) dims = all_dims(nd);
-    if (!keepdim) {
-        // Unsqueeze the reduced slots, then expand to the input shape so the
-        // permute/flatten below lines grad/result up with the input fibers.
-        const auto in_shape = static_cast<std::vector<int64_t>>(input.shape());
-        grad = ops::expand(restore_reduced_dims(grad, dims, keepdim), in_shape);
-        result = ops::expand(restore_reduced_dims(result, dims, keepdim),
-                             in_shape);
-    }
+    // Broadcast grad/result back to the input shape so the permute/flatten
+    // below lines them up with the input fibers.  This must run for
+    // keepdim=True as well: there the reduced slots are size 1, so without
+    // the expand they would be flattened as if they held the full reduced
+    // size (numel mismatch).
+    const auto in_shape = static_cast<std::vector<int64_t>>(input.shape());
+    grad = ops::expand(restore_reduced_dims(grad, dims, keepdim), in_shape);
+    result = ops::expand(restore_reduced_dims(result, dims, keepdim), in_shape);
     std::vector<bool> reduced(nd, false);
     for (auto d : dims) reduced[d] = true;
     std::vector<int64_t> perm;
