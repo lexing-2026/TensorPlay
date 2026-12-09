@@ -20939,6 +20939,147 @@ class TestVulkanMaxPoolingWithIndices(unittest.TestCase):
                     err_msg="a window past the tensor was not dropped")
 
 
+class TestVulkanFractionalMaxPooling(unittest.TestCase):
+    """A fractional max pool draws where each window starts.
+
+    The caller supplies the samples, so a plane's window origins are an
+    arithmetic progression whose step spreads the leftover input span over
+    the requested output positions.  The last window is pinned to the end of
+    the axis, every window keeps the last unruly value it meets, and the
+    backward pass accumulates at the positions the forward recorded.
+    """
+
+    @staticmethod
+    def _pair(payload, samples, kernel, output, **kwargs):
+        host = tensorplay.nn.functional.fractional_max_pool2d_with_indices(
+            tensorplay.from_numpy(payload.copy()),
+            kernel, output_size=output,
+            _random_samples=tensorplay.from_numpy(samples.copy()), **kwargs)
+        device = (
+            tensorplay.nn.functional.fractional_max_pool2d_with_indices(
+                tensorplay.from_numpy(payload.copy()).to("vulkan"),
+                kernel, output_size=output,
+                _random_samples=tensorplay.from_numpy(samples.copy()).to(
+                    "vulkan"), **kwargs))
+        return host, device
+
+    def _compare(self, payload, samples, kernel, output, **kwargs):
+        host, device = self._pair(
+            payload, samples, kernel, output, **kwargs)
+        self.assertEqual(tuple(device[0].shape), tuple(host[0].shape))
+        self.assertEqual(tuple(device[1].shape), tuple(host[1].shape))
+        self.assertEqual(device[1].dtype, tensorplay.int64)
+        np.testing.assert_allclose(
+            device[0].cpu().numpy(), host[0].cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="a fractional window took a different winning value")
+        np.testing.assert_array_equal(
+            device[1].cpu().numpy(), host[1].cpu().numpy(),
+            err_msg="a fractional window named a different position")
+
+    def test_values_and_positions_follow_the_host(self):
+        rng = np.random.default_rng(91)
+        for shape, kernel, output in (
+                ((2, 3, 16, 16), (2, 2), (8, 8)),
+                ((2, 3, 15, 17), (3, 2), (5, 7)),
+                ((1, 4, 13, 11), (1, 1), (13, 11)),
+                ((2, 2, 12, 12), (4, 4), (3, 3))):
+            payload = rng.standard_normal(shape).astype(np.float32)
+            samples = rng.random((shape[0], shape[1], 2)).astype(np.float32)
+            with self.subTest(shape=shape, kernel=kernel, output=output):
+                self._compare(payload, samples, kernel, output)
+
+    def test_a_three_axis_operand_is_one_batch(self):
+        rng = np.random.default_rng(92)
+        payload = rng.standard_normal((3, 9, 9)).astype(np.float32)
+        samples = rng.random((1, 3, 2)).astype(np.float32)
+        self._compare(payload, samples, (2, 3), (4, 3))
+
+    def test_one_output_position_covers_the_whole_axis(self):
+        rng = np.random.default_rng(93)
+        payload = rng.standard_normal((1, 2, 7, 7)).astype(np.float32)
+        samples = rng.random((1, 2, 2)).astype(np.float32)
+        self._compare(payload, samples, (3, 3), (1, 1))
+
+    def test_output_ratio_names_the_same_positions(self):
+        rng = np.random.default_rng(94)
+        payload = rng.standard_normal((2, 2, 16, 16)).astype(np.float32)
+        samples = rng.random((2, 2, 2)).astype(np.float32)
+        host = tensorplay.nn.functional.fractional_max_pool2d(
+            tensorplay.from_numpy(payload.copy()), (2, 2),
+            output_ratio=(0.5, 0.5),
+            _random_samples=tensorplay.from_numpy(samples.copy()))
+        device = tensorplay.nn.functional.fractional_max_pool2d(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"), (2, 2),
+            output_ratio=(0.5, 0.5),
+            _random_samples=tensorplay.from_numpy(samples.copy()).to(
+                "vulkan"))
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.numpy(), rtol=1e-6, atol=1e-7)
+
+    def test_an_unruly_value_wins_its_window(self):
+        payload = np.array(
+            [[[[np.nan, 1.0, 2.0, np.nan],
+               [3.0, 4.0, 5.0, 6.0],
+               [np.nan, 7.0, 8.0, 9.0],
+               [10.0, 11.0, 12.0, 13.0]]]], dtype=np.float32)
+        samples = np.array([[[0.5, 0.5]]], dtype=np.float32)
+        self._compare(payload, samples, (2, 2), (2, 2))
+
+    def test_the_backward_sums_every_window_that_selected_a_position(self):
+        rng = np.random.default_rng(95)
+        payload = rng.standard_normal((2, 3, 12, 12)).astype(np.float32)
+        samples = rng.random((2, 3, 2)).astype(np.float32)
+        grad = rng.standard_normal((2, 3, 4, 4)).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(payload.copy()).requires_grad_(
+            True)
+        host_out, _ = (
+            tensorplay.nn.functional.fractional_max_pool2d_with_indices(
+                host_input, (3, 3), output_size=(4, 4),
+                _random_samples=tensorplay.from_numpy(samples.copy())))
+        host_out.backward(tensorplay.from_numpy(grad.copy()))
+
+        device_input = tensorplay.from_numpy(payload.copy()).to(
+            "vulkan").requires_grad_(True)
+        device_out, _ = (
+            tensorplay.nn.functional.fractional_max_pool2d_with_indices(
+                device_input, (3, 3), output_size=(4, 4),
+                _random_samples=tensorplay.from_numpy(samples.copy()).to(
+                    "vulkan")))
+        device_out.backward(tensorplay.from_numpy(grad.copy()).to("vulkan"))
+
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="the backward pass did not sum every selecting window")
+
+    def test_a_sample_tensor_of_the_wrong_shape_refuses(self):
+        # The module-level entry point settles these before dispatching, so
+        # the native call is what has to refuse with the host's error type.
+        payload = np.zeros((2, 3, 8, 8), dtype=np.float32)
+        for samples in (
+                np.zeros((2, 4, 2), dtype=np.float32),
+                np.zeros((2, 3, 2, 1), dtype=np.float32),
+                np.zeros((1, 3, 2), dtype=np.float32)):
+            with self.subTest(samples_shape=samples.shape):
+                with self.assertRaisesRegex(
+                        RuntimeError, "random_samples"):
+                    tensorplay._C.fractional_max_pool2d(
+                        tensorplay.from_numpy(payload.copy()).to("vulkan"),
+                        [2, 2], [4, 4],
+                        tensorplay.from_numpy(samples.copy()).to("vulkan"))
+
+    def test_a_window_too_tall_for_the_axis_refuses(self):
+        payload = np.zeros((1, 2, 8, 8), dtype=np.float32)
+        samples = np.zeros((1, 2, 2), dtype=np.float32)
+        with self.assertRaisesRegex(RuntimeError, "kernel too large"):
+            tensorplay._C.fractional_max_pool2d(
+                tensorplay.from_numpy(payload.copy()).to("vulkan"),
+                [9, 2], [2, 2],
+                tensorplay.from_numpy(samples.copy()).to("vulkan"))
+
+
 class TestVulkanCounts(unittest.TestCase):
     """A tally counts whole-number occurrences and a histogram bins measurements.
 

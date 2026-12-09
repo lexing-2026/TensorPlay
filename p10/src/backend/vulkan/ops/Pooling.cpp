@@ -748,6 +748,138 @@ std::tuple<Tensor, Tensor> max_pool2d_with_indices_kernel(
   return std::make_tuple(values, positions);
 }
 
+// Defined in BinaryOp.cpp; copies a texture payload into a dense buffer.
+api::vTensor to_buffer_storage_dispatch(
+    api::Context* context,
+    const api::vTensor& src);
+
+/*
+ * Fractional max pooling walks a fixed window whose origin is drawn from the
+ * caller's sample tensor: the planes of one batch share the height and width
+ * extent, so a sample pair per (batch, channel) sets the stride between the
+ * window origins.  The samples reach the walk through a linear payload because
+ * the window origin moves per channel and the walk reads it as a number
+ * rather than through the image addressing a texel would impose.
+ */
+std::tuple<Tensor, Tensor> fractional_max_pool2d_kernel(
+    const Tensor& input_arg,
+    const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& output_size,
+    const Tensor& random_samples) {
+  TP_CHECK(
+      kernel_size.size() == 2u && output_size.size() == 2u,
+      "fractional_max_pool2d: kernel_size and output_size must have 2 "
+      "elements");
+  TP_CHECK(
+      input_arg.dim() == 3u || input_arg.dim() == 4u,
+      "fractional_max_pool2d: expected 3D or 4D input");
+  TP_CHECK(
+      kernel_size[0] > 0 && kernel_size[1] > 0,
+      "fractional_max_pool2d: kernel_size must be positive");
+  TP_CHECK(
+      input_arg.dtype() == DType::Float32,
+      "Vulkan fractional_max_pool2d supports Float32 tensors only");
+
+  const bool unbatched = input_arg.dim() == 3u;
+  const Tensor input = unbatched ? input_arg.unsqueeze(0) : input_arg;
+  const int64_t in_h = input.size(2);
+  const int64_t in_w = input.size(3);
+  const int64_t out_h = output_size[0];
+  const int64_t out_w = output_size[1];
+  TP_CHECK(
+      out_h + kernel_size[0] - 1 <= in_h &&
+          out_w + kernel_size[1] - 1 <= in_w,
+      "fractional_max_pool2d: kernel too large relative to input");
+
+  TP_CHECK(
+      random_samples.dtype() == input_arg.dtype(),
+      "fractional_max_pool2d: expect random_samples to have the same dtype "
+      "as input");
+  TP_CHECK(
+      random_samples.dim() == 3u,
+      "fractional_max_pool2d: expect random_samples to have 3 dimensions");
+  TP_CHECK(
+      random_samples.size(0) >= input.size(0),
+      "fractional_max_pool2d: random_samples.size(0) must be >= input batch "
+      "size");
+  TP_CHECK(
+      random_samples.size(1) == input.size(1),
+      "fractional_max_pool2d: random_samples.size(1) must equal input "
+      "channels");
+  TP_CHECK(
+      random_samples.size(2) == 2,
+      "fractional_max_pool2d: random_samples.size(2) must equal the number "
+      "of spatial dims");
+
+  const std::vector<int64_t> out_sizes{
+      input.size(0), input.size(1), out_h, out_w};
+  if (out_h <= 0 || out_w <= 0) {
+    return std::make_tuple(
+        Tensor::empty(out_sizes, input.dtype(), input.device()),
+        Tensor::empty(out_sizes, DType::Int64, input.device()));
+  }
+
+  api::Context* const context = api::context();
+  const Tensor dense_samples = dense_payload_of_view(random_samples);
+  api::vTensor v_samples = to_buffer_storage_dispatch(
+      context, convert(dense_samples));
+  TP_CHECK(
+      v_samples.storage_type() == api::StorageType::BUFFER,
+      "Vulkan fractional_max_pool2d: the samples must reach a linear payload");
+  api::vTensor v_input = convert(input);
+  api::vTensor v_output = allocate_output(
+      context, api::StorageType::TEXTURE_3D, out_sizes, input.dtype());
+  TP_CHECK(
+      v_output.storage_type() == api::StorageType::TEXTURE_3D,
+      "Vulkan fractional_max_pool2d: the answer exceeds the image extents");
+  api::vTensor v_indices = allocate_output(
+      context, api::StorageType::BUFFER, out_sizes, DType::Int32);
+
+  const struct FractionalMaxPool2DBlock final {
+    ivec4 in_sizes;
+    ivec4 out_sizes;
+    ivec2 kernel;
+    int32_t c_depth;
+    int32_t fill;
+  } block{
+      make_whcn_ivec4(v_input.sizes()),
+      make_whcn_ivec4(v_output.sizes()),
+      ivec2(
+          static_cast<int32_t>(kernel_size[1]),
+          static_cast<int32_t>(kernel_size[0])),
+      c_depth_of(v_input.sizes()),
+      0,
+  };
+  api::UniformParamsBuffer params(context, block);
+  api::PipelineBarrier pipeline_barrier{};
+  context->submit_compute_job(
+      VK_KERNEL(fractional_max_pool2d), pipeline_barrier,
+      v_output.extents(), adaptive_work_group_size(v_output.extents()),
+      VK_NULL_HANDLE,
+      v_output.image(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
+      v_indices.buffer(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::WRITE),
+      v_samples.buffer(
+          pipeline_barrier,
+          api::PipelineStage::COMPUTE,
+          api::MemoryAccessType::READ),
+      params.buffer());
+
+  Tensor values = convert(v_output);
+  Tensor positions = convert(v_indices).to(DType::Int64);
+  if (unbatched) {
+    values = values.squeeze(0);
+    positions = positions.squeeze(0);
+  }
+  return std::make_tuple(values, positions);
+}
+
 /*
  * Unpooling places a value at the position its max index names: the write is
  * a scatter along the flattened spatial plane, so each (batch, channel) row
@@ -883,6 +1015,23 @@ Tensor pool_backward_scatter(
 }
 
 } // namespace
+
+/*
+ * The chosen position is the only one carrying a window's gradient, so the
+ * backward pass accumulates the incoming gradient at every recorded winner -
+ * an index may be picked by more than one window.
+ */
+Tensor fractional_max_pool2d_backward_kernel(
+    const Tensor& grad_output,
+    const Tensor& input,
+    const std::vector<int64_t>& kernel_size,
+    const std::vector<int64_t>& output_size,
+    const Tensor& indices) {
+  (void)kernel_size;
+  (void)output_size;
+  return pool_backward_scatter(
+      grad_output, input, indices, "fractional_max_pool2d_backward");
+}
 
 Tensor unpool_scatter_impl(
     const Tensor& self,
@@ -1034,6 +1183,12 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, PoolingKernels) {
   m.impl(
       "max_pool2d_with_indices_backward",
       &tensorplay::vulkan::ops::max_pool2d_with_indices_backward_kernel);
+  m.impl(
+      "fractional_max_pool2d",
+      &tensorplay::vulkan::ops::fractional_max_pool2d_kernel);
+  m.impl(
+      "fractional_max_pool2d_backward",
+      &tensorplay::vulkan::ops::fractional_max_pool2d_backward_kernel);
   m.impl("max_pool2d_backward", &tensorplay::vulkan::ops::max_pool2d_backward_kernel);
   m.impl("avg_pool2d_backward", &tensorplay::vulkan::ops::avg_pool2d_backward_kernel);
   m.impl("adaptive_avg_pool2d", &tensorplay::vulkan::ops::adaptive_avg_pool2d_kernel);
