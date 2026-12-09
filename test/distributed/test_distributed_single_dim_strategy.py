@@ -469,3 +469,59 @@ def test_registration_forwards_every_operation(monkeypatch):
     assert [entry[0] for entry in registered] == ["a", "b"]
     assert all(isinstance(entry[1], strategies._SingleDimStrategyInfo) for entry in registered)
     assert registered[0][1].allow_uneven_sharding is True
+
+
+class TwoDimMesh(Mesh):
+    def ndim(self):
+        return 2
+
+
+def test_schema_hash_distinguishes_placements():
+    mesh = TwoDimMesh()
+    tensor_meta = TensorMeta((8, 8), (8, 1), tp.float32)
+    first = DTensorSpec(mesh, (Shard(0), Replicate()), tensor_meta)
+    second = DTensorSpec(mesh, (Shard(0), Replicate()), tensor_meta)
+    third = DTensorSpec(mesh, (Replicate(), Shard(1)), tensor_meta)
+
+    schema_one = OpSchema("add", (OpStrategy([OpSpec(first)]),), {})
+    schema_two = OpSchema("add", (OpStrategy([OpSpec(second)]),), {})
+    schema_three = OpSchema("add", (OpStrategy([OpSpec(third)]),), {})
+
+    assert hash(schema_one) == hash(schema_two)
+    assert hash(schema_one) != hash(schema_three)
+
+
+def test_unique_placements_include_keyword_tensors():
+    mesh = Mesh()
+    tensor_meta = meta((8, 8))
+    arg_spec = DTensorSpec(mesh, (Shard(0),), tensor_meta)
+    kwarg_spec = DTensorSpec(mesh, (Shard(1),), tensor_meta)
+    schema = OpSchema(
+        "mul.out",
+        (
+            OpStrategy([OpSpec(arg_spec)]),
+            OpStrategy([OpSpec(arg_spec)]),
+        ),
+        {"out": OpStrategy([OpSpec(kwarg_spec)])},
+    )
+
+    placements = strategies._get_unique_placements(schema)
+
+    assert Shard(0) in placements
+    assert Shard(1) in placements
+
+
+def test_tensor_input_count_includes_keyword_tensors():
+    mesh = Mesh()
+    tensor_meta = meta((8, 8))
+    spec_ = DTensorSpec(mesh, (Shard(0),), tensor_meta)
+    schema = OpSchema(
+        "mul.out",
+        (
+            OpStrategy([OpSpec(spec_)]),
+            OpStrategy([OpSpec(spec_)]),
+        ),
+        {"out": OpStrategy([OpSpec(spec_)])},
+    )
+
+    assert strategies._get_num_tensor_inputs(schema) == 3

@@ -405,10 +405,14 @@ class OpSchema:
 
     def arg_type_tensor_or_tensor_list_like(self, arg_idx: int) -> bool:
         value = self.args_schema[arg_idx]
-        if isinstance(value, DTensorSpec):
+        if isinstance(value, (DTensorSpec, OpStrategy, TupleStrategy)):
             return True
         if isinstance(value, (list, tuple)):
-            return all(item is None or isinstance(item, DTensorSpec) for item in value)
+            return all(
+                item is None
+                or isinstance(item, (DTensorSpec, OpStrategy, TupleStrategy))
+                for item in value
+            )
         return False
 
     def _returns(self) -> Sequence[Any]:
