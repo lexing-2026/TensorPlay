@@ -20,6 +20,7 @@ from tensorplay.distributed.pipelining.schedules import (
     _get_profiler_function_name,
 )
 from tensorplay.distributed.pipelining.stage import PipelineStage
+from tensorplay.distributed.pipelining import schedules as schedules_module
 
 
 def fake_stage(index, group_rank=0, group_size=2, num_stages=2, is_last=None):
@@ -488,3 +489,192 @@ def test_warmup_is_skipped_without_an_initialized_group_and_metadata():
     # Plain objects carry no pipeline metadata and no process group runs in
     # this suite, so the warmup returns without touching the stages.
     assert schedule._warmup_p2p([object()], False, None) is None
+
+
+# --- stage argument normalisation ------------------------------------------
+
+def test_stage_arguments_are_normalised_to_tuples():
+    assert schedules_module._normalize_stage_args(1) == (1,)
+    assert schedules_module._normalize_stage_args([1, 2]) == (1, 2)
+    assert schedules_module._normalize_stage_args((1, 2)) == (1, 2)
+
+
+# --- reduction scheduling --------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (_ComputationType.BACKWARD_WEIGHT, True),
+        (_ComputationType.FULL_BACKWARD, True),
+        (_ComputationType.FORWARD, False),
+        (_ComputationType.BACKWARD_INPUT, False),
+        (_ComputationType.REDUCE_GRAD, False),
+    ],
+)
+def test_requires_reduce_grad_is_read_from_the_computation_kind(kind, expected):
+    assert schedules_module._requires_reduce_grad(kind) is expected
+
+
+def test_add_reduce_grad_validates_the_microbatch_count():
+    with pytest.raises(ValueError, match="must be positive"):
+        schedules_module._add_reduce_grad([], 0)
+
+
+def test_add_reduce_grad_keeps_placeholder_actions():
+    assert schedules_module._add_reduce_grad([None], 2) == [None]
+
+
+def test_add_reduce_grad_is_inserted_after_the_last_microbatch():
+    first = _Action(3, _ComputationType.BACKWARD_WEIGHT, 0)
+    second = _Action(3, _ComputationType.BACKWARD_WEIGHT, 1)
+
+    actions = schedules_module._add_reduce_grad([first, second], 2)
+
+    assert actions[:2] == [first, second]
+    assert actions[2] == _Action(3, _ComputationType.REDUCE_GRAD, None)
+
+
+def test_add_reduce_grad_reads_the_leaves_of_composite_actions():
+    inner = _Action(4, _ComputationType.FULL_BACKWARD, 0)
+    composite = _Action(-1, _ComputationType.OVERLAP_F_B, None, (inner,))
+
+    actions = schedules_module._add_reduce_grad([composite], 1)
+
+    assert actions[0] is composite
+    assert actions[1] == _Action(4, _ComputationType.REDUCE_GRAD, None)
+
+
+# --- point-to-point batching ----------------------------------------------
+
+class FakePeerGroup:
+    def __init__(self, name=None):
+        self.group_name = name
+
+
+class FakeOperation:
+    def __init__(self, group, op, tensor, tag=0, peer=None, group_peer=None):
+        self.group = group
+        self.op = op
+        self.tensor = tensor
+        self.tag = tag
+        self.peer = peer
+        self.group_peer = group_peer
+
+
+def test_batch_p2p_without_operations_returns_empty():
+    assert schedules_module._batch_p2p([]) == []
+
+
+def test_batch_p2p_batches_isend_operations(monkeypatch):
+    calls = []
+
+    def isend(tensor, group=None, tag=0, group_dst=None):
+        calls.append((tensor, tag))
+        return tensor if tensor != "skip" else None
+
+    monkeypatch.setattr(schedules_module.dist, "isend", isend)
+    group = FakePeerGroup("only")
+    operations = [
+        FakeOperation(group, isend, "first"),
+        FakeOperation(group, isend, "skip"),
+    ]
+
+    works = schedules_module._batch_p2p(operations)
+
+    assert works == ["first"]
+    assert calls == [("first", 0), ("skip", 0)]
+
+
+def test_batch_p2p_batches_irecv_operations(monkeypatch):
+    def irecv(tensor, group=None, tag=0, group_src=None):
+        return tensor
+
+    monkeypatch.setattr(schedules_module.dist, "irecv", irecv)
+    group = FakePeerGroup("only")
+    operations = [
+        FakeOperation(group, irecv, "first"),
+        FakeOperation(group, irecv, "second"),
+    ]
+
+    assert schedules_module._batch_p2p(operations) == ["first", "second"]
+
+
+def test_batch_p2p_delegates_mixed_operations(monkeypatch):
+    def isend(tensor, **kwargs):
+        return tensor
+
+    def irecv(tensor, **kwargs):
+        return tensor
+
+    monkeypatch.setattr(schedules_module.dist, "isend", isend)
+    monkeypatch.setattr(schedules_module.dist, "irecv", irecv)
+    monkeypatch.setattr(
+        schedules_module.dist, "batch_isend_irecv", lambda operations: ["batched"]
+    )
+    group = FakePeerGroup("only")
+    operations = [
+        FakeOperation(group, isend, "first"),
+        FakeOperation(group, irecv, "second"),
+    ]
+
+    assert schedules_module._batch_p2p(operations) == ["batched"]
+
+
+def test_batch_p2p_recurses_over_multiple_groups(monkeypatch):
+    def isend(tensor, group=None, tag=0, group_dst=None):
+        return tensor
+
+    monkeypatch.setattr(schedules_module.dist, "isend", isend)
+    operations = [
+        FakeOperation(FakePeerGroup("b"), isend, "second"),
+        FakeOperation(FakePeerGroup("a"), isend, "first"),
+    ]
+
+    assert schedules_module._batch_p2p(operations) == ["first", "second"]
+
+
+def test_sorted_batch_p2p_groups_works_by_peer(monkeypatch):
+    def isend(tensor, group=None, tag=0, group_dst=None):
+        return tensor
+
+    monkeypatch.setattr(schedules_module.dist, "isend", isend)
+    group = FakePeerGroup("only")
+    operations = [
+        FakeOperation(group, isend, "second", peer=2),
+        FakeOperation(group, isend, "first", peer=1),
+    ]
+
+    works_by_peer = schedules_module._sorted_batch_p2p(operations)
+
+    assert sorted(works_by_peer) == [1, 2]
+    assert works_by_peer[1] == ["first"]
+    assert works_by_peer[2] == ["second"]
+
+
+def test_wait_batch_p2p_waits_for_every_work():
+    class Work:
+        def __init__(self):
+            self.called = False
+
+        def wait(self):
+            self.called = True
+
+    works = [Work(), Work()]
+
+    schedules_module._wait_batch_p2p(works)
+
+    assert all(work.called for work in works)
+
+
+def test_run_p2p_flattens_the_sorted_works(monkeypatch):
+    def isend(tensor, group=None, tag=0, group_dst=None):
+        return tensor
+
+    monkeypatch.setattr(schedules_module.dist, "isend", isend)
+    group = FakePeerGroup("only")
+    operations = [
+        FakeOperation(group, isend, "second", peer=2),
+        FakeOperation(group, isend, "first", peer=1),
+    ]
+
+    assert schedules_module._run_p2p(operations) == ["first", "second"]
