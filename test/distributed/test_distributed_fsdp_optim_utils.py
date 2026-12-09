@@ -343,3 +343,458 @@ def test_the_dtensor_flag_defaults_to_false():
     optim_utils._set_optim_use_dtensor(state, SimpleNamespace())
 
     assert state._use_dtensor is False
+
+
+# --- process-group resolution ---------------------------------------------
+
+def test_the_process_group_is_taken_from_the_state():
+    group = object()
+
+    assert (
+        optim_utils._group_for_info(
+            optim_utils.FSDPParamInfo(SimpleNamespace(process_group=group), None)
+        )
+        is group
+    )
+
+
+def test_the_process_group_falls_back_to_the_param_group():
+    group = SimpleNamespace(_all_gather_process_group=lambda: "aggregate")
+    state = SimpleNamespace(_param_group=group)
+
+    assert (
+        optim_utils._group_for_info(optim_utils.FSDPParamInfo(state, None))
+        == "aggregate"
+    )
+
+
+def test_the_process_group_falls_back_to_a_param_group_getter():
+    group = SimpleNamespace(_all_gather_process_group=lambda: "aggregate")
+    state = SimpleNamespace(_fsdp_param_group=lambda: group)
+
+    assert (
+        optim_utils._group_for_info(optim_utils.FSDPParamInfo(state, None))
+        == "aggregate"
+    )
+
+
+def test_the_process_group_can_be_looked_up_from_the_mesh():
+    mesh = SimpleNamespace(get_group=lambda dim: ("mesh", dim))
+    state = SimpleNamespace(_device_mesh=mesh, mesh_info=SimpleNamespace(shard_mesh_dim=1))
+
+    assert optim_utils._group_for_info(
+        optim_utils.FSDPParamInfo(state, None)
+    ) == ("mesh", 1)
+
+
+def test_the_process_group_can_be_looked_up_from_the_handle_mesh():
+    mesh = SimpleNamespace(get_group=lambda dim: ("handle", dim))
+    handle = SimpleNamespace(mesh_info=SimpleNamespace(mesh=mesh, shard_mesh_dim=2))
+
+    assert optim_utils._group_for_info(
+        optim_utils.FSDPParamInfo(None, handle)
+    ) == ("handle", 2)
+
+
+def test_unresolved_process_groups_are_none():
+    assert optim_utils._group_for_info(optim_utils.FSDPParamInfo(None, None)) is None
+
+
+# --- rank helpers ----------------------------------------------------------
+
+def test_world_size_and_rank_default_to_one_and_zero(monkeypatch):
+    monkeypatch.setattr(optim_utils.dist, "is_initialized", lambda: False)
+
+    assert optim_utils._world_size(None) == 1
+    assert optim_utils._rank(None) == 0
+
+
+def test_world_size_and_rank_read_from_an_initialised_group(monkeypatch):
+    monkeypatch.setattr(optim_utils.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(optim_utils.dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(optim_utils.dist, "get_rank", lambda group: 2)
+
+    assert optim_utils._world_size("group") == 4
+    assert optim_utils._rank("group") == 2
+
+
+# --- parameter records -----------------------------------------------------
+
+def test_records_keep_flat_storage_order_for_owned_parameters():
+    first = SimpleNamespace(
+        module_info=SimpleNamespace(fqn="a.weight"),
+        param=tp.ones(2, requires_grad=True),
+    )
+    second = SimpleNamespace(
+        module_info=SimpleNamespace(fqn="a.bias"),
+        param=tp.zeros(3),
+    )
+
+    records = optim_utils._records(
+        optim_utils.FSDPParamInfo(None, SimpleNamespace(params=[first, second]))
+    )
+
+    assert [record["name"] for record in records] == ["a.weight", "a.bias"]
+    assert [record["shape"] for record in records] == [(2,), (3,)]
+    assert [record["requires_grad"] for record in records] == [True, False]
+    assert [record["index"] for record in records] == [0, 1]
+    assert records[0]["owner"] is first
+    assert records[0]["param"] is first.param
+
+
+def test_records_use_parameter_module_names_and_metadata_shapes():
+    flat = SimpleNamespace(_param_metadata=SimpleNamespace(shapes=[(2,), (3,)]))
+    handle = SimpleNamespace(param_module_names=lambda: ["x", "y"], flat_param=flat)
+
+    records = optim_utils._records(optim_utils.FSDPParamInfo(None, handle))
+
+    assert [(record["name"], record["shape"]) for record in records] == [
+        ("x", (2,)),
+        ("y", (3,)),
+    ]
+
+
+def test_records_fall_back_to_flat_parameter_metadata():
+    flat = SimpleNamespace(
+        _param_metadata=SimpleNamespace(fqns=["only"], shapes=[(4,)])
+    )
+
+    records = optim_utils._records(
+        optim_utils.FSDPParamInfo(None, SimpleNamespace(flat_param=flat))
+    )
+
+    assert [(record["name"], record["shape"]) for record in records] == [
+        ("only", (4,))
+    ]
+
+
+def test_records_fall_back_to_sorted_parameter_indices():
+    info = optim_utils.FSDPParamInfo(
+        None, SimpleNamespace(), param_indices={"b": 1, "a": 0}
+    )
+
+    records = optim_utils._records(info)
+
+    assert [(record["name"], record["index"]) for record in records] == [
+        ("a", 0),
+        ("b", 1),
+    ]
+
+
+def test_total_numel_sums_every_parameter():
+    params = [
+        SimpleNamespace(module_info=SimpleNamespace(fqn="a"), param=tp.ones(2)),
+        SimpleNamespace(module_info=SimpleNamespace(fqn="b"), param=tp.ones(3, 4)),
+    ]
+
+    assert optim_utils._info_total_numel(
+        optim_utils.FSDPParamInfo(None, SimpleNamespace(params=params))
+    ) == 14
+
+
+def test_local_numel_sums_the_sharded_local_tensors():
+    params = [
+        SimpleNamespace(
+            module_info=SimpleNamespace(fqn="a"),
+            param=tp.ones(2),
+            _sharded_local_tensor=lambda: tp.ones(1),
+        ),
+        SimpleNamespace(
+            module_info=SimpleNamespace(fqn="b"),
+            param=tp.ones(2),
+            _sharded_local_tensor=lambda: tp.ones(1),
+        ),
+    ]
+
+    assert optim_utils._info_local_numel(
+        optim_utils.FSDPParamInfo(None, SimpleNamespace(params=params))
+    ) == 2
+
+
+def test_local_numel_falls_back_to_the_flat_parameter():
+    handle = SimpleNamespace(flat_param=tp.ones(5))
+
+    assert optim_utils._info_local_numel(
+        optim_utils.FSDPParamInfo(None, handle)
+    ) == 5
+
+
+def test_local_numel_is_none_without_storage_information():
+    assert optim_utils._info_local_numel(optim_utils.FSDPParamInfo(None, None)) is None
+
+
+# --- record lookup ---------------------------------------------------------
+
+def test_record_lookup_matches_exact_names():
+    param = SimpleNamespace(
+        module_info=SimpleNamespace(fqn="a.weight"), param=tp.ones(2)
+    )
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace(params=[param]))
+
+    assert optim_utils._record_for_name(info, "a.weight")["name"] == "a.weight"
+
+
+def test_record_lookup_uses_the_parameter_index():
+    flat = SimpleNamespace(_param_metadata=SimpleNamespace(fqns=["x", "y"], shapes=[(1,), (1,)]))
+    info = optim_utils.FSDPParamInfo(
+        None,
+        SimpleNamespace(flat_param=flat),
+        param_indices={"alias": 1},
+    )
+
+    assert optim_utils._record_for_name(info, "alias")["name"] == "y"
+
+
+def test_record_lookup_accepts_a_unique_suffix():
+    flat = SimpleNamespace(_param_metadata=SimpleNamespace(fqns=["x.unique"], shapes=[(1,)]))
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace(flat_param=flat))
+
+    assert optim_utils._record_for_name(info, "unique")["name"] == "x.unique"
+
+
+def test_record_lookup_returns_none_for_ambiguous_or_missing_names():
+    flat = SimpleNamespace(
+        _param_metadata=SimpleNamespace(fqns=["a.w", "b.w"], shapes=[(1,), (1,)])
+    )
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace(flat_param=flat))
+
+    assert optim_utils._record_for_name(info, "w") is None
+    assert optim_utils._record_for_name(info, "missing") is None
+
+
+# --- local sharding --------------------------------------------------------
+
+def test_values_without_an_owner_are_cloned():
+    value = tp.ones(2)
+
+    result = optim_utils._local_shard(
+        value, {"owner": None, "name": "w", "shape": (2,)}, optim_utils.FSDPParamInfo(None, None)
+    )
+
+    assert result.tolist() == [1.0, 1.0]
+    assert result is not value
+
+
+def test_values_matching_the_local_shape_are_cloned():
+    class Owner:
+        def _sharded_local_tensor(self):
+            return tp.ones(2)
+
+    value = tp.ones(2) * 3
+
+    result = optim_utils._local_shard(
+        value, {"owner": Owner(), "name": "w", "shape": (2,)}, optim_utils.FSDPParamInfo(None, None)
+    )
+
+    assert result.tolist() == [3.0, 3.0]
+    assert result is not value
+
+
+def test_mismatched_value_sizes_are_rejected():
+    class Owner:
+        def _sharded_local_tensor(self):
+            return tp.ones(2)
+
+    with pytest.raises(ValueError, match="does not match parameter"):
+        optim_utils._local_shard(
+            tp.ones(3),
+            {"owner": Owner(), "name": "w", "shape": (4,)},
+            optim_utils.FSDPParamInfo(None, None),
+        )
+
+
+def test_local_sharding_selects_the_rank_slice(monkeypatch):
+    class Owner:
+        def __init__(self, rank):
+            self._placement = SimpleNamespace(dim=0)
+            self.mesh_info = SimpleNamespace(
+                shard_mesh_dim=0,
+                mesh=SimpleNamespace(get_local_rank=lambda dim: rank),
+            )
+
+        def _sharded_local_tensor(self):
+            return tp.ones(2)
+
+    monkeypatch.setattr(optim_utils, "_world_size", lambda group: 2)
+    value = tp.tensor([1.0, 2.0, 3.0, 4.0])
+    record = {"owner": Owner(1), "name": "w", "shape": (4,)}
+
+    result = optim_utils._local_shard(value, record, optim_utils.FSDPParamInfo(None, None))
+
+    assert result.tolist() == [3.0, 4.0]
+
+
+def test_local_sharding_pads_the_last_rank(monkeypatch):
+    class Owner:
+        def __init__(self):
+            self._placement = SimpleNamespace(dim=0)
+            self.mesh_info = SimpleNamespace(
+                shard_mesh_dim=0,
+                mesh=SimpleNamespace(get_local_rank=lambda dim: 1),
+            )
+
+        def _sharded_local_tensor(self):
+            return tp.ones(3)
+
+    monkeypatch.setattr(optim_utils, "_world_size", lambda group: 2)
+    value = tp.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
+    record = {"owner": Owner(), "name": "w", "shape": (5,)}
+
+    result = optim_utils._local_shard(value, record, optim_utils.FSDPParamInfo(None, None))
+
+    # The final rank takes the remaining elements and pads the local shard.
+    assert result.tolist() == [4.0, 5.0, 0.0]
+
+
+# --- gathering -------------------------------------------------------------
+
+def test_scalar_and_plain_values_are_only_cloned():
+    info = optim_utils.FSDPParamInfo(None, None)
+    record = {"owner": None, "shape": (2,)}
+
+    assert optim_utils._gather_param_value(tp.tensor(1.0), record, info).item() == 1.0
+    assert optim_utils._gather_param_value(5, record, info) == 5
+
+
+def test_values_without_a_local_tensor_are_cloned():
+    info = optim_utils.FSDPParamInfo(None, None)
+    value = tp.ones(2)
+
+    result = optim_utils._gather_param_value(
+        value, {"owner": None, "shape": (2,)}, info
+    )
+
+    assert result.tolist() == [1.0, 1.0]
+    assert result is not value
+
+
+def test_values_with_a_different_local_shape_are_cloned():
+    class Owner:
+        def _sharded_local_tensor(self):
+            return tp.ones(3)
+
+    info = optim_utils.FSDPParamInfo(None, None)
+    value = tp.ones(2)
+
+    result = optim_utils._gather_param_value(
+        value, {"owner": Owner(), "shape": (2,)}, info
+    )
+
+    assert result.tolist() == [1.0, 1.0]
+
+
+def test_gathering_over_a_single_rank_clones_the_value():
+    class Owner:
+        def _sharded_local_tensor(self):
+            return tp.ones(2)
+
+    info = optim_utils.FSDPParamInfo(None, None)
+    value = tp.ones(2) * 4
+
+    result = optim_utils._gather_param_value(
+        value, {"owner": Owner(), "shape": (2,)}, info
+    )
+
+    assert result.tolist() == [4.0, 4.0]
+
+
+# --- state consolidation ---------------------------------------------------
+
+def test_communication_groups_values_by_kind():
+    info = optim_utils.FSDPParamInfo(SimpleNamespace(), SimpleNamespace())
+
+    state = optim_utils._communicate_optim_state(
+        info, {"tensor": tp.ones(2), "scalar": tp.tensor(1.0), "plain": 5}
+    )
+
+    assert sorted(state.tensor_state) == ["tensor"]
+    assert sorted(state.zero_dim_tensor_state) == ["scalar"]
+    assert sorted(state.non_tensor_state) == ["plain"]
+
+
+def test_unflattening_without_saving_only_communicates():
+    info = optim_utils.FSDPParamInfo(SimpleNamespace(), SimpleNamespace())
+
+    assert (
+        optim_utils._unflatten_optim_state(
+            info, {"tensor": tp.ones(2)}, to_save=False, shard_state=False, cpu_offload=False
+        )
+        == []
+    )
+
+
+def test_sharding_without_saving_is_rejected():
+    info = optim_utils.FSDPParamInfo(SimpleNamespace(), SimpleNamespace())
+
+    with pytest.raises(AssertionError, match="shard_state requires to_save"):
+        optim_utils._unflatten_optim_state(
+            info, {}, to_save=False, shard_state=True, cpu_offload=False
+        )
+
+
+def test_communicated_state_is_split_per_parameter():
+    params = [
+        SimpleNamespace(module_info=SimpleNamespace(fqn="a"), param=tp.ones(2)),
+        SimpleNamespace(module_info=SimpleNamespace(fqn="b"), param=tp.ones(3)),
+    ]
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace(params=params))
+    state = optim_utils._ConsolidatedOptimState(
+        tensor_state={"exp": tp.tensor([1.0, 2.0, 3.0, 4.0, 5.0])},
+        zero_dim_tensor_state={"step": tp.tensor(9.0)},
+        non_tensor_state={"note": "kept"},
+    )
+
+    output = optim_utils._unflatten_communicated_optim_state(info, state, shard_state=False)
+
+    assert output[0]["exp"].tolist() == [1.0, 2.0]
+    assert output[1]["exp"].tolist() == [3.0, 4.0, 5.0]
+    assert output[0]["step"].item() == 9.0
+    assert output[1]["note"] == "kept"
+
+
+def test_short_communicated_state_is_rejected():
+    params = [SimpleNamespace(module_info=SimpleNamespace(fqn="a"), param=tp.ones(3))]
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace(params=params))
+    state = optim_utils._ConsolidatedOptimState(
+        tensor_state={"exp": tp.tensor([1.0, 2.0])}
+    )
+
+    with pytest.raises(ValueError, match="shorter than the managed parameters"):
+        optim_utils._unflatten_communicated_optim_state(info, state, shard_state=False)
+
+
+# --- broadcasting ----------------------------------------------------------
+
+def test_broadcasting_short_circuits_for_a_single_rank(monkeypatch):
+    monkeypatch.setattr(optim_utils, "_world_size", lambda group: 1)
+    value = object()
+
+    assert optim_utils._broadcast_processed_state(None, value, None) is value
+    assert optim_utils._broadcast_state(None, value, None) is value
+
+
+# --- original-parameter state ---------------------------------------------
+
+def test_sharding_an_empty_optimizer_state_returns_empty():
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace())
+
+    assert optim_utils._shard_orig_param_state(info, "w", {}) == {}
+
+
+def test_sharding_an_unknown_parameter_is_rejected():
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace())
+
+    with pytest.raises(KeyError):
+        optim_utils._shard_orig_param_state(info, "missing", {"state": 1})
+
+
+def test_sharding_an_original_parameter_state_copies_values():
+    param = SimpleNamespace(module_info=SimpleNamespace(fqn="w"), param=tp.ones(2))
+    info = optim_utils.FSDPParamInfo(None, SimpleNamespace(params=[param]))
+
+    result = optim_utils._shard_orig_param_state(
+        info, "w", {"step": 1, "moment": tp.ones(2)}
+    )
+
+    assert result["step"] == 1
+    assert result["moment"].tolist() == [1.0, 1.0]
