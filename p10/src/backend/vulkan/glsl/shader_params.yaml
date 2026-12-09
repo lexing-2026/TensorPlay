@@ -190,6 +190,14 @@ binary_op_scalar:
     DTYPE: int
     OPERATOR: X / Y
     FORMAT: rgba32i
+  # The quotient rounded toward zero: the plain word division for a count and
+  # the fraction's exact quotient with its fractional part dropped.
+  - NAME: trunc_div_scalar
+    OPERATOR: trunc(X / Y)
+  - NAME: trunc_div_scalar_i32
+    DTYPE: int
+    OPERATOR: X / Y
+    FORMAT: rgba32i
   # The divisor arrives as an operand, not as a rounded reciprocal folded into
   # a multiply: a quotient that is a whole number has to land on it exactly,
   # and the fold puts its error right at the boundary the floor is deciding.
@@ -213,6 +221,14 @@ binary_op_scalar:
   - NAME: mod_scalar_tensor_i32
     DTYPE: int
     OPERATOR: ivec4(Y) - X * ivec4(floor(vec4(Y) / vec4(X)))
+    FORMAT: rgba32i
+  # The leftover of a truncated division follows the dividend's sign, and the
+  # correction below steps away a divisor that a rounded quotient left over.
+  - NAME: fmod_scalar
+    OPERATOR: '(X - Y * trunc(X / Y)) - Y * step(abs(Y), abs(X - Y * trunc(X / Y))) * sign(X - Y * trunc(X / Y))'
+  - NAME: fmod_scalar_i32
+    DTYPE: int
+    OPERATOR: X - Y * (X / Y)
     FORMAT: rgba32i
   - NAME: mul_scalar_recip
     OPERATOR: X * Y
@@ -252,6 +268,16 @@ binary_op_tensor:
     IS_DIV: true
     OPERATOR: X / Y
   - NAME: div_i32
+    DTYPE: int
+    IS_DIV: true
+    OPERATOR: X / Y
+    FORMAT: rgba32i
+  # The quotient rounded toward zero, which is what the word division already
+  # answers and what a fraction reaches by dropping its fractional part.
+  - NAME: trunc_divide
+    IS_DIV: true
+    OPERATOR: trunc(X / Y)
+  - NAME: trunc_divide_i32
     DTYPE: int
     IS_DIV: true
     OPERATOR: X / Y
@@ -539,6 +565,13 @@ buffer_binary_op_tensor:
   - NAME: buffer_fmod_i32
     DTYPE: int
     OPERATOR: X - Y * (X / Y)
+  # The quotient rounded toward zero, which for a count is the plain word
+  # division and for a fraction drops the fractional part of the exact one.
+  - NAME: buffer_trunc_divide
+    OPERATOR: trunc(X / Y)
+  - NAME: buffer_trunc_divide_i32
+    DTYPE: int
+    OPERATOR: X / Y
   - NAME: buffer_atan2
     OPERATOR: atan(X, Y)
   - NAME: buffer_logaddexp
@@ -606,6 +639,19 @@ buffer_binary_op_scalar:
   - NAME: buffer_mod_scalar_tensor_i32
     DTYPE: int
     OPERATOR: Y - X * int(floor(float(Y) / float(X)))
+  # A quotient rounded toward zero keeps the sign the truncated division
+  # answers, so the fraction is dropped from the exact quotient.
+  - NAME: buffer_trunc_div_scalar
+    OPERATOR: trunc(X / Y)
+  - NAME: buffer_trunc_div_scalar_i32
+    DTYPE: int
+    OPERATOR: X / Y
+  # The leftover of a truncated division follows the dividend's sign.
+  - NAME: buffer_fmod_scalar
+    OPERATOR: '(X - Y * trunc(X / Y)) - Y * step(abs(Y), abs(X - Y * trunc(X / Y))) * sign(X - Y * trunc(X / Y))'
+  - NAME: buffer_fmod_scalar_i32
+    DTYPE: int
+    OPERATOR: X - Y * (X / Y)
 # A code wider than a word has no image form, so these walks only ever run over
 # linear storage, where one element owns a pair of words.
 buffer_wide_binary_op_tensor:
@@ -631,6 +677,16 @@ buffer_wide_binary_op_tensor:
     OPERATOR: wide_max(X, Y)
   - NAME: buffer_minimum_wide
     OPERATOR: wide_min(X, Y)
+  # The quotient and what a division leaves over, in both roundings and in the
+  # two sign conventions a remainder follows.
+  - NAME: buffer_trunc_divide_wide
+    OPERATOR: wide_trunc_div(X, Y)
+  - NAME: buffer_floor_divide_wide
+    OPERATOR: wide_floor_div(X, Y)
+  - NAME: buffer_remainder_wide
+    OPERATOR: wide_remainder(X, Y)
+  - NAME: buffer_fmod_wide
+    OPERATOR: wide_fmod(X, Y)
 buffer_wide_binary_op_scalar:
   parameter_names_with_default_values:
     OPERATOR: wide_add(X, Y)
@@ -649,6 +705,19 @@ buffer_wide_binary_op_scalar:
   # A count subtracted from a number walks the pair the other way round.
   - NAME: buffer_rsub_scalar_wide
     OPERATOR: wide_sub(Y, X)
+  # The rounded quotients and the remainders against one count, in the two sign
+  # conventions the operator families follow.
+  - NAME: buffer_trunc_div_scalar_wide
+    OPERATOR: wide_trunc_div(X, Y)
+  - NAME: buffer_floor_div_scalar_wide
+    OPERATOR: wide_floor_div(X, Y)
+  - NAME: buffer_mod_scalar_wide
+    OPERATOR: wide_remainder(X, Y)
+  - NAME: buffer_mod_scalar_tensor_wide
+    OPERATOR: wide_remainder(Y, X)
+  # The leftover of a truncated division follows the dividend's sign alone.
+  - NAME: buffer_fmod_scalar_wide
+    OPERATOR: wide_fmod(X, Y)
 # The whole-number walks over a code wider than a word: a magnitude, a negation,
 # the count of a sign, a square and a clamp at none, plus the roundings, which a
 # count already answers with itself.
@@ -2858,6 +2927,12 @@ buffer_half_binary_op_tensor:
   - NAME: buffer_floor_divide_halfinplace
     OPERATOR: 'floor(X / Y)'
     INPLACE: true
+  - NAME: buffer_trunc_divide_half
+    OPERATOR: 'trunc(X / Y)'
+    INPLACE: false
+  - NAME: buffer_trunc_divide_halfinplace
+    OPERATOR: 'trunc(X / Y)'
+    INPLACE: true
   - NAME: buffer_fmod_half
     OPERATOR: '(X - Y * trunc(X / Y)) - Y * step(abs(Y), abs(X - Y * trunc(X / Y))) * sign(X - Y * trunc(X / Y))'
     INPLACE: false
@@ -2926,6 +3001,18 @@ buffer_half_binary_op_scalar:
     INPLACE: false
   - NAME: buffer_floor_div_scalar_halfinplace
     OPERATOR: 'floor(X / Y)'
+    INPLACE: true
+  - NAME: buffer_trunc_div_scalar_half
+    OPERATOR: 'trunc(X / Y)'
+    INPLACE: false
+  - NAME: buffer_trunc_div_scalar_halfinplace
+    OPERATOR: 'trunc(X / Y)'
+    INPLACE: true
+  - NAME: buffer_fmod_scalar_half
+    OPERATOR: '(X - Y * trunc(X / Y)) - Y * step(abs(Y), abs(X - Y * trunc(X / Y))) * sign(X - Y * trunc(X / Y))'
+    INPLACE: false
+  - NAME: buffer_fmod_scalar_halfinplace
+    OPERATOR: '(X - Y * trunc(X / Y)) - Y * step(abs(Y), abs(X - Y * trunc(X / Y))) * sign(X - Y * trunc(X / Y))'
     INPLACE: true
   - NAME: buffer_mul_scalar_half
     OPERATOR: 'X * Y'

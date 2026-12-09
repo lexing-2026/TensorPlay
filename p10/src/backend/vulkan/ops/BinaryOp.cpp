@@ -1073,7 +1073,11 @@ Tensor mul_kernel(const Tensor& self, const Tensor& other) {
 }
 
 Tensor div_kernel(const Tensor& self, const Tensor& other) {
-  if (self.dtype() == DType::Int32) {
+  // True division answers a fraction, so an integral pair moves to single
+  // precision before the lanes divide; a pair that already carries fractions
+  // keeps its own width.
+  const DType vocabulary = tensorplay::native::result_type(self, other);
+  if (vocabulary == DType::Int32 || vocabulary == DType::Int64) {
     return binary_op_tensor(
         "div", "buffer_div", self.to(DType::Float32),
         other.to(DType::Float32), Scalar(1.0), "div");
@@ -1103,13 +1107,30 @@ Tensor mul_scalar_kernel(const Tensor& self, const Scalar& other) {
 }
 
 Tensor div_scalar_kernel(const Tensor& self, const Scalar& other) {
-  if (self.dtype() == DType::Int32) {
-    return binary_op_scalar(
-        "mul_scalar", "buffer_mul_scalar", self.to(DType::Float32),
-        Scalar(1.0 / other.toDouble()), Scalar(1.0), "mul");
-  }
-  return binary_op_scalar("mul_scalar", "buffer_mul_scalar", self,
+  // A whole-number payload divided truly answers a fraction, so it steps into
+  // single precision before the reciprocal is folded into the multiply.
+  const DType vocabulary = result_type(other, self.dtype());
+  const Tensor operand =
+      (vocabulary == DType::Int32 || vocabulary == DType::Int64)
+      ? self.to(DType::Float32)
+      : self;
+  return binary_op_scalar("mul_scalar", "buffer_mul_scalar", operand,
                           Scalar(1.0 / other.toDouble()), Scalar(1.0), "mul");
+}
+
+// The quotient rounded toward zero: a count answers with the plain word
+// division, and a fraction drops the fractional part of the exact quotient.
+Tensor trunc_divide_kernel(const Tensor& self, const Tensor& other) {
+  return binary_op_tensor("trunc_divide", "buffer_trunc_divide", self, other,
+                          Scalar(1.0), "div");
+}
+
+Tensor trunc_divide_scalar_kernel(const Tensor& self, const Scalar& other) {
+  TP_CHECK(
+      other.toDouble() != 0.0,
+      "div.Scalar: can't divide by zero");
+  return binary_op_scalar("trunc_div_scalar", "buffer_trunc_div_scalar", self,
+                          other, Scalar(1.0), "div");
 }
 
 Tensor& add_inplace_kernel(Tensor& self, const Tensor& other, const Scalar& alpha) {
@@ -1203,6 +1224,52 @@ Tensor& floor_divide_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
 }
 
 /*
+ * The rounding a division mode names decides which of the two quotients the
+ * lanes answer: the floor drops to the lower neighbour, the truncation drops
+ * toward zero, and no mode at all is true division with its fraction kept.
+ */
+enum class DivRounding { kTrue, kTrunc, kFloor };
+
+DivRounding parse_div_rounding(const std::optional<std::string>& mode) {
+  if (!mode.has_value()) return DivRounding::kTrue;
+  if (*mode == "trunc") return DivRounding::kTrunc;
+  if (*mode == "floor") return DivRounding::kFloor;
+  TP_THROW(
+      RuntimeError,
+      "div expected rounding_mode to be one of None, 'trunc' or 'floor' but "
+      "found '",
+      *mode, "'");
+}
+
+Tensor div_tensor_mode_kernel(
+    const Tensor& self,
+    const Tensor& other,
+    const std::optional<std::string>& rounding_mode) {
+  switch (parse_div_rounding(rounding_mode)) {
+    case DivRounding::kFloor:
+      return floor_divide_kernel(self, other);
+    case DivRounding::kTrunc:
+      return trunc_divide_kernel(self, other);
+    default:
+      return div_kernel(self, other);
+  }
+}
+
+Tensor div_scalar_mode_kernel(
+    const Tensor& self,
+    const Scalar& other,
+    const std::optional<std::string>& rounding_mode) {
+  switch (parse_div_rounding(rounding_mode)) {
+    case DivRounding::kFloor:
+      return floor_divide_scalar_kernel(self, other);
+    case DivRounding::kTrunc:
+      return trunc_divide_scalar_kernel(self, other);
+    default:
+      return div_scalar_kernel(self, other);
+  }
+}
+
+/*
  * Scalar-base power: the base broadcast comes in as the shader's scalar
  * argument while the tensor operand supplies the exponents.
  */
@@ -1291,6 +1358,20 @@ Tensor remainder_scalar_tensor_kernel(const Scalar& self, const Tensor& other) {
 Tensor fmod_kernel(const Tensor& self, const Tensor& other) {
   return binary_op_tensor("fmod", "buffer_fmod", self, other,
                           Scalar(1.0), "fmod");
+}
+
+// The leftover of a truncated division follows the dividend's sign, so a
+// count beside one divisor keeps the pair walk and a fraction drops the
+// fractional part of the quotient it came from.
+Tensor fmod_scalar_kernel(const Tensor& self, const Scalar& other) {
+  return binary_op_scalar("fmod_scalar", "buffer_fmod_scalar", self, other,
+                          Scalar(1.0), "fmod");
+}
+
+Tensor& fmod_scalar_inplace_kernel(Tensor& self, const Scalar& other) {
+  return binary_op_scalar_inplace("fmod_scalarinplace",
+                                  "buffer_fmod_scalarinplace", self, other,
+                                  Scalar(1.0), "fmod");
 }
 
 Tensor atan2_kernel(const Tensor& self, const Tensor& other) {
@@ -1395,6 +1476,12 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, BinaryOpKernels) {
   m.impl("mul_.Scalar", &tensorplay::vulkan::ops::mul_scalar_inplace_kernel);
   m.impl("div.Tensor", &tensorplay::vulkan::ops::div_kernel);
   m.impl("div.Scalar", &tensorplay::vulkan::ops::div_scalar_kernel);
+  m.impl("div.Tensor_mode", &tensorplay::vulkan::ops::div_tensor_mode_kernel);
+  m.impl("div.Scalar_mode", &tensorplay::vulkan::ops::div_scalar_mode_kernel);
+  m.impl("divide.Tensor_mode",
+         &tensorplay::vulkan::ops::div_tensor_mode_kernel);
+  m.impl("divide.Scalar_mode",
+         &tensorplay::vulkan::ops::div_scalar_mode_kernel);
   m.impl("div_.Tensor", &tensorplay::vulkan::ops::div_inplace_kernel);
   m.impl("div_.Scalar", &tensorplay::vulkan::ops::div_scalar_inplace_kernel);
   m.impl("floor_divide", &tensorplay::vulkan::ops::floor_divide_kernel);
@@ -1419,6 +1506,8 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, BinaryOpKernels) {
   m.impl("remainder.Scalar_Tensor",
          &tensorplay::vulkan::ops::remainder_scalar_tensor_kernel);
   m.impl("fmod.Tensor", &tensorplay::vulkan::ops::fmod_kernel);
+  m.impl("fmod.Scalar", &tensorplay::vulkan::ops::fmod_scalar_kernel);
+  m.impl("fmod_.Scalar", &tensorplay::vulkan::ops::fmod_scalar_inplace_kernel);
   m.impl("atan2", &tensorplay::vulkan::ops::atan2_kernel);
   m.impl("atan2_", &tensorplay::vulkan::ops::atan2__kernel);
   m.impl("logaddexp", &tensorplay::vulkan::ops::logaddexp_kernel);

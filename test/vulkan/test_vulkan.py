@@ -14721,15 +14721,35 @@ class TestVulkanWideArithmetic(unittest.TestCase):
             np.array([(1 << 40) + 7, 3], dtype=np.int64),
             err_msg="a pair where one count needs two words")
 
-    def test_a_walk_with_no_pair_of_words_to_read_says_so(self):
+    def test_the_wide_quotients_walk_the_pairs_they_came_from(self):
         counts = self._device([10, 1 << 32, -7])
         other = self._device([3, 3, 3])
-        # Division and a remainder have no walk over a pair of words: the refusal
-        # names the width, rather than reading the element one word at a time.
-        with self.assertRaisesRegex(RuntimeError, "count wider than a word"):
-            counts / other
-        with self.assertRaisesRegex(RuntimeError, "count wider than a word"):
-            tensorplay.remainder(counts, other)
+        # True division answers a fraction, so the counting payload steps into
+        # single precision with the exact quotient rounded once.
+        quotient = counts / other
+        self.assertEqual(
+            quotient.dtype, tensorplay.float32,
+            "true division of counts kept the counting width")
+        np.testing.assert_allclose(
+            quotient.cpu().numpy(),
+            np.array([10.0 / 3.0, (1 << 32) / 3.0, -7.0 / 3.0],
+                     dtype=np.float32), rtol=1e-6,
+            err_msg="the true quotient differs")
+        # The two rounded quotients and the remainder keep the pair of words:
+        # the floor and the truncation differ exactly where the answer is
+        # negative, and the remainder follows the divisor's sign.
+        self._checked(
+            tensorplay.div(counts, other, rounding_mode="floor"),
+            [3, (1 << 32) // 3, -3], "the floor of a wide quotient")
+        self._checked(
+            tensorplay.div(counts, other, rounding_mode="trunc"),
+            [3, (1 << 32) // 3, -2], "the truncation of a wide quotient")
+        self._checked(
+            tensorplay.remainder(counts, other),
+            [1, (1 << 32) % 3, 2], "the remainder of a wide division")
+        self._checked(
+            tensorplay.fmod(counts, other),
+            [1, (1 << 32) % 3, -1], "the leftover of a wide division")
         # A fraction has no slot in a counting payload written in place.
         with self.assertRaisesRegex(RuntimeError, "fractional operand"):
             counts.add_(0.5)
@@ -21784,6 +21804,113 @@ class TestVulkanLossValuesAndGradients(unittest.TestCase):
                         tensorplay.nn.functional.cosine_embedding_loss(
                             a, b, t, 0.2, reduction=r)),
                     [first, second, target], needs_grad=2)
+
+
+class TestVulkanQuotientsAndRemainders(unittest.TestCase):
+    """The rounded quotients and remainders agree wherever they are defined.
+
+    A quotient is rounded toward zero by the truncation and toward the lower
+    neighbour by the floor, so the two modes part company exactly on the
+    negative side.  What a division leaves over follows the divisor for the
+    remainder and the dividend for the fmod.  A count wider than a word is
+    walked as a pair of words, and the sign lives in the high one, so the
+    negative side has to be compared there too.
+    """
+
+    def _agree(self, label, build, first, second):
+        device_first = tensorplay.from_numpy(first.copy()).to("vulkan")
+        device_second = (
+            tensorplay.from_numpy(second.copy()).to("vulkan")
+            if isinstance(second, np.ndarray) else second)
+        host_first = tensorplay.from_numpy(first.copy())
+        host_second = (
+            tensorplay.from_numpy(second.copy())
+            if isinstance(second, np.ndarray) else second)
+        device = build(device_first, device_second).cpu().numpy()
+        host = build(host_first, host_second).numpy()
+        self.assertEqual(
+            device.dtype, host.dtype, f"{label}: the answer changed width")
+        np.testing.assert_array_equal(
+            device, host, err_msg=f"{label}: the answer differs")
+
+    def test_the_rounded_quotients_agree(self):
+        for dtype in (np.float32, np.float16):
+            first = np.array([[-7.5, 7.5, 3.25, -3.25],
+                              [2.5, -2.5, 0.75, -0.75]], dtype=dtype)
+            second = np.array([[2.0, -2.0, 0.5, -0.5],
+                               [3.0, 3.0, -1.5, 1.5]], dtype=dtype)
+            for mode in ("trunc", "floor"):
+                for label, divisor in (("tensor", second), ("scalar", 3.0)):
+                    with self.subTest(dtype=dtype.__name__, mode=mode,
+                                      divisor=label):
+                        self._agree(
+                            f"{mode} {label} {dtype.__name__}",
+                            lambda a, b, m=mode: tensorplay.div(
+                                a, b, rounding_mode=m),
+                            first, divisor)
+
+    def test_the_count_quotients_agree(self):
+        first = np.array([[-7, 9, 15], [3, -5, 1]], dtype=np.int64)
+        second = np.array([[3, -4, 6], [-2, 3, 7]], dtype=np.int64)
+        for dtype in (np.int32, np.int64):
+            narrowed = first.astype(dtype)
+            divisor = second.astype(dtype)
+            for mode in ("trunc", "floor"):
+                with self.subTest(dtype=dtype.__name__, mode=mode):
+                    self._agree(
+                        f"{mode} {dtype.__name__}",
+                        lambda a, b, m=mode: tensorplay.div(
+                            a, b, rounding_mode=m),
+                        narrowed, divisor)
+            with self.subTest(dtype=dtype.__name__, mode="scalar"):
+                self._agree(
+                    f"floor scalar {dtype.__name__}",
+                    lambda a, b: tensorplay.div(a, b, rounding_mode="floor"),
+                    narrowed, 3)
+
+    def test_the_remainders_agree(self):
+        first = np.array([[-7, 9, 15], [3, -5, 1]], dtype=np.int64)
+        second = np.array([[3, -4, 6], [-2, 3, 7]], dtype=np.int64)
+        for dtype in (np.int32, np.int64):
+            narrowed = first.astype(dtype)
+            divisor = second.astype(dtype)
+            for name in ("remainder", "fmod"):
+                operation = getattr(tensorplay, name)
+                with self.subTest(dtype=dtype.__name__, op=name):
+                    self._agree(
+                        f"{name} {dtype.__name__}", operation, narrowed,
+                        divisor)
+                    self._agree(
+                        f"{name} scalar {dtype.__name__}",
+                        lambda a, b, op=operation: op(a, b), narrowed, 3)
+
+    def test_a_wide_magnitude_keeps_its_sign(self):
+        # The magnitudes here need both words and one edge sits past the sign
+        # bit, so a walk that read the low word alone would answer wrongly.
+        first = np.array([[-2 ** 62, 2 ** 62, -1], [7, -7, 0]], dtype=np.int64)
+        second = np.array([[3, -7, 2 ** 40], [-3, 3, 5]], dtype=np.int64)
+        for name, build in (
+                ("floor", lambda a, b: tensorplay.div(
+                    a, b, rounding_mode="floor")),
+                ("trunc", lambda a, b: tensorplay.div(
+                    a, b, rounding_mode="trunc")),
+                ("remainder", tensorplay.remainder),
+                ("fmod", tensorplay.fmod)):
+            with self.subTest(op=name):
+                self._agree(f"{name} wide", build, first, second)
+
+    def test_the_gather_wraps_an_out_of_range_index(self):
+        values = np.arange(12, dtype=np.float32).reshape(3, 4)
+        indices = np.array([[0, 1], [2, 3], [-1, -2]], dtype=np.int64)
+        device = tensorplay.take_along_dim(
+            tensorplay.from_numpy(values.copy()).to("vulkan"),
+            tensorplay.from_numpy(indices.copy()).to("vulkan"), 1)
+        host = tensorplay.take_along_dim(
+            tensorplay.from_numpy(values.copy()),
+            tensorplay.from_numpy(indices.copy()), 1)
+        np.testing.assert_array_equal(
+            device.cpu().numpy(), host.numpy(),
+            err_msg="the wrap credited another element")
 
 
 if __name__ == "__main__":
