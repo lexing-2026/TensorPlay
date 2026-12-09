@@ -164,6 +164,7 @@ set(P10_SOURCES
     src/backend/composite/LossNLL.cpp
     src/backend/composite/ExtraLoss.cpp
     src/backend/composite/Integration.cpp
+    src/backend/composite/Diag.cpp
     src/backend/composite/NanReductions.cpp
     src/backend/composite/Cross.cpp
     src/backend/composite/Itertools.cpp

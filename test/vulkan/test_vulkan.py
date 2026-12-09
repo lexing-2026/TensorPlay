@@ -23521,5 +23521,352 @@ class TestVulkanCross(unittest.TestCase):
             tensorplay.cross(self._device(values), self._device(values))
 
 
+class TestVulkanCumulativeIntegration(unittest.TestCase):
+    # The running fold keeps every prefix of the piecewise-linear integral, so
+    # the answer walks the same segments as trapezoid and adds one running sum.
+    # Its gradient therefore gathers the tail of the incoming gradient.
+
+    SAMPLES = np.arange(24, dtype=np.float32).reshape(2, 3, 4) * 0.25
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        self.assertEqual(tuple(got.shape), tuple(want.shape), msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_a_uniform_spacing_keeps_every_prefix(self):
+        host = self._host(self.SAMPLES)
+        device = self._device(self.SAMPLES)
+        for dim in (0, 1, 2, -1, -2):
+            self._same(
+                f"dim {dim}",
+                tensorplay.cumulative_trapezoid(device, dx=0.5, dim=dim),
+                tensorplay.cumulative_trapezoid(host, dx=0.5, dim=dim))
+
+    def test_a_coordinate_list_spans_the_sampled_axis(self):
+        host = self._host(self.SAMPLES)
+        device = self._device(self.SAMPLES)
+        for dim, coords in (
+                (1, np.array([0.0, 2.0, 5.0], dtype=np.float32)),
+                (2, np.array([0.0, 1.0, 2.5, 6.0], dtype=np.float32)),
+                (-1, np.array([0.0, 1.0, 2.5, 6.0], dtype=np.float32))):
+            self._same(
+                f"dim {dim}",
+                tensorplay.cumulative_trapezoid(
+                    device, x=self._device(coords), dim=dim),
+                tensorplay.cumulative_trapezoid(
+                    host, x=self._host(coords), dim=dim))
+
+    def test_coordinates_carrying_the_payload_shape(self):
+        coords = self.SAMPLES * 0.3
+        host = self._host(self.SAMPLES)
+        device = self._device(self.SAMPLES)
+        for dim in (0, 1, 2):
+            self._same(
+                f"dim {dim}",
+                tensorplay.cumulative_trapezoid(
+                    device, x=self._device(coords), dim=dim),
+                tensorplay.cumulative_trapezoid(
+                    host, x=self._host(coords), dim=dim))
+
+    def test_the_end_slot_is_the_whole_fold(self):
+        host = self._host(self.SAMPLES)
+        device = self._device(self.SAMPLES)
+        whole = tensorplay.trapezoid(device, dx=0.5, dim=2)
+        running = tensorplay.cumulative_trapezoid(device, dx=0.5, dim=2)
+        np.testing.assert_allclose(
+            running.cpu().numpy()[..., -1], whole.cpu().numpy(),
+            rtol=1e-6, atol=1e-6)
+
+    def test_the_sample_gradient_reads_the_host_rule(self):
+        for dim in (0, 1, 2):
+            gradients = []
+            for build in (self._host, self._device):
+                samples = build(self.SAMPLES)
+                samples.requires_grad = True
+                tensorplay.cumulative_trapezoid(
+                    samples, dx=0.5, dim=dim).sum().backward()
+                gradients.append(samples.grad.cpu().numpy())
+            np.testing.assert_allclose(
+                gradients[0], gradients[1], rtol=1e-6, atol=1e-6,
+                err_msg=f"dim {dim}")
+
+    def test_the_coordinate_gradient_reads_the_host_rule(self):
+        coords = np.array([0.0, 1.0, 2.5, 6.0], dtype=np.float32)
+        for dim in (2, -1):
+            gradients = []
+            for build in (self._host, self._device):
+                samples = build(self.SAMPLES)
+                points = build(coords)
+                points.requires_grad = True
+                tensorplay.cumulative_trapezoid(
+                    samples, x=points, dim=dim).sum().backward()
+                gradients.append(points.grad.cpu().numpy())
+            np.testing.assert_allclose(
+                gradients[0], gradients[1], rtol=1e-6, atol=1e-6,
+                err_msg=f"dim {dim}")
+
+    def test_a_coordinate_list_of_the_wrong_length_is_refused(self):
+        samples = self._device(np.zeros((2, 3), dtype=np.float32))
+        points = self._device(np.array([0.0, 1.0, 2.0], dtype=np.float32))
+        with self.assertRaisesRegex(RuntimeError, "expanded size"):
+            tensorplay.cumulative_trapezoid(samples, x=points, dim=0)
+
+
+class TestVulkanDiagonal(unittest.TestCase):
+    # diag_embed lays the payload along one diagonal of a zero field, and
+    # fill_diagonal_ writes a constant down the diagonal of a dense payload.
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        self.assertEqual(tuple(got.shape), tuple(want.shape), msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_the_band_follows_the_offset(self):
+        values = np.arange(6, dtype=np.float32).reshape(2, 3)
+        for offset in (0, 1, -1, 2, -2):
+            self._same(
+                f"offset {offset}",
+                tensorplay.diag_embed(self._device(values), offset),
+                tensorplay.diag_embed(self._host(values), offset))
+
+    def test_the_two_axes_land_on_the_requested_slots(self):
+        values = np.arange(12, dtype=np.float32).reshape(2, 2, 3)
+        for dim1, dim2 in ((0, 2), (2, 0), (1, 3), (-3, -1)):
+            self._same(
+                f"dims {dim1},{dim2}",
+                tensorplay.diag_embed(
+                    self._device(values), 1, dim1, dim2),
+                tensorplay.diag_embed(
+                    self._host(values), 1, dim1, dim2))
+
+    def test_a_whole_number_payload_stays_whole(self):
+        values = np.arange(6, dtype=np.int64).reshape(2, 3)
+        self._same(
+            "int64",
+            tensorplay.diag_embed(self._device(values), -1),
+            tensorplay.diag_embed(self._host(values), -1))
+
+    def test_a_boolean_payload_stays_boolean(self):
+        values = np.arange(6, dtype=np.int64).reshape(2, 3) % 3 == 0
+        self._same(
+            "bool",
+            tensorplay.diag_embed(self._device(values), 1),
+            tensorplay.diag_embed(self._host(values), 1))
+
+    def test_the_gradient_reads_the_band(self):
+        values = np.arange(6, dtype=np.float32).reshape(2, 3)
+        gradients = []
+        for build in (self._host, self._device):
+            payload = build(values)
+            payload.requires_grad = True
+            tensorplay.diag_embed(payload, 1).sum().backward()
+            gradients.append(payload.grad.cpu().numpy())
+        np.testing.assert_allclose(gradients[0], gradients[1], rtol=1e-6,
+                                   atol=1e-6)
+
+    def test_identical_axes_are_refused(self):
+        values = np.zeros((2, 3), dtype=np.float32)
+        with self.assertRaisesRegex(
+                RuntimeError, "diagonal dimensions cannot be identical"):
+            tensorplay.diag_embed(self._device(values), 0, 1, 1)
+
+    def test_filling_the_diagonal_reaches_the_same_positions(self):
+        for shape, wrap in (((4, 4), False), ((5, 3), False), ((5, 3), True),
+                            ((7, 2), True), ((2, 7), True), ((3, 3), True)):
+            filled = []
+            for build in (self._host, self._device):
+                values = build(np.zeros(shape, dtype=np.float32))
+                filled.append(
+                    tensorplay.fill_diagonal_(values, 9.0, wrap).cpu().numpy())
+            np.testing.assert_allclose(
+                filled[0], filled[1], rtol=0, atol=0,
+                err_msg=f"shape {shape} wrap {wrap}")
+
+    def test_a_cubic_payload_walks_its_diagonal(self):
+        values = np.zeros((4, 4, 4), dtype=np.float32)
+        filled = []
+        for build in (self._host, self._device):
+            payload = build(values)
+            filled.append(
+                tensorplay.fill_diagonal_(payload, 3.0).cpu().numpy())
+        np.testing.assert_allclose(filled[0], filled[1], rtol=0, atol=0)
+
+    def test_a_boolean_diagonal_takes_either_value(self):
+        for value in (True, False):
+            filled = []
+            for build in (self._host, self._device):
+                payload = build(np.zeros((4, 4), dtype=bool))
+                filled.append(
+                    tensorplay.fill_diagonal_(payload, value).cpu().numpy())
+            np.testing.assert_array_equal(
+                filled[0], filled[1], err_msg=f"value {value}")
+
+    def test_a_rectangular_cubic_payload_is_refused(self):
+        values = np.zeros((2, 2, 3), dtype=np.float32)
+        with self.assertRaisesRegex(
+                ValueError, "all dimensions of input must be of equal length"):
+            tensorplay.fill_diagonal_(self._device(values), 1.0)
+
+    def test_a_vector_is_refused(self):
+        values = np.zeros((4,), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "at least 2 dimensions"):
+            tensorplay.fill_diagonal_(self._device(values), 1.0)
+
+
+class TestVulkanScatterReduceGradient(unittest.TestCase):
+    # A scatter fold answers a destination slot with several sources; its
+    # gradient sends each source the share of the slot its rule implies.
+
+    BASE = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    INDEX = np.array([0, 0, 2], dtype=np.int64)
+    SOURCE = np.array([5.0, 6.0, 7.0], dtype=np.float32)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _gradients(self, build, reduce, include_self):
+        base = build(self.BASE)
+        source = build(self.SOURCE)
+        base.requires_grad = True
+        source.requires_grad = True
+        tensorplay.scatter_reduce(
+            base, 0, build(self.INDEX), source, reduce,
+            include_self=include_self).sum().backward()
+        return (base.grad.cpu().numpy(), source.grad.cpu().numpy())
+
+    def test_every_rule_sends_the_same_share(self):
+        for reduce in ("sum", "prod", "mean", "amin", "amax"):
+            for include_self in (True, False):
+                wanted = self._gradients(
+                    self._host, reduce, include_self)
+                got = self._gradients(
+                    self._device, reduce, include_self)
+                label = f"{reduce} include_self={include_self}"
+                np.testing.assert_allclose(
+                    wanted[0], got[0], rtol=1e-6, atol=1e-6,
+                    err_msg=f"destination gradient {label}")
+                np.testing.assert_allclose(
+                    wanted[1], got[1], rtol=1e-6, atol=1e-6,
+                    err_msg=f"source gradient {label}")
+
+    def test_the_repeated_slot_is_shared_between_its_sources(self):
+        got = self._gradients(self._device, "sum", True)
+        np.testing.assert_allclose(
+            got[0], self._gradients(self._host, "sum", True)[0],
+            rtol=1e-6, atol=1e-6)
+
+    def test_an_unknown_rule_is_refused(self):
+        base = self._device(self.BASE)
+        with self.assertRaisesRegex(ValueError, "reduce argument"):
+            tensorplay.scatter_reduce(
+                base, 0, self._device(self.INDEX), self._device(self.SOURCE),
+                "median")
+
+
+class TestVulkanDotAndDistance(unittest.TestCase):
+    # vdot folds one element-wise product, and dist is the norm of the
+    # difference; both reduce a whole payload to a single answer.
+
+    HOST_VALUES = np.arange(6, dtype=np.float32)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_a_flat_product_folds_to_one_number(self):
+        other = self.HOST_VALUES + 1.0
+        self._same(
+            "vdot",
+            tensorplay.vdot(self._device(self.HOST_VALUES),
+                            self._device(other)),
+            tensorplay.vdot(self._host(self.HOST_VALUES), self._host(other)))
+
+    def test_the_payload_shape_does_not_matter(self):
+        self._same(
+            "vdot reshaped",
+            tensorplay.vdot(
+                self._device(self.HOST_VALUES.reshape(2, 3)),
+                self._device(self.HOST_VALUES.reshape(3, 2) + 1.0)),
+            tensorplay.vdot(
+                self._host(self.HOST_VALUES.reshape(2, 3)),
+                self._host(self.HOST_VALUES.reshape(3, 2) + 1.0)))
+
+    def test_the_dot_gradient_follows_both_operands(self):
+        gradients = []
+        for build in (self._host, self._device):
+            left = build(self.HOST_VALUES)
+            right = build(self.HOST_VALUES + 1.0)
+            left.requires_grad = True
+            right.requires_grad = True
+            tensorplay.vdot(left, right).backward()
+            gradients.append(
+                (left.grad.cpu().numpy(), right.grad.cpu().numpy()))
+        np.testing.assert_allclose(
+            gradients[0][0], gradients[1][0], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            gradients[0][1], gradients[1][1], rtol=1e-6, atol=1e-6)
+
+    def test_mismatched_widths_are_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "sizes don't match"):
+            tensorplay.vdot(self._device(self.HOST_VALUES),
+                            self._device(self.HOST_VALUES[:-1]))
+
+    def test_every_order_measures_the_difference(self):
+        other = self.HOST_VALUES + 1.0
+        for order in (1, 2, 3, 0.5, float("inf")):
+            self._same(
+                f"order {order}",
+                tensorplay.dist(self._device(self.HOST_VALUES),
+                                self._device(other), order),
+                tensorplay.dist(self._host(self.HOST_VALUES),
+                                self._host(other), order))
+
+    def test_the_distance_gradient_follows_the_first_operand(self):
+        gradients = []
+        for build in (self._host, self._device):
+            left = build(self.HOST_VALUES)
+            left.requires_grad = True
+            tensorplay.dist(
+                left, build(self.HOST_VALUES + 1.0)).backward()
+            gradients.append(left.grad.cpu().numpy())
+        np.testing.assert_allclose(
+            gradients[0], gradients[1], rtol=1e-6, atol=1e-6)
+
+
 if __name__ == "__main__":
     unittest.main()

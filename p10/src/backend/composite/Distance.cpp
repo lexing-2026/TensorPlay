@@ -149,11 +149,18 @@ Tensor _pdist_backward_native(const Tensor& grad, const Tensor& self, double p,
                                   ops::add(d, ops::transpose(d, 0, 1)));
 }
 
+// The distance between two payloads is the norm of their difference, folded
+// over every axis.
+Tensor dist_native(const Tensor& self, const Tensor& other, const Scalar& p) {
+    return ops::norm(ops::sub(self, other), p.toDouble());
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, DistanceComposite) {
     m.impl("_cdist_backward", _cdist_backward_native);
     m.impl("_pdist_backward", _pdist_backward_native);
     m.impl("cosine_similarity", cosine_similarity_native);
     m.impl("cdist", cdist_native);
+    m.impl("dist", dist_native);
 }
 
 } // namespace composite

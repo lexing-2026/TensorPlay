@@ -49,13 +49,14 @@ Tensor segment_widths(const Tensor& x, int64_t d) {
 }
 
 // A coordinate list that is one-dimensional spans the sampling axis of every
-// other axis of the payload, so it is laid along `d` before it is read; the
-// other axes stay one wide and broadcast.
-Tensor span_coordinates(const Tensor& x, int64_t d, int64_t ndim) {
-    if (x.dim() != 1 || ndim <= 1) return x;
-    std::vector<int64_t> view(static_cast<size_t>(ndim), 1);
+// other axis of the payload, so it is laid along `d` and widened to the
+// payload's own shape; the other axes stay one wide and broadcast.
+Tensor span_coordinates(const Tensor& x, int64_t d, const Tensor& like) {
+    if (x.dim() != 1 || like.dim() <= 1) return x;
+    std::vector<int64_t> view(static_cast<size_t>(like.dim()), 1);
     view[static_cast<size_t>(d)] = x.size(0);
-    return ops::reshape(x, view);
+    return ops::expand(
+        ops::reshape(x, view), static_cast<std::vector<int64_t>>(like.shape()));
 }
 
 // Half of the two neighbouring segment widths at each sample, with the two end
@@ -118,7 +119,7 @@ Tensor trapezoid_native(
     }
     Tensor average = mean_heights(y, d);
     if (x.has_value() && x->defined()) {
-        const Tensor xb = span_coordinates(*x, d, y.dim());
+        const Tensor xb = span_coordinates(*x, d, y);
         average = ops::mul(average, segment_widths(xb, d));
     } else {
         average = ops::mul(average, dx);
@@ -154,11 +155,92 @@ Tensor trapezoid_backward_native(
     return ops::mul(ops::unsqueeze(grad, d), weights);
 }
 
+// The running fold: output k accumulates every segment up to k, so it is the
+// running sum of the segment contributions.  An axis with fewer than two
+// samples has no segment and keeps an empty axis.
+Tensor cumulative_trapezoid_native(
+    const Tensor& y,
+    const std::optional<Tensor>& x,
+    const Scalar& dx,
+    int64_t dim) {
+    const int64_t d = integration_dim(dim, y.dim());
+    const int64_t n = y.size(d);
+    if (n < 2) {
+        return ops::narrow(y, d, 0, 0);
+    }
+    Tensor segment = ops::add(
+        ops::narrow(y, d, 0, n - 1), ops::narrow(y, d, 1, n - 1));
+    if (x.has_value() && x->defined()) {
+        const Tensor xb = span_coordinates(*x, d, y);
+        segment = ops::mul(
+            ops::mul(segment, segment_widths(xb, d)), Scalar(0.5));
+    } else {
+        segment = ops::mul(segment, Scalar(0.5 * dx.toDouble()));
+    }
+    return ops::cumsum(segment, d);
+}
+
+// Every output slot of the running fold is the end of every segment from the
+// start up to it, so a slot's gradient gathers the tail of the incoming
+// gradient from that slot onward; the two segment ends that touch the slot
+// share the tail between them.
+Tensor cumulative_trapezoid_backward_native(
+    const Tensor& grad,
+    const std::optional<Tensor>& x,
+    const Scalar& dx,
+    int64_t dim) {
+    const int64_t d = integration_dim(dim, grad.dim());
+    const int64_t m = grad.size(d);
+    const bool has_coordinates = x.has_value() && x->defined();
+    if (m == 0) {
+        std::vector<int64_t> shape(static_cast<std::vector<int64_t>>(grad.shape()));
+        shape[static_cast<size_t>(d)] = has_coordinates
+            ? (x->dim() == 1 ? x->numel() : x->size(d))
+            : 1;
+        return ops::zeros(shape, grad.dtype(), grad.device());
+    }
+    const std::vector<int64_t> along{d};
+    const Tensor tail = ops::flip(
+        ops::cumsum(ops::flip(grad, along), d), along);
+
+    // The width of the segment each output slot closes, laid along the scatter
+    // axis when it arrives as a flat list.
+    Tensor segment;
+    if (has_coordinates) {
+        segment = segment_widths(*x, x->dim() == 1 ? 0 : d);
+        if (segment.dtype() != grad.dtype()) {
+            segment = ops::to(segment, grad.dtype());
+        }
+    } else {
+        segment = ops::full(
+            {m}, Scalar(dx.toDouble()), grad.dtype(), grad.device());
+    }
+    if (segment.dim() == 1 && grad.dim() > 1) {
+        std::vector<int64_t> view(static_cast<size_t>(grad.dim()), 1);
+        view[static_cast<size_t>(d)] = m;
+        segment = ops::reshape(segment, view);
+    }
+    const Tensor weighted = ops::mul(tail, segment);
+
+    std::vector<int64_t> tail_shape(
+        static_cast<std::vector<int64_t>>(grad.shape()));
+    tail_shape[static_cast<size_t>(d)] = 1;
+    const Tensor zero_tail =
+        ops::zeros(tail_shape, grad.dtype(), grad.device());
+    return ops::mul(
+        ops::add(ops::cat({weighted, zero_tail}, d),
+                 ops::cat({zero_tail, weighted}, d)),
+        Scalar(0.5));
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, IntegrationComposite) {
     m.impl("trapz.x", trapz_x_native);
     m.impl("trapz.dx", trapz_dx_native);
     m.impl("trapezoid", trapezoid_native);
     m.impl("_trapezoid_backward", trapezoid_backward_native);
+    m.impl("cumulative_trapezoid", cumulative_trapezoid_native);
+    m.impl("_cumulative_trapezoid_backward",
+           cumulative_trapezoid_backward_native);
 }
 
 } // namespace composite

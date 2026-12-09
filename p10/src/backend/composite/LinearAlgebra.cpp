@@ -257,8 +257,24 @@ Tensor linalg_pinv_rcond_tensor_native(const Tensor& input, const Tensor& rcond,
         std::optional<Tensor>(rcond), hermitian);
 }
 
+// The dot product of a pair of flat vectors: one lane-wise product folded to a
+// single value.  The second operand takes the first one's width, and a
+// complex pair is read with the first operand conjugated.
+Tensor vdot_native(const Tensor& self, const Tensor& other) {
+    TP_CHECK(
+        self.numel() == other.numel(),
+        "vdot: sizes don't match");
+    const Tensor a = ops::reshape(self, {self.numel()});
+    Tensor b = other;
+    if (b.dtype() != self.dtype()) b = ops::to(b, self.dtype());
+    b = ops::reshape(b, {other.numel()});
+    return ops::sum(
+        ops::mul(isComplexType(self.dtype()) ? ops::conj(a) : a, b));
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, LinearAlgebraComposite) {
     m.impl("chain_matmul", chain_matmul_native);
+    m.impl("vdot", vdot_native);
     m.impl("linalg_cholesky", linalg_cholesky_native);
     m.impl("linalg_inv", linalg_inv_native);
     m.impl("linalg_det", linalg_det_native);
