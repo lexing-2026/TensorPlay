@@ -410,8 +410,10 @@ Tensor nonzero_kernel(const Tensor& self) {
 Tensor masked_select_kernel(const Tensor& self, const Tensor& mask) {
   validate_flag_source(mask, "masked_select");
   TP_CHECK(
-      self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
-      "Vulkan masked_select takes Float32 and Float16 payloads");
+      self.dtype() == DType::Float32 || self.dtype() == DType::Float16 ||
+          self.dtype() == DType::Int32 || self.dtype() == DType::Int64,
+      "Vulkan masked_select takes Float32, Float16, Int32 and Int64 "
+      "payloads");
 
   const std::vector<int64_t> self_sizes =
       static_cast<std::vector<int64_t>>(self.shape());

@@ -36,8 +36,13 @@ std::tuple<Tensor, Tensor, Tensor> unique_consecutive_flat(
     }
     const Tensor neq = ops::ne(ops::slice(flat, 0, 1, std::nullopt, 1),
                                ops::slice(flat, 0, std::nullopt, n - 1, 1));
-    const Tensor mark = ops::cat(
-        {ops::ones({1}, DType::Bool, dev), neq}, 0);
+    // The run-start mask is joined as a 32-bit plane: a byte-coded join is
+    // only served while every part keeps its texel form, and the inequality
+    // above lands in linear storage.  Comparing the joined plane with zero
+    // restores the mask.
+    const Tensor starts = ops::cat(
+        {ops::ones({1}, DType::Int32, dev), neq.to(DType::Int32)}, 0);
+    const Tensor mark = ops::ne(starts, Scalar(int64_t(0)));
     Tensor output = ops::masked_select(flat, mark);
     const Tensor ids = ops::sub(ops::cumsum(mark, 0, DType::Int64),
                                 Scalar(int64_t(1)));
@@ -84,8 +89,9 @@ std::tuple<Tensor, Tensor, Tensor> unique_consecutive_dim(
         ops::ne(ops::slice(flat, 0, 1, std::nullopt, 1),
                 ops::slice(flat, 0, std::nullopt, n - 1, 1)),
         int64_t(1), false);
-    const Tensor mark = ops::cat(
-        {ops::ones({1}, DType::Bool, dev), neq_rows}, 0);
+    const Tensor starts = ops::cat(
+        {ops::ones({1}, DType::Int32, dev), neq_rows.to(DType::Int32)}, 0);
+    const Tensor mark = ops::ne(starts, Scalar(int64_t(0)));
     const Tensor kept_idx = ops::reshape(ops::nonzero(mark), {-1});
     const int64_t num_runs = kept_idx.size(0);
 
@@ -110,10 +116,17 @@ std::tuple<Tensor, Tensor, Tensor> unique_consecutive_dim(
 std::tuple<Tensor, Tensor, Tensor> unique_consecutive_native(
         const Tensor& self, bool return_inverse, bool return_counts,
         std::optional<int64_t> dim) {
-    if (!dim.has_value()) {
-        return unique_consecutive_flat(self, return_inverse, return_counts);
+    // A byte-coded payload has no comparison walk on every backend, so the
+    // whole walk reads a 32-bit view of it and the answer narrows back once.
+    const bool byte_coded = self.dtype() == DType::Bool;
+    const Tensor operand = byte_coded ? self.to(DType::Int32) : self;
+    std::tuple<Tensor, Tensor, Tensor> result = dim.has_value()
+        ? unique_consecutive_dim(operand, *dim, return_inverse, return_counts)
+        : unique_consecutive_flat(operand, return_inverse, return_counts);
+    if (byte_coded) {
+        std::get<0>(result) = std::get<0>(result).to(self.dtype());
     }
-    return unique_consecutive_dim(self, *dim, return_inverse, return_counts);
+    return result;
 }
 
 TENSORPLAY_LIBRARY_IMPL(Composite, UniqueComposite) {

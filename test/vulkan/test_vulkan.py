@@ -7990,6 +7990,10 @@ class TestVulkanMaskCompaction(unittest.TestCase):
                              "a select over a byte mask")
         self._select_matches(table.astype(np.float16), table > 1,
                              "a select of a half payload")
+        self._select_matches(table.astype(np.int32), table > 1,
+                             "a select of an int32 payload")
+        self._select_matches(table.astype(np.int64), table > 1,
+                             "a select of an int64 payload")
         self._select_matches(table, np.array([True, False, True, True]),
                              "a select under a row broadcast")
         self._select_matches(table, np.array(True), "a select under a scalar mask")
@@ -8016,9 +8020,13 @@ class TestVulkanMaskCompaction(unittest.TestCase):
         # the contract, that it is refused loudly is.
         with self.assertRaisesRegex(RuntimeError, "4"):
             tensorplay.nonzero(self._device(np.ones((2, 2, 2, 2, 2), np.float32)))
-        with self.assertRaisesRegex(RuntimeError, "Float32 and Float16 payloads"):
-            tensorplay.masked_select(self._device(np.arange(6, dtype=np.int32)),
-                                     self._device(np.array([True] * 6)))
+        # A byte-coded plane has no compaction walk, so its refusal stays loud
+        # rather than narrowing the payload behind the caller's back.
+        with self.assertRaisesRegex(
+                RuntimeError, "Float32, Float16, Int32 and Int64"):
+            tensorplay.masked_select(
+                self._device(np.array([True, False, True])),
+                self._device(np.array([True] * 3)))
 
 
 class TestVulkanMaskSpread(unittest.TestCase):
@@ -22317,6 +22325,88 @@ class TestVulkanUnfoldFold(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tensorplay.col2im(device.reshape(1, 9, 3), [4, 4], [3, 3],
                               [1, 1], [0, 0], [1, 1])
+
+
+class TestVulkanUniqueConsecutive(unittest.TestCase):
+    """Equal neighbours collapse into one run without leaving the device.
+
+    A run starts wherever an element differs from the one before it, so the
+    answer is the payload read through that mark, the line ids are the running
+    count of starts, and the run lengths are the counts of those ids.  The axis
+    walk applies the same rule to every line.
+
+    Every element width the walk serves is compared with the host, including
+    the 32-bit view a byte-coded plane is read through.
+    """
+
+    def _device(self, array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array)).to("vulkan")
+
+    def _host(self, array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array))
+
+    def _compare(self, payload, return_inverse, return_counts, name):
+        device = tensorplay.unique_consecutive(
+            self._device(payload), return_inverse, return_counts)
+        host = tensorplay.unique_consecutive(
+            self._host(payload), return_inverse, return_counts)
+        if not isinstance(host, tuple):
+            np.testing.assert_array_equal(
+                device.cpu().numpy(), host.numpy(), err_msg=name)
+            return
+        for got, want in zip(device, host):
+            self.assertEqual(got.dtype, want.dtype, name)
+            np.testing.assert_array_equal(
+                got.cpu().numpy(), want.numpy(), err_msg=name)
+
+    def test_the_runs_agree_with_the_host(self):
+        rng = np.random.default_rng(51)
+        payloads = [
+            np.array([3, 1, 3, 1, 2, 2, 5], np.float32),
+            np.array([2, 2, 2], np.float32),
+            np.array([1], np.float32),
+            np.zeros((0,), np.float32),
+            np.array([np.nan, np.nan, 1.0], np.float32),
+            rng.integers(-1, 3, (4, 5)).astype(np.int32),
+            rng.integers(-1, 3, (4, 5)).astype(np.int64),
+            rng.integers(0, 2, (3, 4)).astype(bool),
+            rng.standard_normal((2, 3, 4)).astype(np.float16),
+        ]
+        for payload in payloads:
+            for flags in ((True, True), (True, False), (False, False)):
+                name = f"{payload.dtype} {payload.shape} flags {flags}"
+                with self.subTest(element=payload.dtype, shape=payload.shape,
+                                  flags=flags):
+                    self._compare(payload, flags[0], flags[1], name)
+
+    def test_an_axis_walk_keeps_the_run_of_each_line(self):
+        rng = np.random.default_rng(52)
+        payloads = [
+            rng.integers(-1, 3, (3, 5)).astype(np.float32),
+            rng.standard_normal((4, 6, 2)).astype(np.float16),
+            rng.integers(-1, 2, (2, 3, 4)).astype(np.int32),
+            rng.integers(0, 2, (3, 4)).astype(bool),
+            np.zeros((2, 0, 3), np.float32),
+        ]
+        for payload in payloads:
+            # A payload with an empty axis only answers along that axis: any
+            # other axis has no line to walk and the walk refuses it.
+            axes = [axis for axis in range(payload.ndim)
+                    if payload.size or payload.shape[axis] == 0]
+            if payload.size:
+                axes.append(-1)
+            for dim in axes:
+                with self.subTest(shape=payload.shape, dim=dim,
+                                  element=payload.dtype):
+                    device = tensorplay.unique_consecutive(
+                        self._device(payload), True, True, dim)
+                    host = tensorplay.unique_consecutive(
+                        self._host(payload), True, True, dim)
+                    for got, want in zip(device, host):
+                        self.assertEqual(got.dtype, want.dtype)
+                        np.testing.assert_array_equal(
+                            got.cpu().numpy(), want.numpy(),
+                            err_msg=f"dim {dim} of a {payload.shape} payload")
 
 
 if __name__ == "__main__":
