@@ -23142,5 +23142,384 @@ class TestVulkanPointwiseSpellings(unittest.TestCase):
             rtol=1e-5, atol=1e-6)
 
 
+class TestVulkanIntegration(unittest.TestCase):
+    # trapezoid folds a piecewise-linear curve.  Every segment contributes the
+    # mean of its two ends times the width between them, so the fold is a
+    # composition of narrows, adds and one reduction -- the same arrangement
+    # reads a payload in words and a payload in texels.
+
+    SAMPLES = np.arange(24, dtype=np.float32).reshape(2, 3, 4) * 0.25
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        self.assertEqual(tuple(got.shape), tuple(want.shape), msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_a_uniform_spacing_folds_every_axis(self):
+        host = self._host(self.SAMPLES)
+        device = self._device(self.SAMPLES)
+        for dim in (0, 1, 2, -1, -2):
+            self._same(
+                f"dim {dim}",
+                tensorplay.trapezoid(device, dx=0.5, dim=dim),
+                tensorplay.trapezoid(host, dx=0.5, dim=dim))
+
+    def test_a_coordinate_list_spans_the_sampled_axis(self):
+        host = self._host(self.SAMPLES)
+        device = self._device(self.SAMPLES)
+        for dim, coords in (
+                (0, np.array([0.0, 1.0], dtype=np.float32)),
+                (1, np.array([0.0, 2.0, 5.0], dtype=np.float32)),
+                (2, np.array([0.0, 1.0, 2.5, 6.0], dtype=np.float32)),
+                (-1, np.array([0.0, 1.0, 2.5, 6.0], dtype=np.float32))):
+            self._same(
+                f"dim {dim}",
+                tensorplay.trapezoid(device, x=self._device(coords), dim=dim),
+                tensorplay.trapezoid(host, x=self._host(coords), dim=dim))
+
+    def test_coordinates_carrying_the_payload_shape(self):
+        coords = self.SAMPLES * 0.3
+        host = self._host(self.SAMPLES)
+        device = self._device(self.SAMPLES)
+        for dim in (0, 1, 2):
+            self._same(
+                f"dim {dim}",
+                tensorplay.trapezoid(
+                    device, x=self._device(coords), dim=dim),
+                tensorplay.trapezoid(host, x=self._host(coords), dim=dim))
+
+    def test_an_axis_of_one_sample_contributes_nothing(self):
+        values = np.arange(6, dtype=np.float32).reshape(2, 1, 3)
+        self._same(
+            "single sample",
+            tensorplay.trapezoid(self._device(values), dx=2.0, dim=1),
+            tensorplay.trapezoid(self._host(values), dx=2.0, dim=1))
+
+    def test_the_sample_gradient_reads_the_host_rule(self):
+        # The segment weights put half the spacing at the two end samples and
+        # the whole spacing between them; each sample gains the weight of the
+        # segment on either side of it.
+        for dim in (0, 1, 2):
+            gradients = []
+            for build in (self._host, self._device):
+                samples = build(self.SAMPLES)
+                samples.requires_grad = True
+                tensorplay.trapezoid(samples, dx=0.5, dim=dim).sum().backward()
+                gradients.append(samples.grad.cpu().numpy())
+            np.testing.assert_allclose(
+                gradients[0], gradients[1], rtol=1e-6, atol=1e-6,
+                err_msg=f"dim {dim}")
+
+    def test_the_coordinate_gradient_reads_the_host_rule(self):
+        coords = np.array([0.0, 1.0, 2.5, 6.0], dtype=np.float32)
+        for dim in (2, -1):
+            gradients = []
+            for build in (self._host, self._device):
+                samples = build(self.SAMPLES)
+                points = build(coords)
+                points.requires_grad = True
+                tensorplay.trapezoid(
+                    samples, x=points, dim=dim).sum().backward()
+                gradients.append(points.grad.cpu().numpy())
+            np.testing.assert_allclose(
+                gradients[0], gradients[1], rtol=1e-6, atol=1e-6,
+                err_msg=f"dim {dim}")
+
+    def test_the_half_payload_answers_in_its_own_width(self):
+        values = self.SAMPLES.astype(np.float16)
+        self._same(
+            "half",
+            tensorplay.trapezoid(self._device(values), dx=0.5, dim=2),
+            tensorplay.trapezoid(self._host(values), dx=0.5, dim=2),
+            rtol=5e-3, atol=5e-3)
+
+
+class TestVulkanNanReductions(unittest.TestCase):
+    # A fold over a payload that holds unreadable lanes: the sum reads a copy
+    # whose unreadable lanes are zero, and the mean divides that by the count of
+    # the lanes that were read, leaving a slice of nothing as not a number.
+
+    ROWS = np.array([[1.0, np.nan, 3.0], [np.nan, np.nan, 6.0]],
+                    dtype=np.float32)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        self.assertEqual(tuple(got.shape), tuple(want.shape), msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_a_sum_skips_the_unreadable_lanes(self):
+        host = self._host(self.ROWS)
+        device = self._device(self.ROWS)
+        for dims, keepdim in (([], False), ([1], False), ([1], True),
+                              ([-1], False), ([0], True)):
+            self._same(
+                f"dims {dims} keepdim {keepdim}",
+                tensorplay.nansum(device, dim=dims, keepdim=keepdim),
+                tensorplay.nansum(host, dim=dims, keepdim=keepdim))
+
+    def test_a_mean_divides_by_the_lanes_that_were_read(self):
+        host = self._host(self.ROWS)
+        device = self._device(self.ROWS)
+        for dim, keepdim in ((None, False), (1, False), (1, True), (-1, False),
+                             (-2, True)):
+            self._same(
+                f"dim {dim} keepdim {keepdim}",
+                tensorplay.nanmean(device, dim=dim, keepdim=keepdim),
+                tensorplay.nanmean(host, dim=dim, keepdim=keepdim))
+
+    def test_a_slice_of_nothing_answers_not_a_number(self):
+        values = np.array([[np.nan, np.nan], [2.0, 4.0]], dtype=np.float32)
+        got = tensorplay.nanmean(self._device(values), dim=1)
+        np.testing.assert_array_equal(
+            np.isnan(got.cpu().numpy()), [True, False])
+
+    def test_a_whole_number_tensor_sums_to_a_whole_number(self):
+        values = np.array([[1, 2], [-3, 4]], dtype=np.int32)
+        self._same(
+            "whole numbers",
+            tensorplay.nansum(self._device(values), dim=[1]),
+            tensorplay.nansum(self._host(values), dim=[1]))
+
+    def test_a_mean_refuses_a_whole_number_tensor(self):
+        values = self._device(np.array([1, 2], dtype=np.int32))
+        with self.assertRaisesRegex(TypeError, "floating point"):
+            tensorplay.nanmean(values)
+
+    def test_an_empty_axis_folds_to_zero(self):
+        values = np.zeros((2, 0), dtype=np.float32)
+        self._same(
+            "empty",
+            tensorplay.nansum(self._device(values), dim=[1]),
+            tensorplay.nansum(self._host(values), dim=[1]))
+
+    def test_the_half_payload_answers_in_its_own_width(self):
+        values = np.array([[1.0, np.nan], [3.0, 4.0]], dtype=np.float16)
+        self._same(
+            "half mean",
+            tensorplay.nanmean(self._device(values), dim=1),
+            tensorplay.nanmean(self._host(values), dim=1),
+            rtol=5e-3, atol=5e-3)
+
+    def test_the_gradient_masks_the_unreadable_lanes(self):
+        for fold in ("nansum", "nanmean"):
+            gradients = []
+            for build in (self._host, self._device):
+                values = build(self.ROWS)
+                values.requires_grad = True
+                getattr(tensorplay, fold)(values, dim=1).sum().backward()
+                gradients.append(values.grad.cpu().numpy())
+            np.testing.assert_allclose(
+                gradients[0], gradients[1], rtol=1e-6, atol=1e-6,
+                err_msg=fold)
+
+
+class TestVulkanPrelu(unittest.TestCase):
+    # The rectifier with a learned slope: a positive lane passes through, any
+    # other lane is scaled by its slope.  A single-element slope is shared, and
+    # a per-channel slope is laid along the second axis of the payload.
+
+    VALUES = np.array([[1.0, -2.0, 3.0], [-4.0, 5.0, -6.0]],
+                      dtype=np.float32)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        self.assertEqual(tuple(got.shape), tuple(want.shape), msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_a_shared_slope(self):
+        slope = np.array([0.25], dtype=np.float32)
+        self._same(
+            "shared",
+            tensorplay.prelu(self._device(self.VALUES), self._device(slope)),
+            tensorplay.prelu(self._host(self.VALUES), self._host(slope)))
+
+    def test_a_slope_per_channel(self):
+        slope = np.array([0.25, 0.5, 2.0], dtype=np.float32)
+        self._same(
+            "per channel",
+            tensorplay.prelu(self._device(self.VALUES), self._device(slope)),
+            tensorplay.prelu(self._host(self.VALUES), self._host(slope)))
+
+    def test_a_channel_slope_on_a_four_axis_payload(self):
+        values = np.arange(24, dtype=np.float32).reshape(2, 3, 2, 2) - 6.0
+        slope = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+        self._same(
+            "four axes",
+            tensorplay.prelu(self._device(values), self._device(slope)),
+            tensorplay.prelu(self._host(values), self._host(slope)))
+
+    def test_a_single_axis_payload_puts_its_slope_on_that_axis(self):
+        values = np.array([1.0, -2.0, 3.0], dtype=np.float32)
+        slope = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+        self._same(
+            "one axis",
+            tensorplay.prelu(self._device(values), self._device(slope)),
+            tensorplay.prelu(self._host(values), self._host(slope)))
+
+    def test_the_functional_wrapper_reaches_the_same_answer(self):
+        slope = np.array([0.25, 0.5, 2.0], dtype=np.float32)
+        self._same(
+            "functional",
+            tensorplay.nn.functional.prelu(
+                self._device(self.VALUES), self._device(slope)),
+            tensorplay.nn.functional.prelu(
+                self._host(self.VALUES), self._host(slope)))
+
+    def test_the_half_payload_answers_in_its_own_width(self):
+        values = self.VALUES.astype(np.float16)
+        slope = np.array([0.1, 0.2, 0.3], dtype=np.float16)
+        self._same(
+            "half",
+            tensorplay.prelu(self._device(values), self._device(slope)),
+            tensorplay.prelu(self._host(values), self._host(slope)),
+            rtol=5e-3, atol=5e-3)
+
+    def test_both_gradients_read_the_host_rule(self):
+        slope = np.array([0.25, 0.5, 2.0], dtype=np.float32)
+        built = []
+        for build in (self._host, self._device):
+            values = build(self.VALUES)
+            weights = build(slope)
+            values.requires_grad = True
+            weights.requires_grad = True
+            tensorplay.prelu(values, weights).sum().backward()
+            built.append((values.grad.cpu().numpy(),
+                          weights.grad.cpu().numpy()))
+        np.testing.assert_allclose(
+            built[0][0], built[1][0], rtol=1e-6, atol=1e-6,
+            err_msg="input gradient")
+        np.testing.assert_allclose(
+            built[0][1], built[1][1], rtol=1e-6, atol=1e-6,
+            err_msg="slope gradient")
+
+
+class TestVulkanCross(unittest.TestCase):
+    # The cross product of two three-wide rows: each answer lane is the
+    # difference of products of the other two lanes.  Both rows are read along
+    # the chosen axis and the three answers are joined back along it.
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        self.assertEqual(tuple(got.shape), tuple(want.shape), msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_each_axis_of_three(self):
+        first = np.arange(18, dtype=np.float32).reshape(3, 2, 3) * 0.5 - 5.0
+        second = np.arange(18, dtype=np.float32).reshape(3, 2, 3) * 0.25 + 1.0
+        host_first = self._host(first)
+        host_second = self._host(second)
+        device_first = self._device(first)
+        device_second = self._device(second)
+        for dim in (2, -1, 0):
+            self._same(
+                f"dim {dim}",
+                tensorplay.cross(device_first, device_second, dim=dim),
+                tensorplay.cross(host_first, host_second, dim=dim))
+
+    def test_a_row_broadcasts_over_the_other_operand(self):
+        first = np.arange(9, dtype=np.float32).reshape(3, 1, 3) * 0.5 - 3.0
+        second = np.arange(18, dtype=np.float32).reshape(3, 2, 3) * 0.25 + 1.0
+        self._same(
+            "broadcast",
+            tensorplay.cross(self._device(first), self._device(second), dim=0),
+            tensorplay.cross(self._host(first), self._host(second), dim=0))
+
+    def test_the_default_axis_is_the_first_of_length_three(self):
+        first = np.arange(18, dtype=np.float32).reshape(2, 3, 3) * 0.5 - 4.0
+        second = np.arange(18, dtype=np.float32).reshape(2, 3, 3) * 0.25 + 1.0
+        self._same(
+            "default axis",
+            tensorplay.cross(self._device(first), self._device(second)),
+            tensorplay.cross(self._host(first), self._host(second)))
+
+    def test_a_whole_number_payload_stays_whole(self):
+        first = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64)
+        second = np.array([[7, 8, 9], [1, 2, 4]], dtype=np.int64)
+        self._same(
+            "whole numbers",
+            tensorplay.cross(self._device(first), self._device(second), dim=1),
+            tensorplay.cross(self._host(first), self._host(second), dim=1))
+
+    def test_the_half_payload_answers_in_its_own_width(self):
+        first = np.array([[1.0, 2.0, 3.0], [4.0, -5.0, 6.0]],
+                         dtype=np.float16)
+        second = np.array([[7.0, 8.0, 9.0], [1.0, 2.0, -4.0]],
+                          dtype=np.float16)
+        self._same(
+            "half",
+            tensorplay.cross(self._device(first), self._device(second), dim=1),
+            tensorplay.cross(self._host(first), self._host(second), dim=1),
+            rtol=5e-3, atol=5e-3)
+
+    def test_the_gradients_follow_the_two_operands(self):
+        first = np.arange(18, dtype=np.float32).reshape(3, 2, 3) * 0.5 - 5.0
+        second = np.arange(18, dtype=np.float32).reshape(3, 2, 3) * 0.25 + 1.0
+        built = []
+        for build in (self._host, self._device):
+            left = build(first)
+            right = build(second)
+            left.requires_grad = True
+            right.requires_grad = True
+            tensorplay.cross(left, right, dim=2).sum().backward()
+            built.append((left.grad.cpu().numpy(),
+                          right.grad.cpu().numpy()))
+        np.testing.assert_allclose(
+            built[0][0], built[1][0], rtol=1e-6, atol=1e-6,
+            err_msg="first operand gradient")
+        np.testing.assert_allclose(
+            built[0][1], built[1][1], rtol=1e-6, atol=1e-6,
+            err_msg="second operand gradient")
+
+    def test_a_payload_without_a_three_wide_axis_is_refused(self):
+        values = np.zeros((2, 4), dtype=np.float32)
+        with self.assertRaisesRegex(RuntimeError, "size 3"):
+            tensorplay.cross(self._device(values), self._device(values))
+
+    def test_a_boolean_payload_is_refused(self):
+        values = np.ones((3,), dtype=bool)
+        with self.assertRaisesRegex(NotImplementedError, "Bool"):
+            tensorplay.cross(self._device(values), self._device(values))
+
+
 if __name__ == "__main__":
     unittest.main()

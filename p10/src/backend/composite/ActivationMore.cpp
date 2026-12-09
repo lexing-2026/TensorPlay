@@ -216,7 +216,63 @@ Tensor& logcumsumexp_out_native(const Tensor& self, int64_t dim, Tensor& out) {
 
 }  // namespace
 
+// The rectifier with a learned slope: a positive lane passes through, every
+// other lane is scaled by its slope.  A single-element slope is shared and
+// reads against the payload as it is; a per-channel slope is laid along the
+// channel axis, which is the second one whenever there is one, and broadcasts
+// over the rest.
+//
+//   prelu            -- the public entry, slope held flat
+//   _prelu_kernel    -- the elementwise entry, slope already broadcastable
+//   _prelu_kernel_backward -- both gradients over the broadcast geometry
+Tensor prelu_slope(const Tensor& self, const Tensor& weight) {
+    if (weight.numel() == 1) return weight;
+    std::vector<int64_t> shape(static_cast<size_t>(self.dim()), 1);
+    if (self.dim() >= 2) {
+        shape[1] = weight.numel();
+    } else if (self.dim() == 1) {
+        shape[0] = weight.numel();
+    }
+    return ops::reshape(weight, shape);
+}
+
+Tensor prelu_native(const Tensor& self, const Tensor& weight) {
+    const Tensor slope = weight.dtype() == self.dtype()
+        ? weight
+        : ops::to(weight, self.dtype());
+    return ops::where(ops::gt(self, Scalar(0)), self,
+                      ops::mul(self, prelu_slope(self, slope)));
+}
+
+Tensor _prelu_kernel_native(const Tensor& self, const Tensor& weight) {
+    return ops::where(ops::gt(self, Scalar(0)), self, ops::mul(self, weight));
+}
+
+std::tuple<Tensor, Tensor> _prelu_kernel_backward_native(
+    const Tensor& grad_output,
+    const Tensor& self,
+    const Tensor& weight) {
+    TP_CHECK(
+        self.dtype() == weight.dtype() &&
+            self.dtype() == grad_output.dtype(),
+        "_prelu_kernel_backward: input, weight and grad_output must share "
+        "one dtype");
+    // The slope is a constant of the forward pass, so the gradient of the
+    // input is the incoming one scaled the same way the forward scaled the
+    // lane; the slope's own gradient is the lane times the incoming one,
+    // gathered over the geometry the three share.
+    const Tensor positive = ops::gt(self, Scalar(0));
+    const Tensor grad_input = ops::where(
+        positive, grad_output, ops::mul(weight, grad_output));
+    const Tensor grad_weight = ops::where(
+        positive, ops::zeros_like(self), ops::mul(self, grad_output));
+    return {grad_input, grad_weight};
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, ActivationMoreComposite) {
+    m.impl("prelu", prelu_native);
+    m.impl("_prelu_kernel", _prelu_kernel_native);
+    m.impl("_prelu_kernel_backward", _prelu_kernel_backward_native);
     m.impl("clamp_max.out", clamp_max_out_native);
     m.impl("clamp_max.Tensor_out", clamp_max_tensor_out_native);
     m.impl("clamp_max_.Tensor", clamp_max__tensor_native);
