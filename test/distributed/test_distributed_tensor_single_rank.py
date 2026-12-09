@@ -6,6 +6,8 @@ local and global shapes, how operations move placements, and how
 redistribution rewrites the local payload.
 """
 
+import copy
+import itertools
 import pickle
 
 import pytest
@@ -779,3 +781,52 @@ def test_module_casting_does_not_cast_distributed_parameters():
     # The generic module cast skips distributed values in this implementation.
     assert module.linear.weight.dtype == tp.float32
     assert module.linear.weight.to_local().dtype == tp.float32
+
+
+def test_placement_kinds_identify_themselves():
+    placements = [
+        (Shard(3), True, False, False),
+        # A strided shard extends the shard placement in this implementation.
+        (_StridedShard(3, split_factor=7), True, False, False),
+        (Partial("sum"), False, True, False),
+        (Partial("max"), False, True, False),
+        (Replicate(), False, False, True),
+    ]
+
+    for do_deepcopy in (False, True):
+        for placement, is_shard, is_partial, is_replicate in placements:
+            if do_deepcopy:
+                placement = copy.deepcopy(placement)
+            assert placement.is_shard() is is_shard
+            assert placement.is_partial() is is_partial
+            assert placement.is_replicate() is is_replicate
+
+
+def test_placement_equality_separates_layout_classes():
+    classes = [
+        (Shard(3),),
+        (Shard(4),),
+        (_StridedShard(3, split_factor=1),),
+        (_StridedShard(3, split_factor=2),),
+        (_StridedShard(4, split_factor=9),),
+        (Replicate(),),
+        (Partial("sum"),),
+        (Partial("max"),),
+    ]
+
+    for eq_class in classes:
+        for lhs, rhs in itertools.product(eq_class, eq_class):
+            assert lhs == rhs
+        for other_class in classes:
+            if other_class is eq_class:
+                continue
+            for lhs, rhs in itertools.product(eq_class, other_class):
+                assert lhs != rhs
+
+
+def test_strided_shard_accepts_a_positional_split_factor():
+    # The split factor is positional here, unlike implementations that make it
+    # keyword-only.
+    placement = _StridedShard(3, 7)
+
+    assert placement.split_factor == 7
