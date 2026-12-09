@@ -272,9 +272,62 @@ Tensor vdot_native(const Tensor& self, const Tensor& other) {
         ops::mul(isComplexType(self.dtype()) ? ops::conj(a) : a, b));
 }
 
+namespace {
+
+std::vector<int64_t> sizes_of(const Tensor& t) {
+    const Size shape = t.shape();
+    return std::vector<int64_t>(shape.begin(), shape.end());
+}
+
+// The row count of a flattened operand: every axis but the last joins the
+// rows, exactly the way inner() pairs two payloads.
+int64_t inner_rows(const Tensor& t) {
+    return t.numel() / t.size(-1);
+}
+
+} // namespace
+
+// inner(A, B) is A2 @ B2^T over the flattened (rows, n) operands, so the
+// gradient for A is the flattened gradient against B, laid back out in A's
+// shape; a scalar operand instead scales the other side.
+Tensor inner_backward_self_native(const Tensor& grad_output, const Tensor& self,
+                                  const Tensor& other) {
+    const std::vector<int64_t> shape = sizes_of(self);
+    if (self.dim() == 0) {
+        return ops::reshape(ops::sum(ops::mul(grad_output, other)), shape);
+    }
+    if (other.dim() == 0) return ops::mul(grad_output, other);
+    const int64_t rows_a = inner_rows(self);
+    const int64_t rows_b = inner_rows(other);
+    const Tensor grad2 = ops::reshape(grad_output, {rows_a, rows_b});
+    return ops::reshape(
+        ops::matmul(grad2, ops::reshape(other, {rows_b, other.size(-1)})),
+        shape);
+}
+
+// The gradient for B is the transposed flattened gradient against A.
+Tensor inner_backward_other_native(const Tensor& grad_output,
+                                   const Tensor& self,
+                                   const Tensor& other) {
+    const std::vector<int64_t> shape = sizes_of(other);
+    if (other.dim() == 0) {
+        return ops::reshape(ops::sum(ops::mul(grad_output, self)), shape);
+    }
+    if (self.dim() == 0) return ops::mul(grad_output, self);
+    const int64_t rows_a = inner_rows(self);
+    const int64_t rows_b = inner_rows(other);
+    const Tensor grad2 = ops::reshape(grad_output, {rows_a, rows_b});
+    return ops::reshape(
+        ops::matmul(ops::transpose(grad2, 0, 1),
+                    ops::reshape(self, {rows_a, self.size(-1)})),
+        shape);
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, LinearAlgebraComposite) {
     m.impl("chain_matmul", chain_matmul_native);
     m.impl("vdot", vdot_native);
+    m.impl("inner_backward_self", inner_backward_self_native);
+    m.impl("inner_backward_other", inner_backward_other_native);
     m.impl("linalg_cholesky", linalg_cholesky_native);
     m.impl("linalg_inv", linalg_inv_native);
     m.impl("linalg_det", linalg_det_native);

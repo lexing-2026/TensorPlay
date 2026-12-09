@@ -194,9 +194,74 @@ Tensor& fill_diagonal_native(Tensor& self, const Scalar& fill_value,
     return self;
 }
 
+namespace {
+
+// How many entries a diagonal of a rows x cols plane holds at `offset`.
+int64_t diagonal_length(int64_t rows, int64_t cols, int64_t offset) {
+    const int64_t span = offset >= 0 ? cols - offset : rows + offset;
+    const int64_t limit = std::min(rows, span);
+    return limit > 0 ? limit : 0;
+}
+
+} // namespace
+
+// The band is read through the same positional rule diag_embed writes it by:
+// the source is embedded into a zero field, and the original fills everything
+// outside the band.
+Tensor diagonal_scatter_native(const Tensor& self, const Tensor& src,
+                               int64_t offset, int64_t dim1_in,
+                               int64_t dim2_in) {
+    const int64_t ndim = self.dim();
+    const int64_t dim1 = wrap_dim(dim1_in, ndim);
+    const int64_t dim2 = wrap_dim(dim2_in, ndim);
+    if (dim1 == dim2) {
+        TP_THROW(RuntimeError, "diagonal dimensions cannot be identical");
+    }
+    std::vector<int64_t> expected;
+    expected.reserve(static_cast<size_t>(ndim));
+    for (int64_t axis = 0; axis < ndim; ++axis) {
+        if (axis != dim1 && axis != dim2) {
+            expected.push_back(self.size(axis));
+        }
+    }
+    expected.push_back(
+        diagonal_length(self.size(dim1), self.size(dim2), offset));
+    const Size src_shape = src.shape();
+    const std::vector<int64_t> given(src_shape.begin(), src_shape.end());
+    if (given != expected) {
+        TP_THROW(RuntimeError,
+                 "expected src to have a size equal to the target slice");
+    }
+
+    const Tensor embedded = ops::diag_embed(src, offset, dim1, dim2);
+    if (self.dtype() == DType::Bool) {
+        const Tensor band =
+            ops::diag_embed(ops::ones_like(src), offset, dim1, dim2);
+        return ops::logical_or(
+            ops::logical_and(band, embedded),
+            ops::logical_and(ops::logical_not(band), self));
+    }
+    const Tensor band =
+        ops::diag_embed(ops::ones_like(src), offset, dim1, dim2);
+    return ops::where(
+        band.ne(Scalar(0)), embedded, self);
+}
+
+// Undoing a diagonal read is writing the incoming gradient back down the band
+// of a zero field.
+Tensor diagonal_backward_native(const Tensor& grad_output,
+                                const std::vector<int64_t>& input_sizes,
+                                int64_t offset, int64_t dim1, int64_t dim2) {
+    Tensor blank =
+        ops::zeros(input_sizes, grad_output.dtype(), grad_output.device());
+    return ops::diagonal_scatter(blank, grad_output, offset, dim1, dim2);
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, DiagComposite) {
     m.impl("diag_embed", diag_embed_native);
     m.impl("fill_diagonal_", fill_diagonal_native);
+    m.impl("diagonal_scatter", diagonal_scatter_native);
+    m.impl("diagonal_backward", diagonal_backward_native);
 }
 
 } // namespace composite
