@@ -5,6 +5,8 @@ keeps every collective local while still exercising the mesh-relative rank
 resolution and the cost formulas.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 import tensorplay as tp
@@ -249,3 +251,106 @@ def test_moving_a_shard_between_dimensions_is_a_no_op_on_one_rank():
 def test_tensor_metadata_is_checked_locally():
     assert utils.check_tensor_meta(tp.ones(2, 3)) is None
     assert utils.check_tensor_meta(tp.ones(2, 3), check_shape_stride=True) is None
+
+
+# --- mesh and tensor dimension resolution ---------------------------------
+
+class FakeMesh:
+    ndim = 2
+    mesh_dim_names = ("dp", "tp")
+
+    def size(self, dim):
+        return 4
+
+    def get_group(self, dim):
+        return ("group", dim)
+
+
+def test_mesh_dim_is_resolved_from_names_and_positions():
+    mesh = FakeMesh()
+
+    assert utils._mesh_dim(mesh, 0) == 0
+    assert utils._mesh_dim(mesh, "tp") == 1
+    assert utils._mesh_dim(mesh, -1) == 1
+
+
+def test_mesh_dim_rejects_unknown_names():
+    with pytest.raises(KeyError):
+        utils._mesh_dim(FakeMesh(), "missing")
+
+
+def test_mesh_dim_rejects_out_of_range_positions():
+    with pytest.raises(ValueError, match="outside the mesh"):
+        utils._mesh_dim(FakeMesh(), 2)
+
+
+def test_tensor_dim_is_resolved_from_positions():
+    value = tp.ones(2, 3)
+
+    assert utils._tensor_dim(value, 0) == 0
+    assert utils._tensor_dim(value, -1) == 1
+
+
+def test_tensor_dim_rejects_out_of_range_positions():
+    with pytest.raises(ValueError, match="outside tensor rank"):
+        utils._tensor_dim(tp.ones(2), 2)
+
+
+def test_meta_flags_are_read_from_the_value():
+    assert utils._is_meta(tp.ones(2)) is False
+
+
+def test_group_source_validation():
+    utils._validate_group_src(None, 4)
+    utils._validate_group_src(3, 4)
+
+    for invalid in (4, -1, True, "1"):
+        with pytest.raises(ValueError, match="group_src must be a valid rank"):
+            utils._validate_group_src(invalid, 4)
+
+
+# --- specification helpers -------------------------------------------------
+
+def test_spec_num_shards_reads_the_recorded_value():
+    assert utils._spec_num_shards(SimpleNamespace(num_shards=3)) == 3
+    assert utils._spec_num_shards(SimpleNamespace(num_shards=lambda: 2)) == 2
+
+
+def test_spec_num_shards_multiplies_sharded_dimensions():
+    spec = SimpleNamespace(
+        placements=(Shard(0), Shard(1)),
+        mesh=SimpleNamespace(size=lambda dim: 4),
+    )
+
+    assert utils._spec_num_shards(spec) == 16
+
+
+def test_spec_is_replicated_reads_the_recorded_flag():
+    assert utils._is_spec_replicated(SimpleNamespace(is_replicated=True)) is True
+    assert (
+        utils._is_spec_replicated(SimpleNamespace(is_replicated=lambda: True))
+        is True
+    )
+    assert utils._is_spec_replicated(SimpleNamespace()) is False
+
+
+# --- process-group lookup --------------------------------------------------
+
+def test_mesh_process_groups_are_looked_up_from_the_mesh():
+    mesh = FakeMesh()
+
+    assert utils._mesh_get_process_group_impl(mesh, 1) == ("group", 1)
+    assert utils._mesh_get_process_group_fake(mesh, 0) == ("group", 0)
+
+
+# --- all-to-all setup ------------------------------------------------------
+
+def test_shard_dim_alltoall_setup_context_records_the_arguments():
+    context = SimpleNamespace()
+    inputs = (tp.ones(2, 3), 0, 1, "group")
+
+    utils._shard_dim_alltoall_setup_context(context, inputs, None)
+
+    assert context.gather_dim == 0
+    assert context.shard_dim == 1
+    assert context.group_name == "group"
