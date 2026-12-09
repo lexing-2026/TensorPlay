@@ -139,12 +139,15 @@ Tensor _pdist_backward_native(const Tensor& grad, const Tensor& self, double p,
                               const Tensor& pdist) {
     const int64_t n = self.size(0);
     if (n < 2 || grad.numel() == 0) return ops::zeros_like(self);
-    const Tensor pairs = ops::triu_indices(n, n, 1, DType::Int64, self.device());
-    const std::vector<std::optional<Tensor>> at = {ops::select(pairs, 0, 0),
-                                                   ops::select(pairs, 0, 1)};
+    // The kept entries above the leading diagonal are also the order pdist
+    // lists its distances in, so scattering the condensed vectors through that
+    // band fills the plane without naming a pair per entry.
     const Tensor blank = ops::zeros({n, n}, grad.dtype(), grad.device());
-    const Tensor g = ops::index_put(blank, at, grad);
-    const Tensor d = ops::index_put(blank, at, pdist);
+    const Tensor band = ops::ne(
+        ops::triu(ops::ones({n, n}, grad.dtype(), grad.device()), 1),
+        Scalar(0));
+    const Tensor g = ops::masked_scatter(blank, band, grad);
+    const Tensor d = ops::masked_scatter(blank, band, pdist);
     return _cdist_backward_native(ops::add(g, ops::transpose(g, 0, 1)), self, self, p,
                                   ops::add(d, ops::transpose(d, 0, 1)));
 }
@@ -155,12 +158,26 @@ Tensor dist_native(const Tensor& self, const Tensor& other, const Scalar& p) {
     return ops::norm(ops::sub(self, other), p.toDouble());
 }
 
+// The condensed pairwise distances of the rows of one payload: the full
+// distance plane of the rows against themselves keeps only the entries above
+// the leading diagonal, which is exactly the row order pdist lists them in.
+Tensor pdist_native(const Tensor& self, double p) {
+    TP_CHECK(
+        self.dim() == 2, "pdist(): expected a 2-D input, got ", self.dim(),
+        " dims");
+    const int64_t n = self.size(0);
+    const Tensor plane = ops::cdist(self, self, p, std::nullopt);
+    const Tensor above = ops::triu(ops::ones_like(plane), 1);
+    return ops::masked_select(plane, ops::ne(above, Scalar(0)));
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, DistanceComposite) {
     m.impl("_cdist_backward", _cdist_backward_native);
     m.impl("_pdist_backward", _pdist_backward_native);
     m.impl("cosine_similarity", cosine_similarity_native);
     m.impl("cdist", cdist_native);
     m.impl("dist", dist_native);
+    m.impl("pdist", pdist_native);
 }
 
 } // namespace composite

@@ -123,7 +123,30 @@ Tensor& feature_alpha_dropout__native(Tensor& self, double p, bool train) {
     return dropout_inplace(self, p, train, true, true);
 }
 
+// The backward reapplies the kept mask and the reciprocal keep probability:
+// the surviving lanes keep their incoming gradient, scaled.
+Tensor native_dropout_backward_native(const Tensor& grad_output,
+                                      const Tensor& mask, double scale) {
+    return ops::mul(
+        ops::mul(grad_output, ops::to(mask, grad_output.dtype())),
+        Scalar(scale));
+}
+
+// The product is linear in the incoming gradient, so a second derivative is
+// the same scaling applied to the gradient that arrived.
+Tensor native_dropout_double_backward_native(const Tensor& ggI,
+                                             const Tensor& grad,
+                                             const Tensor& mask,
+                                             double scale) {
+    (void)grad;
+    return ops::mul(
+        ops::mul(ggI, ops::to(mask, ggI.dtype())), Scalar(scale));
+}
+
 TENSORPLAY_LIBRARY_IMPL(Composite, DropoutComposite) {
+    m.impl("native_dropout_backward", native_dropout_backward_native);
+    m.impl("native_dropout_double_backward",
+           native_dropout_double_backward_native);
     m.impl("dropout", dropout_native);
     m.impl("dropout_", dropout__native);
     m.impl("alpha_dropout", alpha_dropout_native);

@@ -1281,10 +1281,13 @@ Tensor quantile_compute(const Tensor& self, const Tensor& q,
     in_shape[in_shape.size() - 1] = reduced.size(-1);
     reduced = reduced.reshape(in_shape);
 
-    // Ranks use double (exact to 2^53) on both dense backends, matching
-    // non-MPS path.  The implementation relies on NaN sorting last; tp's
-    // sort places NaN first (ascending), so NaN handling is made explicit
-    // below instead of depending on the sort's NaN order.
+    // Ranks are carried in the widest float the payload can hold: a backend
+    // without a double keeps single precision, exact to 2^24, which every axis
+    // it can address stays below.  The implementation relies on NaN sorting
+    // last; this sort places NaN first (ascending), so NaN handling is made
+    // explicit below instead of depending on the sort's NaN order.
+    const DType rank_dtype =
+        self.device().is_vulkan() ? DType::Float32 : DType::Float64;
     Tensor ranks;
     if (ignore_nan) {
         // nanquantile: ranks span [0, k-1] over the non-NaN count k.  Replace
@@ -1293,7 +1296,7 @@ Tensor quantile_compute(const Tensor& self, const Tensor& q,
         // never gather a substituted value.  All-NaN rows retain a NaN so
         // their result remains NaN.  The count must be computed first.
         Tensor count = reduced.isnan().logical_not().sum({-1}, true);
-        ranks = q.to(DType::Float64).mul(count.sub(1));
+        ranks = q.to(rank_dtype).mul(count.sub(1));
         ranks = ranks.masked_fill(ranks.lt(0), 0);
         Tensor rows_with_valid = count.gt(0).expand(reduced.shape());
         Tensor nan_values = reduced.isnan();
@@ -1313,7 +1316,7 @@ Tensor quantile_compute(const Tensor& self, const Tensor& q,
             std::numeric_limits<double>::quiet_NaN());
         const double last_index = static_cast<double>(reduced.size(-1) - 1);
         std::vector<Tensor> tl = Tensor::broadcast_tensors(
-            {q.to(DType::Float64).mul(last_index), has_nan});
+            {q.to(rank_dtype).mul(last_index), has_nan});
         ranks = tl[0].masked_fill(tl[1], last_index);
     }
 
