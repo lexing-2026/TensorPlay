@@ -24188,3 +24188,55 @@ class TestVulkanIntegerSelection(unittest.TestCase):
                 device[0].cpu().numpy(), host[0].numpy())
             np.testing.assert_array_equal(
                 device[1].cpu().numpy(), host[1].numpy())
+
+
+class TestVulkanTransposedProduct(unittest.TestCase):
+    # A transposed operand is read straight out of the storage it swaps, and
+    # the packed form that read produces is kept across calls.
+
+    @staticmethod
+    def _pair(values):
+        host = tensorplay.from_numpy(np.array(values))
+        return host, host.to("vulkan")
+
+    def test_an_axis_swapped_left_operand_answers_the_same(self):
+        rng = np.random.default_rng(31)
+        for rows, shared, cols in ((2, 4, 2), (2, 4, 5), (5, 3, 7),
+                                   (1, 6, 4), (4, 1, 3)):
+            with self.subTest(shape=(rows, shared, cols)):
+                left = rng.standard_normal((shared, rows)).astype(np.float32)
+                right = rng.standard_normal((shared, cols)).astype(np.float32)
+                host_left, device_left = self._pair(left)
+                host_right, device_right = self._pair(right)
+                want = host_left.t().matmul(host_right).cpu().numpy()
+                for _ in range(3):
+                    got = device_left.t().matmul(device_right).cpu().numpy()
+                    np.testing.assert_allclose(
+                        got, want, rtol=1e-6, atol=1e-6)
+
+    def test_the_weight_gradient_of_a_layer_survives_the_swap(self):
+        rng = np.random.default_rng(32)
+        values = rng.standard_normal((3, 5)).astype(np.float32)
+        weight = rng.standard_normal((4, 5)).astype(np.float32)
+        grads = []
+        for device in (None, "vulkan"):
+            x = tensorplay.from_numpy(np.array(values))
+            w = tensorplay.from_numpy(np.array(weight))
+            if device:
+                x = x.to(device)
+                w = w.to(device)
+            x.requires_grad = True
+            w.requires_grad = True
+            tensorplay.nn.functional.linear(x, w, None).sum().backward()
+            grads.append(w.grad.cpu().numpy())
+        np.testing.assert_allclose(grads[1], grads[0], rtol=1e-5, atol=1e-5)
+
+    def test_a_batched_left_operand_swaps_only_its_own_axes(self):
+        rng = np.random.default_rng(33)
+        values = rng.standard_normal((2, 3, 4)).astype(np.float32)
+        right = rng.standard_normal((3, 5)).astype(np.float32)
+        host_left, device_left = self._pair(values)
+        host_right, device_right = self._pair(right)
+        want = host_left.transpose(1, 2).matmul(host_right).cpu().numpy()
+        got = device_left.transpose(1, 2).matmul(device_right).cpu().numpy()
+        np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6)
