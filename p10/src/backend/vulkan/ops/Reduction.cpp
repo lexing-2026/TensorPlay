@@ -2,6 +2,7 @@
 
 #include "Blocks.h"
 #include "Common.h"
+#include "DTypeNames.h"
 #include "Convert.h"
 #include "Factory.h"
 #include "SizesAndStrides.h"
@@ -23,6 +24,7 @@ namespace ops {
 
 Tensor sub_kernel(const Tensor& self, const Tensor& other, const Scalar& alpha);
 Tensor mul_kernel(const Tensor& self, const Tensor& other);
+Tensor sum_kernel(const Tensor& self, DType dtype);
 
 // Defined in Copy.cpp; the element type conversion entry point.
 Tensor to_dtype_kernel(
@@ -403,9 +405,26 @@ Tensor reduce_impl(
   TP_CHECK(
       self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
       "Vulkan reductions support Float32 and Float16 tensors only");
+
+  // A payload with no axis folds nothing: a whole-payload total is the value
+  // itself, while a spread over an empty deviation sum has no deviation to
+  // average and answers NaN, or zero once the correction reaches the count.
+  if (self.dim() == 0) {
+    TP_CHECK(
+        dims_in.empty(), "Vulkan reductions: dim out of range");
+    if (var_mode) {
+      return full_kernel(
+          {},
+          Scalar(correction >= 1
+                     ? std::numeric_limits<double>::quiet_NaN()
+                     : 0.0),
+          self.dtype(), self.device(), false);
+    }
+    return self.clone();
+  }
+
   TP_CHECK(
-      self.dim() >= 1 && self.dim() <= 4,
-      "Vulkan reductions support 1d to 4d tensors");
+      self.dim() <= 4, "Vulkan reductions support 1d to 4d tensors");
   TP_CHECK(!dims_in.empty(), "Vulkan reductions require at least one dim");
 
   const std::vector<int64_t> dims = normalized_dims(self, dims_in);
@@ -670,8 +689,19 @@ Tensor extremum_impl(
            (self.dtype() == DType::Int32 || self.dtype() == DType::Int64)),
       "Vulkan extrema support Float32, Float16, Int32 and Int64 tensors; "
       "products fold a measured payload");
+  // A payload with no axis holds one lane, which is its own extremum.  A fold
+  // naming its single axis leaves the lane alone; an index past that axis has
+  // nowhere to point.
+  if (self.dim() == 0) {
+    for (const int64_t d : dims_in) {
+      if (d != 0 && d != -1) {
+        TP_THROW(IndexError, "reduction dimension out of range");
+      }
+    }
+    return self.clone();
+  }
   TP_CHECK(
-      self.dim() >= 1 && self.dim() <= 4,
+      self.dim() <= 4,
       "Vulkan reductions support 1d to 4d tensors");
 
   std::vector<int64_t> dims = dims_in;
@@ -1106,6 +1136,11 @@ Tensor arg_impl(
   TP_CHECK(
       self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
       "Vulkan index reductions support Float32 and Float16 tensors only");
+  // A payload with no axis is a single lane, which is the first and the last
+  // of the span it folds, so the index it answers is zero.
+  if (self.dim() == 0 && !dim.has_value()) {
+    return full_kernel({}, Scalar(0), DType::Int64, self.device(), false);
+  }
   TP_CHECK(
       self.dim() >= 1 && self.dim() <= 4,
       "Vulkan index reductions support 1d to 4d tensors");
@@ -1216,8 +1251,14 @@ Tensor bool_reduce_impl(
     bool keepdim,
     BoolReduceKind kind) {
   TP_CHECK(self.dtype() == DType::Bool, "Vulkan boolean reductions require Bool input");
+  // A lone lane stands or does not stand as a whole, so a whole-payload fold
+  // over it answers the lane itself.
+  if (self.dim() == 0) {
+    TP_CHECK(dims_in.empty(), "Vulkan boolean reductions: dim out of range");
+    return self.clone();
+  }
   TP_CHECK(
-      self.dim() >= 1 && self.dim() <= 4,
+      self.dim() <= 4,
       "Vulkan boolean reductions support 1d to 4d tensors");
 
   std::vector<int64_t> dims = dims_in;
@@ -1371,6 +1412,12 @@ Tensor integral_total(
     const std::vector<int64_t>& dims_in,
     bool keepdim,
     DType wanted) {
+  // A lone counted lane is its own total, widened to the width the caller
+  // asked the answer to carry.
+  if (self.dim() == 0) {
+    TP_CHECK(dims_in.empty(), "Vulkan reductions: dim out of range");
+    return self.to(wanted == DType::Undefined ? DType::Int64 : wanted);
+  }
   std::vector<int64_t> dims = dims_in;
   if (dims.empty()) {
     dims.reserve(static_cast<size_t>(self.dim()));
@@ -1442,6 +1489,10 @@ Tensor integral_total(
 // truth payload already carries for its own lanes.
 //
 Tensor count_impl(const Tensor& self, const std::vector<int64_t>& dims_in) {
+  if (self.dim() == 0) {
+    TP_CHECK(dims_in.empty(), "Vulkan reductions: dim out of range");
+    return self.ne(Scalar(0.0)).to(DType::Int64);
+  }
   std::vector<int64_t> dims = dims_in;
   if (dims.empty()) {
     dims.reserve(static_cast<size_t>(self.dim()));
@@ -1497,6 +1548,12 @@ Tensor sum_dim_kernel(
     const std::vector<int64_t>& dims,
     bool keepdim,
     DType dtype) {
+  // A scalar has one lane and no axis, so naming an axis still folds that
+  // lane: the answer is the value, kept as a one-lane vector when asked.
+  if (self.dim() == 0) {
+    Tensor value = sum_kernel(self, dtype);
+    return keepdim ? reshape_kernel(value, {1}) : value;
+  }
   if (totals_as_a_count(self.dtype())) {
     return integral_total(self, dims, keepdim, dtype);
   }
@@ -1509,6 +1566,10 @@ Tensor mean_dim_kernel(
     bool keepdim,
     DType dtype) {
   (void)dtype;
+  if (self.dim() == 0) {
+    Tensor value = reduce_impl(self, {}, false, true, false, 0);
+    return keepdim ? reshape_kernel(value, {1}) : value;
+  }
   return reduce_impl(self, dims, keepdim, true, false, 0);
 }
 
@@ -1608,6 +1669,15 @@ std::tuple<Tensor, Tensor> aminmax_kernel(
 }
 
 Tensor prod_kernel(const Tensor& self, DType dtype) {
+  // A lone lane is the whole product.  A counted lane answers as its count;
+  // every other lane keeps its own width unless the caller asked for another.
+  if (self.dim() == 0) {
+    const DType answer =
+        self.dtype() == DType::Bool
+            ? (dtype == DType::Undefined ? DType::Int64 : dtype)
+            : product_answer_dtype(self.dtype(), dtype);
+    return answer == self.dtype() ? self.clone() : self.to(answer);
+  }
   if (self.numel() == 0) {
     // A product of nothing is the value a running product starts at, in the
     // width the walk would have answered in.
@@ -1795,11 +1865,33 @@ Tensor cumprod_kernel(
 
 // Every listed dimension is reduced; an empty list reduces them all.
 Tensor logsumexp_kernel(const Tensor& self, const std::vector<int64_t>& dim, bool keepdim) {
+  // The fold is exp then log, which leaves a single lane unchanged.  A lone
+  // lane still carries one axis, so a listed fold has to name that axis once,
+  // and a counted lane answers in the default floating width.
+  if (self.dim() == 0) {
+    const bool integral = isIntegralType(self.dtype(), true);
+    TP_CHECK(
+        isFloatingType(self.dtype()) || integral,
+        "logsumexp(): Expected floating point type, got ",
+        scalarTypeName(self.dtype()));
+    for (const int64_t d : dim) {
+      TP_CHECK(
+          d == 0 || d == -1,
+          "Dimension out of range (expected to be in range of [-1, 0], but got ",
+          d, ")");
+    }
+    TP_CHECK(
+        dim.size() <= 1,
+        "logsumexp(): dim 0 appears multiple times in the list of dims");
+    const DType answer =
+        integral ? globalContext().defaultDType() : self.dtype();
+    return self.to(answer);
+  }
   TP_CHECK(
       self.dtype() == DType::Float32,
       "Vulkan logsumexp supports Float32 tensors only");
   TP_CHECK(
-      self.dim() >= 1 && self.dim() <= 4,
+      self.dim() <= 4,
       "Vulkan logsumexp supports 1d to 4d tensors");
   std::vector<int64_t> axes;
   for (int64_t d : dim) {
@@ -1988,7 +2080,17 @@ Tensor var_kernel(const Tensor& self, int64_t correction) {
   TP_CHECK(
       self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
       "Vulkan var supports Float32 and Float16 tensors only");
-  TP_CHECK(self.dim() >= 1 && self.dim() <= 4, "Vulkan var: 1d to 4d only");
+  if (self.dim() == 0) {
+    // A scalar has no deviation from itself: the spread answers zero once the
+    // correction leaves a degree of freedom, and is undefined otherwise.
+    return full_kernel(
+        {},
+        Scalar(correction >= 1
+                   ? std::numeric_limits<double>::quiet_NaN()
+                   : 0.0),
+        self.dtype(), self.device(), false);
+  }
+  TP_CHECK(self.dim() <= 4, "Vulkan var: 1d to 4d only");
 
   std::vector<int64_t> dims;
   dims.reserve(static_cast<size_t>(self.dim()));
