@@ -496,8 +496,9 @@ Tensor& index_copy_rows_inplace(Tensor& self, int64_t dim, const Tensor& index, 
       source.dim() == rank,
       "Vulkan index_copy_: source and destination must have the same rank");
   TP_CHECK(
-      self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
-      "Vulkan index_copy_: Float32 and Float16 only");
+      self.dtype() == DType::Float32 || self.dtype() == DType::Float16 ||
+          self.dtype() == DType::Int64,
+      "Vulkan index_copy_: Float32, Float16 and Int64 only");
   TP_CHECK(
       source.dtype() == self.dtype(),
       "Vulkan index_copy_: source dtype must match the destination");
@@ -579,8 +580,14 @@ Tensor& index_copy_rows_inplace(Tensor& self, int64_t dim, const Tensor& index, 
     // payload answers each lane through a word of its own, so it stays driven
     // from the source rows it touches and never reads the destination.
     const bool paired_lanes = self.dtype() == DType::Float16;
+    // A code wider than a word owns a pair of them, so that walk is driven by
+    // destination elements: one invocation copies one whole element and never
+    // edits half of one.
+    const bool wide = self.dtype() == DType::Int64;
     const uint32_t nf4 = static_cast<uint32_t>((width + 3) / 4);
-    const int64_t invocations = paired_lanes
+    const int64_t invocations = wide
+        ? planes * n_idx * width
+        : paired_lanes
         ? (self.numel() + 1) / 2
         : static_cast<int64_t>(nf4) * planes * n_idx;
     TP_CHECK(
@@ -602,8 +609,10 @@ Tensor& index_copy_rows_inplace(Tensor& self, int64_t dim, const Tensor& index, 
     api::UniformParamsBuffer params(context, block);
     api::PipelineBarrier pipeline_barrier{};
     context->submit_compute_job(
-        VK_KERNEL_FROM_STR(paired_lanes ? "index_copy_buffer_half"
-                                        : "index_copy_buffer"),
+        VK_KERNEL_FROM_STR(wide
+                               ? "index_copy_buffer_i64"
+                               : paired_lanes ? "index_copy_buffer_half"
+                                              : "index_copy_buffer"),
         pipeline_barrier,
         {n, 1u, 1u}, {256u, 1u, 1u}, VK_NULL_HANDLE,
         v_self.buffer(

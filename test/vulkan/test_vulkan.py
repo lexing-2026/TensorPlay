@@ -11714,8 +11714,10 @@ class TestVulkanArgsort(unittest.TestCase):
         data = self._device(np.zeros((3, 4), np.float32))
         with self.assertRaises(RuntimeError):
             data.argsort(dim=4)
-        with self.assertRaisesRegex(RuntimeError, "Float32 and Float16"):
-            self._device(np.zeros((3, 4), np.int32)).argsort(dim=1)
+        # A payload that only knows two states has no order to walk, and no
+        # comparison the walk could settle a tie with.
+        with self.assertRaisesRegex(RuntimeError, "Int32 and Int64"):
+            self._device(np.zeros((3, 4), bool)).argsort(dim=1)
 
 
 class TestVulkanNamedLane(unittest.TestCase):
@@ -11884,9 +11886,9 @@ class TestVulkanHalfSelection(unittest.TestCase):
                 self.assertEqual(
                     float(got), float(want), msg=f"half median of {size}")
 
-    def test_a_count_refuses_to_order(self):
-        with self.assertRaisesRegex(RuntimeError, "Float32 and Float16"):
-            tensorplay.from_numpy(np.zeros((3, 4), np.int64)).to("vulkan").sort()
+    def test_a_byte_coded_payload_refuses_to_order(self):
+        with self.assertRaisesRegex(RuntimeError, "Int32 and Int64"):
+            tensorplay.from_numpy(np.zeros((3, 4), np.int8)).to("vulkan").sort()
 
 
 class TestVulkanCountingRowLookup(unittest.TestCase):
@@ -22407,6 +22409,155 @@ class TestVulkanUniqueConsecutive(unittest.TestCase):
                         np.testing.assert_array_equal(
                             got.cpu().numpy(), want.numpy(),
                             err_msg=f"dim {dim} of a {payload.shape} payload")
+
+
+class TestVulkanUniqueGrouping(unittest.TestCase):
+    """Distinct values are found by ordering the payload first.
+
+    A grouping walk needs an ordered span before it can ask which neighbours
+    differ, so the ordering has to serve every element width the grouping
+    accepts - signed codes as well as measurements.  The line form applies the
+    same idea to whole rows: the rows are ordered by stable single-column sorts
+    from the last column to the first, which is the lexicographic order.
+    """
+
+    @staticmethod
+    def _device(array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array)).to("vulkan")
+
+    @staticmethod
+    def _host(array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array))
+
+    def _compare(self, name, device, host):
+        self.assertEqual(type(device), type(host), name)
+        if not isinstance(host, tuple):
+            self.assertEqual(device.dtype, host.dtype, name)
+            np.testing.assert_array_equal(
+                device.cpu().numpy(), host.numpy(), err_msg=name)
+            return
+        for got, want in zip(device, host):
+            if not want.defined():
+                continue
+            self.assertEqual(got.dtype, want.dtype, name)
+            np.testing.assert_array_equal(
+                got.cpu().numpy(), want.numpy(), err_msg=name)
+
+    def test_the_order_of_every_element_width_is_the_same(self):
+        rng = np.random.default_rng(71)
+        payloads = [
+            rng.integers(-9, 9, (6, 7)).astype(np.int32),
+            rng.integers(-9, 9, (2, 3, 4)).astype(np.int64),
+            np.array([-2 ** 63, 2 ** 63 - 1, 0, -1, 1], np.int64),
+            rng.integers(-4, 4, (3, 2049)).astype(np.int32),
+        ]
+        for payload in payloads:
+            for dim in range(payload.ndim):
+                for descending in (False, True):
+                    name = f"{payload.dtype} {payload.shape} dim {dim} desc {descending}"
+                    with self.subTest(shape=payload.shape, dim=dim,
+                                      element=payload.dtype,
+                                      descending=descending):
+                        self._compare(
+                            name,
+                            tensorplay.sort(self._device(payload), dim, descending),
+                            tensorplay.sort(self._host(payload), dim, descending))
+                        self._compare(
+                            "argsort " + name,
+                            tensorplay.argsort(self._device(payload), dim, descending),
+                            tensorplay.argsort(self._host(payload), dim, descending))
+
+    def test_a_range_longer_than_a_texel_axis_still_orders(self):
+        # A vector that outgrows the image axis keeps its payload in linear
+        # storage, so this is the walk that reads whole words instead of texels.
+        rng = np.random.default_rng(72)
+        payload = rng.integers(-50, 50, (20000,)).astype(np.int32)
+        for descending in (False, True):
+            with self.subTest(descending=descending):
+                self._compare(
+                    f"a long range desc {descending}",
+                    tensorplay.sort(self._device(payload), 0, descending),
+                    tensorplay.sort(self._host(payload), 0, descending))
+
+    def test_distinct_values_agree_with_the_host(self):
+        rng = np.random.default_rng(73)
+        payloads = [
+            np.array([3, 1, 3, 1, 2, 2, 5], np.float32),
+            np.array([1], np.float32),
+            np.zeros((0,), np.float32),
+            rng.standard_normal((4, 5)).astype(np.float16),
+            rng.integers(-3, 3, (4, 5)).astype(np.int32),
+            rng.integers(-3, 3, (2, 2049)).astype(np.int64),
+            rng.integers(0, 2, (3, 4)).astype(bool),
+            np.array([np.nan, np.nan, 1.0], np.float32),
+        ]
+        for payload in payloads:
+            for flags in ((True, True), (True, False), (False, False)):
+                name = f"unique {payload.dtype} {payload.shape} flags {flags}"
+                with self.subTest(shape=payload.shape, element=payload.dtype,
+                                  flags=flags):
+                    self._compare(
+                        name,
+                        tensorplay.unique(self._device(payload), True,
+                                          flags[0], flags[1]),
+                        tensorplay.unique(self._host(payload), True,
+                                          flags[0], flags[1]))
+
+    def test_rows_group_by_their_whole_content(self):
+        rng = np.random.default_rng(74)
+        payloads = [
+            np.array([[1, 2], [3, 4], [1, 2]], np.float32),
+            np.array([[1, 3, 1], [2, 4, 2], [1, 3, 1]], np.float32),
+            rng.integers(-2, 3, (7, 5)).astype(np.float32),
+            rng.integers(-2, 3, (3, 4, 5)).astype(np.float16),
+            rng.integers(-2, 3, (4, 6)).astype(np.int32),
+            rng.integers(-2, 3, (6, 7)).astype(np.int64),
+            np.array([[True, True], [False, False], [True, True]]),
+            np.array([[5], [5], [5]], np.float32),
+        ]
+        for payload in payloads:
+            axes = list(range(payload.ndim)) + [-1]
+            for dim in axes:
+                with self.subTest(shape=payload.shape, dim=dim,
+                                  element=payload.dtype):
+                    self._compare(
+                        f"unique_dim {payload.dtype} {payload.shape} dim {dim}",
+                        tensorplay.unique_dim(self._device(payload), dim, True,
+                                              True, True),
+                        tensorplay.unique_dim(self._host(payload), dim, True,
+                                              True, True))
+                    self._compare(
+                        f"unique_dim_consecutive {payload.dtype} "
+                        f"{payload.shape} dim {dim}",
+                        tensorplay.unique_dim_consecutive(
+                            self._device(payload), dim, True, True),
+                        tensorplay.unique_dim_consecutive(
+                            self._host(payload), dim, True, True))
+
+    def test_a_wide_gather_scatters_whole_elements(self):
+        rng = np.random.default_rng(75)
+        payloads = [
+            ((5, 4), 0, 2),
+            ((4, 5), 1, 3),
+            ((2, 3, 4), 1, 2),
+            ((2, 3, 4, 5), 3, 2),
+        ]
+        for shape, dim, count in payloads:
+            base = rng.integers(-9, 9, shape).astype(np.int64)
+            source_shape = list(shape)
+            source_shape[dim] = count
+            source = rng.integers(-9, 9, source_shape).astype(np.int64)
+            index = rng.permutation(shape[dim])[:count].astype(np.int64)
+            name = f"index_copy_ {shape} dim {dim}"
+            with self.subTest(shape=shape, dim=dim):
+                host = self._host(base).clone()
+                device = self._device(base).clone()
+                tensorplay.index_copy_(host, dim, self._host(index),
+                                       self._host(source))
+                tensorplay.index_copy_(device, dim, self._device(index),
+                                       self._device(source))
+                np.testing.assert_array_equal(
+                    device.cpu().numpy(), host.numpy(), err_msg=name)
 
 
 if __name__ == "__main__":

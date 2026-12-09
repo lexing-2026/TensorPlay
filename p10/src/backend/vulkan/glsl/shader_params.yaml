@@ -1523,6 +1523,10 @@ index_copy_buffer_half:
   parameter_names_with_default_values: {}
   shader_variants:
   - NAME: index_copy_buffer_half
+index_copy_buffer_i64:
+  parameter_names_with_default_values: {}
+  shader_variants:
+  - NAME: index_copy_buffer_i64
 index_add:
   parameter_names_with_default_values: {}
   generate_variant_forall:

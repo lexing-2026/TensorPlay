@@ -21,8 +21,10 @@ std::tuple<Tensor, Tensor> sort_impl(
     bool descending,
     int64_t count,
     int64_t start = 0) {
-  TP_CHECK(self.dtype() == DType::Float32 || self.dtype() == DType::Float16,
-           "Vulkan sort supports Float32 and Float16 tensors only");
+  TP_CHECK(self.dtype() == DType::Float32 ||
+               self.dtype() == DType::Float16 ||
+               self.dtype() == DType::Int32 || self.dtype() == DType::Int64,
+           "Vulkan sort supports Float32, Float16, Int32 and Int64 tensors only");
   TP_CHECK(self.dim() >= 1 && self.dim() <= 4,
            "Vulkan sort supports 1d to 4d tensors");
   dim = dim < 0 ? dim + self.dim() : dim;
@@ -36,6 +38,13 @@ std::tuple<Tensor, Tensor> sort_impl(
   int64_t inner = 1;
   for (int64_t d = dim + 1; d < self.dim(); ++d) inner *= self.size(d);
   const bool is_half = self.dtype() == DType::Float16;
+  // A signed code compares as the integer it is, so every walk of the pass has
+  // a word-wide variant that reads and writes codes instead of measurements.
+  const bool is_int = self.dtype() == DType::Int32;
+  // A 64-bit code has no texel form, so it always arrives in linear storage and
+  // its scratch records carry three words: the two halves of the code and the
+  // position it came from.
+  const bool is_wide = self.dtype() == DType::Int64;
   const auto sizes = static_cast<std::vector<int64_t>>(self.shape());
   auto out_sizes = sizes;
   out_sizes[dim] = count;
@@ -59,9 +68,10 @@ std::tuple<Tensor, Tensor> sort_impl(
   // group must stay exactly 256 wide.  Dispatches convert their invocation
   // domain to workgroup counts by dividing by the local size, hence tiles
   // workgroups need tiles * 256 invocations on the x axis.
-  // Scratch keeps every (value, index) pair as one uint32 pair and must live
-  // in device-local memory: the merge passes binary-search it densely, and
-  // host-visible backing would turn every gather into a PCIe round trip.
+  // Scratch keeps every (value, index) entry in two words, or three when the
+  // value itself needs two, and must live in device-local memory: the merge
+  // passes binary-search it densely, and host-visible backing would turn every
+  // gather into a PCIe round trip.
   constexpr uint32_t kSortLanes = 256u;
   const int32_t tiles = static_cast<int32_t>((length + 2047) / 2048);
   const int32_t rows = static_cast<int32_t>(self.numel() / length);
@@ -81,7 +91,7 @@ std::tuple<Tensor, Tensor> sort_impl(
       static_cast<int32_t>(length), static_cast<int32_t>(inner),
       rows, tiles, descending ? 1 : 0, 2048,
       static_cast<int32_t>(count), static_cast<int32_t>(start)};
-  const std::vector<int64_t> scratch_sizes{self.numel() * 2};
+  const std::vector<int64_t> scratch_sizes{self.numel() * (is_wide ? 3 : 2)};
   api::vTensor scratch(
       context, scratch_sizes, DType::Int32, api::StorageType::BUFFER,
       api::GPUMemoryLayout::TENSOR_WIDTH_PACKED);
@@ -96,9 +106,14 @@ std::tuple<Tensor, Tensor> sort_impl(
   // linear payload packs two of them into the word a tile sort must unpack.
   const bool buffer_input =
       input.storage_type() == api::StorageType::BUFFER;
+  TP_CHECK(!is_wide || buffer_input,
+           "Vulkan sort: a 64-bit payload cannot be kept in a texel");
   if (buffer_input) {
     context->submit_compute_job(
-        is_half ? VK_KERNEL(sort_buffer_half) : VK_KERNEL(sort_buffer),
+        is_wide ? VK_KERNEL(sort_buffer_i64)
+               : is_int ? VK_KERNEL(sort_buffer_int32)
+                        : is_half ? VK_KERNEL(sort_buffer_half)
+                                  : VK_KERNEL(sort_buffer),
         barrier,
         {static_cast<uint32_t>(tiles) * kSortLanes,
          static_cast<uint32_t>(rows), 1u},
@@ -110,7 +125,7 @@ std::tuple<Tensor, Tensor> sort_impl(
         params.buffer());
   } else {
     context->submit_compute_job(
-        VK_KERNEL(sort), barrier,
+        is_int ? VK_KERNEL(sort_int32) : VK_KERNEL(sort), barrier,
         {static_cast<uint32_t>(tiles) * kSortLanes,
          static_cast<uint32_t>(rows), 1u},
         {kSortLanes, 1u, 1u}, VK_NULL_HANDLE,
@@ -132,7 +147,10 @@ std::tuple<Tensor, Tensor> sort_impl(
     api::UniformParamsBuffer merge_params(context, block);
     api::PipelineBarrier merge_barrier{};
     context->submit_compute_job(
-        VK_KERNEL(sort_merge), merge_barrier,
+        is_wide ? VK_KERNEL(sort_merge_i64)
+                : is_int ? VK_KERNEL(sort_merge_int32)
+                         : VK_KERNEL(sort_merge),
+        merge_barrier,
         {static_cast<uint32_t>(length), static_cast<uint32_t>(rows), 1u},
         {kSortLanes, 1u, 1u}, VK_NULL_HANDLE,
         next->buffer(merge_barrier, api::PipelineStage::COMPUTE,
@@ -150,8 +168,10 @@ std::tuple<Tensor, Tensor> sort_impl(
         ? static_cast<uint32_t>((values.numel() + 1) / 2)
         : static_cast<uint32_t>(values.numel());
     context->submit_compute_job(
-        is_half ? VK_KERNEL(sort_output_buffer_half)
-                : VK_KERNEL(sort_output_buffer),
+        is_wide ? VK_KERNEL(sort_output_buffer_i64)
+                : is_int ? VK_KERNEL(sort_output_buffer_int32)
+                         : is_half ? VK_KERNEL(sort_output_buffer_half)
+                                   : VK_KERNEL(sort_output_buffer),
         output_barrier,
         {destinations, 1u, 1u},
         {kSortLanes, 1u, 1u}, VK_NULL_HANDLE,
@@ -165,7 +185,9 @@ std::tuple<Tensor, Tensor> sort_impl(
     return {convert(values), convert(indices)};
   }
   context->submit_compute_job(
-      kernel_for("sort_output", self.dtype()), output_barrier, values.extents(),
+      is_int ? VK_KERNEL(sort_output_int32)
+             : kernel_for("sort_output", self.dtype()),
+      output_barrier, values.extents(),
       adaptive_work_group_size(values.extents()), VK_NULL_HANDLE,
       values.image(output_barrier, api::PipelineStage::COMPUTE,
                    api::MemoryAccessType::WRITE),
