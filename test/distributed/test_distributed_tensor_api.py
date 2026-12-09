@@ -17,6 +17,12 @@ from tensorplay.distributed.tensor import (
     Replicate,
     Shard,
     _api,
+    empty,
+    full,
+    linspace,
+    logspace,
+    ones,
+    zeros,
 )
 
 
@@ -320,3 +326,85 @@ def test_replicate_module_state_distributes_parameters():
     assert isinstance(module._parameters["weight"], DTensor)
     assert module._parameters["weight"].placements == (Replicate(),)
     assert module._buffers["bias"] is None
+
+# --- tensor factories ------------------------------------------------------
+
+@pytest.mark.parametrize("placement", [Replicate(), Shard(0)])
+def test_ones_factory_builds_the_global_tensor(placement):
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    tensor = ones(2, 3, device_mesh=mesh, placements=[placement])
+
+    assert isinstance(tensor, DTensor)
+    assert tensor.shape == (2, 3)
+    assert tensor.placements == (placement,)
+
+
+@pytest.mark.parametrize("placement", [Replicate(), Shard(0)])
+def test_empty_factory_builds_the_global_shape(placement):
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    tensor = empty(2, 3, device_mesh=mesh, placements=[placement])
+
+    assert isinstance(tensor, DTensor)
+    assert tensor.shape == (2, 3)
+
+
+@pytest.mark.parametrize("placement", [Replicate(), Shard(0)])
+def test_full_factory_fills_the_global_tensor(placement):
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    tensor = full((2, 3), 123.4, device_mesh=mesh, placements=[placement])
+
+    assert tensor.shape == (2, 3)
+    assert tensor.to_local().tolist() == [[pytest.approx(123.4)] * 3, [pytest.approx(123.4)] * 3]
+
+
+def test_linspace_factory_builds_the_expected_values():
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    for placement in (Replicate(), Shard(0)):
+        tensor = linspace(
+            1.0, 2.0, 5, dtype=tp.float64, device_mesh=mesh, placements=[placement]
+        )
+        assert tensor.shape == (5,)
+        assert tensor.dtype == tp.float64
+        assert tensor.full_tensor().tolist() == [1.0, 1.25, 1.5, 1.75, 2.0]
+
+
+def test_linspace_factory_handles_empty_and_reversed_ranges():
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    empty_range = linspace(1.0, 2.0, 0, device_mesh=mesh, placements=[Replicate()])
+    assert empty_range.shape == (0,)
+
+    reversed_range = linspace(2.0, -2.0, 5, device_mesh=mesh, placements=[Replicate()])
+    assert reversed_range.tolist() == [2.0, 1.0, 0.0, -1.0, -2.0]
+
+
+def test_linspace_factory_rejects_non_zero_dimensional_start():
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    # The factory reports a value error where implementations may raise a
+    # runtime error for the same misuse.
+    with pytest.raises(ValueError, match="zero-dimensional tensor"):
+        linspace(
+            tp.tensor([1.0, 2.0]), 2.0, 4, device_mesh=mesh, placements=[Replicate()]
+        )
+
+
+def test_logspace_factory_builds_the_expected_values():
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    tensor = logspace(0.0, 1.0, 3, base=2.0, device_mesh=mesh, placements=[Replicate()])
+
+    assert tensor.shape == (3,)
+    assert tensor.full_tensor().tolist() == [1.0, 1.4142135381698608, 2.0]
+
+
+def test_zeros_factory_builds_a_zero_filled_tensor():
+    mesh = cpu_mesh((1,), names=("tp",))
+
+    tensor = zeros(2, device_mesh=mesh, placements=[Replicate()])
+
+    assert tensor.tolist() == [0.0, 0.0]
