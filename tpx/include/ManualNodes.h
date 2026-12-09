@@ -286,6 +286,9 @@ inline Tensor value_selecting_reduction_backward(const Tensor& grad, int64_t dim
     iota_sizes[static_cast<size_t>(d)] = self.size(d);
     Tensor pos = ops::arange(Scalar(self.size(d)), DType::Int64, self.device());
     pos = pos.reshape(iota_sizes);
+    // A range may be handed back narrower than the width it asked for, so the
+    // positions join the comparison in the width the indices carry.
+    if (pos.dtype() != idx.dtype()) pos = ops::to(pos, idx.dtype());
     Tensor mask = ops::eq(idx, pos);
     if (mask.dtype() != g.dtype()) mask = mask.to(g.dtype());
     return ops::mul(g, mask);
