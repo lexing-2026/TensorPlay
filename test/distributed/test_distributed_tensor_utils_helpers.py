@@ -17,6 +17,7 @@ from tensorplay.distributed.tensor import _utils as utils
 from tensorplay.distributed.tensor._dtensor_spec import DTensorSpec
 from tensorplay.distributed.tensor.placement_types import (
     Partial,
+    Placement,
     Replicate,
     Shard,
     _StridedShard,
@@ -471,3 +472,64 @@ def test_global_info_of_a_single_rank_shard(single_rank_group):
         (4, 3),
         (3, 1),
     )
+
+
+# --- global tensor information --------------------------------------------
+
+class _SizeIndexMesh:
+    def size(self, dim):
+        return dim
+
+
+class _ShiftedSizeMesh:
+    def size(self, dim):
+        return dim + 2
+
+
+class _FakePlacement(Placement):
+    pass
+
+
+def test_global_tensor_info_rejects_unsupported_placements():
+    # The native information path reports an unsupported placement type as a
+    # type error rather than a runtime error.
+    with pytest.raises(TypeError, match="unsupported placement type"):
+        utils.compute_global_tensor_info(
+            tp.tensor([1]), _SizeIndexMesh(), [_FakePlacement()]
+        )
+
+
+def test_global_tensor_info_keeps_non_shard_layouts():
+    value = tp.tensor([[1], [2]])
+
+    size, stride = utils.compute_global_tensor_info(
+        value, _SizeIndexMesh(), [Replicate(), Partial()]
+    )
+
+    assert size == tuple(value.shape)
+    assert stride == tuple(value.stride())
+
+
+def test_global_tensor_info_scales_every_sharded_dimension():
+    value = tp.tensor([[[1], [2], [3]], [[4], [5], [6]]])
+
+    size, stride = utils.compute_global_tensor_info(
+        value, _ShiftedSizeMesh(), [Shard(0), Shard(1), Shard(2)]
+    )
+
+    assert size == tuple((dim + 2) * length for dim, length in enumerate(value.shape))
+    assert stride[0] == value.stride()[0] * 3 * 4
+    assert stride[1] == value.stride()[1]
+    assert stride[2] == value.stride()[2] * 3
+
+
+def test_global_tensor_shape_requires_one_placement():
+    with pytest.raises(NotImplementedError, match="only supports one placement"):
+        utils.compute_global_tensor_shape(
+            (2, 2), FakeMesh((2, 2)), [Shard(0), Shard(1)]
+        )
+
+
+def test_global_tensor_shape_requires_a_placement_per_mesh_dim():
+    with pytest.raises(RuntimeError, match="one placement is required for each mesh dimension"):
+        utils.compute_global_tensor_shape((2, 2), FakeMesh((2, 2)), [Shard(0)])
