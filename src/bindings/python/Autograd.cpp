@@ -1508,6 +1508,86 @@ struct NodeHookState {
     std::atomic<bool> active{true};
 };
 
+// Python objects owned by one node's hooks.  Hooks are reached through a
+// weakref so the engine closure itself holds no strong Python reference;
+// removing one then releases the callable as soon as this state dies with
+// the node.
+struct NodeHookPyState {
+    // Weak references to the callables this node holds.  The strong edge from
+    // the node to the callable stays inside the C++ hook closure (see
+    // PyHookRef), so the traversal below reports exactly that one reference.
+    std::vector<PyObject*> weakrefs;  // strong references to weakrefs, owned
+
+    ~NodeHookPyState() {
+        if (!Py_IsInitialized()) return;
+        py::gil_scoped_acquire gil;
+        for (PyObject* weak : weakrefs) Py_DECREF(weak);
+    }
+};
+
+// One Python callable kept alive by a C++ hook closure.  Destruction may run
+// on any thread, including one without the GIL, so the reference is released
+// under an acquired GIL.
+struct PyHookRef {
+    PyObject* obj;
+    explicit PyHookRef(PyObject* o) : obj(o) { Py_INCREF(obj); }
+    ~PyHookRef() {
+        if (!Py_IsInitialized() || obj == nullptr) return;
+        py::gil_scoped_acquire gil;
+        Py_DECREF(obj);
+    }
+    py::object borrowed() const { return py::reinterpret_borrow<py::object>(obj); }
+};
+
+inline std::shared_ptr<NodeHookPyState> node_hook_state(tensorplay::tpx::Node& node) {
+    if (auto existing = node.py_hook_state()) {
+        return std::static_pointer_cast<NodeHookPyState>(existing);
+    }
+    auto state = std::make_shared<NodeHookPyState>();
+    node.set_py_hook_state(state);
+    return state;
+}
+
+// Register the callable in the node's state and return the weakref the C++
+// hook closure will dereference at call time.
+inline PyObject* track_py_hook(NodeHookPyState& state, const py::object& hook) {
+    PyObject* weak = PyWeakref_NewRef(hook.ptr(), nullptr);
+    if (!weak) throw py::error_already_set();
+    state.weakrefs.push_back(weak);
+    return weak;
+}
+
+// Node address of a Python wrapper instance.  The C++ base sits first, so a
+// subclass instance (PyNode) resolves to the same address.
+inline tensorplay::tpx::Node* node_from_py(PyObject* self) {
+    auto* inst = reinterpret_cast<py::detail::instance*>(self);
+    return reinterpret_cast<tensorplay::tpx::Node*>(
+        inst->get_value_and_holder().value_ptr());
+}
+
+extern "C" int node_tp_traverse(PyObject* self, visitproc visit, void* arg) {
+    PyObject_VisitManagedDict(self, visit, arg);
+    Py_VISIT(Py_TYPE(self));
+    auto* node = node_from_py(self);
+    // Only the wrapper itself owns the node now: everything a captured hook
+    // can reach is about to become unreachable, so report it.  While a tensor
+    // still owns the node, the node and its hooks must stay.
+    if (node != nullptr && node->weak_from_this().use_count() == 1) {
+        if (auto st = std::static_pointer_cast<NodeHookPyState>(node->py_hook_state())) {
+            for (PyObject* weak : st->weakrefs) {
+                PyObject* target = PyWeakref_GetObject(weak);
+                if (target != nullptr && target != Py_None) Py_VISIT(target);
+            }
+        }
+    }
+    return 0;
+}
+
+extern "C" int node_tp_clear(PyObject* self) {
+    PyObject_ClearManagedDict(self);
+    return 0;
+}
+
 struct NodeHookHandle {
     std::weak_ptr<tensorplay::tpx::Node> node;
     std::shared_ptr<NodeHookState> state;
@@ -1542,29 +1622,40 @@ struct PyNodeHookHandle {
 
 void init_autograd(py::module_& m) {
     init_apply_attr_names();
-    py::class_<tensorplay::tpx::Node, std::shared_ptr<tensorplay::tpx::Node>>(m, "Node")
+    py::class_<tensorplay::tpx::Node, std::shared_ptr<tensorplay::tpx::Node>>(
+        m, "Node", py::dynamic_attr(),
+        py::custom_type_setup([](PyHeapTypeObject* heap) {
+            auto* type = &heap->ht_type;
+            type->tp_traverse = node_tp_traverse;
+            type->tp_clear = node_tp_clear;
+        }))
         .def("name", [](const tensorplay::tpx::Node& self) {
             return self.name();
         })
         .def("_raw_ptr", [](const tensorplay::tpx::Node& self) -> int64_t {
             return reinterpret_cast<int64_t>(&self);
         })
-        .def("add_pre_hook", [](tensorplay::tpx::Node& self,
-                                std::function<std::vector<tensorplay::tpx::Tensor>(
-                                    std::vector<tensorplay::tpx::Tensor>)> hook) {
-            auto state = std::make_shared<NodeHookState>();
+        .def("add_pre_hook", [](tensorplay::tpx::Node& self, py::function hook) {
+            auto gate = std::make_shared<NodeHookState>();
+            // The node owns the callable through its hook closure; the
+            // weakref it also records lets the wrapper's traverse report
+            // that ownership, so a hook capturing this grad_fn stays
+            // collectable.
+            track_py_hook(*node_hook_state(self), hook);
+            auto keep = std::make_shared<PyHookRef>(hook.ptr());
             // Hooks may fire on engine worker threads; manage the GIL here so
             // the C++ hook invocation is always Python-safe.
-            self.add_pre_hook([hook, state](std::vector<tensorplay::tpx::Tensor>&& grads) {
-                if (!state->active.load(std::memory_order_acquire)) {
+            self.add_pre_hook([keep, gate](std::vector<tensorplay::tpx::Tensor>&& grads) {
+                if (!gate->active.load(std::memory_order_acquire)) {
                     return std::move(grads);
                 }
                 py::gil_scoped_acquire gil;
-                return hook(std::move(grads));
+                return py::cast<std::vector<tensorplay::tpx::Tensor>>(
+                    keep->borrowed()(std::move(grads)));
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
-                state);
+                gate);
         }, py::arg("hook"))
         .def("_add_tensor_pre_hook", [](tensorplay::tpx::Node& self,
                                         std::function<std::vector<tensorplay::tpx::Tensor>(
@@ -1576,37 +1667,48 @@ void init_autograd(py::module_& m) {
                 return hook(std::move(grads));
             });
         }, py::arg("hook"))
-        .def("add_post_hook", [](tensorplay::tpx::Node& self,
-                                 std::function<std::vector<tensorplay::tpx::Tensor>(
-                                     const std::vector<tensorplay::tpx::Tensor>&,
-                                     std::vector<tensorplay::tpx::Tensor>)> hook) {
-            auto state = std::make_shared<NodeHookState>();
-            self.add_post_hook([hook, state](const std::vector<tensorplay::tpx::Tensor>& inputs,
-                                             std::vector<tensorplay::tpx::Tensor>&& outputs) {
-                if (!state->active.load(std::memory_order_acquire)) {
+        .def("_track_py_hook", [](tensorplay::tpx::Node& self, py::object obj) {
+            // Keep a Python object reachable from the node's hook slot so the
+            // wrapper's traverse reports it: the C++ side (a std::function,
+            // a tensor's hook list) holds this object strongly but is
+            // invisible to the collector.
+            track_py_hook(*node_hook_state(self), obj);
+        }, py::arg("obj"))
+        .def("add_post_hook", [](tensorplay::tpx::Node& self, py::function hook) {
+            auto gate = std::make_shared<NodeHookState>();
+            track_py_hook(*node_hook_state(self), hook);
+            auto keep = std::make_shared<PyHookRef>(hook.ptr());
+            self.add_post_hook([keep, gate](
+                                   const std::vector<tensorplay::tpx::Tensor>& inputs,
+                                   std::vector<tensorplay::tpx::Tensor>&& outputs) {
+                if (!gate->active.load(std::memory_order_acquire)) {
                     // An inactive hook is a no-op: the gradients it would
                     // have handed on are the ones the node computed.
                     return std::vector<tensorplay::tpx::Tensor>(inputs);
                 }
                 py::gil_scoped_acquire gil;
-                return hook(inputs, std::move(outputs));
+                return py::cast<std::vector<tensorplay::tpx::Tensor>>(
+                    keep->borrowed()(inputs, std::move(outputs)));
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
-                state);
+                gate);
         }, py::arg("hook"))
         .def("register_hook", [](tensorplay::tpx::Node& self,
                                  py::function hook) {
             // Run after the node, receiving (grad_inputs, grad_outputs) and
             // returning the gradients to hand on; returned handle removes it.
-            auto state = std::make_shared<NodeHookState>();
-            self.add_post_hook([hook, state](const std::vector<tensorplay::tpx::Tensor>& inputs,
-                                             std::vector<tensorplay::tpx::Tensor>&& outputs) {
-                if (!state->active.load(std::memory_order_acquire)) {
+            auto gate = std::make_shared<NodeHookState>();
+            track_py_hook(*node_hook_state(self), hook);
+            auto keep = std::make_shared<PyHookRef>(hook.ptr());
+            self.add_post_hook([keep, gate](
+                                   const std::vector<tensorplay::tpx::Tensor>& inputs,
+                                   std::vector<tensorplay::tpx::Tensor>&& outputs) {
+                if (!gate->active.load(std::memory_order_acquire)) {
                     return std::vector<tensorplay::tpx::Tensor>(inputs);
                 }
                 py::gil_scoped_acquire gil;
-                auto replaced = hook(inputs, outputs);
+                auto replaced = keep->borrowed()(inputs, outputs);
                 if (replaced.is_none()) {
                     return std::vector<tensorplay::tpx::Tensor>(inputs);
                 }
@@ -1614,19 +1716,21 @@ void init_autograd(py::module_& m) {
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
-                state);
+                gate);
         }, py::arg("hook"))
         .def("register_prehook", [](tensorplay::tpx::Node& self,
                                     py::function hook) {
             // Run before the node, receiving the incoming grad_outputs tuple
             // and optionally returning a replacement of the same length.
-            auto state = std::make_shared<NodeHookState>();
-            self.add_pre_hook([hook, state](std::vector<tensorplay::tpx::Tensor>&& grads) {
-                if (!state->active.load(std::memory_order_acquire)) {
+            auto gate = std::make_shared<NodeHookState>();
+            track_py_hook(*node_hook_state(self), hook);
+            auto keep = std::make_shared<PyHookRef>(hook.ptr());
+            self.add_pre_hook([keep, gate](std::vector<tensorplay::tpx::Tensor>&& grads) {
+                if (!gate->active.load(std::memory_order_acquire)) {
                     return std::move(grads);
                 }
                 py::gil_scoped_acquire gil;
-                auto replaced = hook(grads);
+                auto replaced = keep->borrowed()(grads);
                 if (replaced.is_none()) {
                     return std::move(grads);
                 }
@@ -1634,7 +1738,7 @@ void init_autograd(py::module_& m) {
             });
             return std::make_shared<NodeHookHandle>(
                 std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
-                state);
+                gate);
         }, py::arg("hook"))
         .def_property_readonly("next_functions", [](const tensorplay::tpx::Node& self) {
             std::vector<std::pair<std::shared_ptr<tensorplay::tpx::Node>, int>> result;
@@ -1741,7 +1845,14 @@ void init_autograd(py::module_& m) {
         if (frame) frame->reuse_operation(operation_index);
     }, "operation_index"_a);
 
-    py::class_<PyNode, tensorplay::tpx::Node, std::shared_ptr<PyNode>>(autograd, "PyNode")
+    py::class_<PyNode, tensorplay::tpx::Node, std::shared_ptr<PyNode>>(
+        autograd, "PyNode", py::dynamic_attr(), py::custom_type_setup([](PyHeapTypeObject* heap_type) {
+            // Same traversal contract as the C++ node wrappers: report the
+            // Python callables this node holds once it is the sole owner.
+            PyTypeObject* type = &heap_type->ht_type;
+            type->tp_traverse = node_tp_traverse;
+            type->tp_clear = node_tp_clear;
+        }))
         .def(py::init<py::object>())
         .def("add_next_edge", [](PyNode& self, std::shared_ptr<tensorplay::tpx::Node> next_node, int input_nr) {
             if (next_node) {
@@ -1763,6 +1874,10 @@ void init_autograd(py::module_& m) {
             [](PyNode& self, py::function hook) {
                 py::object ctx = self.ctx();
                 ctx.attr("_hooks").cast<py::list>().append(hook);
+                // The context list owns the callable; report it from the
+                // wrapper's traverse as well so a hook that captured this
+                // grad_fn wrapper stays collectable.
+                track_py_hook(*node_hook_state(self), hook);
                 return std::make_shared<PyNodeHookHandle>(
                     PyNodeHookHandle{ctx, hook, "_hooks"});
             },
@@ -1772,6 +1887,7 @@ void init_autograd(py::module_& m) {
             [](PyNode& self, py::function hook) {
                 py::object ctx = self.ctx();
                 ctx.attr("_prehooks").cast<py::list>().append(hook);
+                track_py_hook(*node_hook_state(self), hook);
                 return std::make_shared<PyNodeHookHandle>(
                     PyNodeHookHandle{ctx, hook, "_prehooks"});
             },

@@ -124,7 +124,10 @@ def register_hook(self, hook):
         self._add_tensor_pre_hook(pre_hook)
     else:
         # A tensor hook on its node runs before the node keeps a retained
-        # gradient, so .grad holds what the hooks hand on.
+        # gradient, so .grad holds what the hooks hand on.  The node also
+        # keeps the closure in its traversable hook slot: the C++ hook list
+        # holds it strongly, which the collector cannot see on its own.
+        self.grad_fn._track_py_hook(pre_hook)
         self.grad_fn._add_tensor_pre_hook(pre_hook)
 
     handle = RemovableHandle(hooks_dict)
@@ -160,9 +163,12 @@ def register_post_accumulate_grad_hook(self, hook):
 
     hooks_dict = OrderedDict()
 
-    def post_hook(_tensor):
+    def post_hook(tensor):
+        # The accumulator hands the tensor it fired for to the hook; the
+        # closure must not capture ``self`` or it would keep the tensor (and
+        # its hook list) alive through the hook itself.
         for h in list(hooks_dict.values()):
-            h(self)
+            h(tensor)
 
     self._add_post_accumulate_grad_hook(post_hook)
 

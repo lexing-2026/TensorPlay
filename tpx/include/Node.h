@@ -169,6 +169,15 @@ public:
     std::unordered_map<uint32_t, PreHookFn>& retains_grad_hooks() { return retains_grad_hooks_; }
     const std::vector<PostHookFn>& post_hooks() const { return post_hooks_; }
 
+    // Python objects behind the hooks, owned by the bindings layer.  Opaque
+    // here: the engine only runs the closures.  The slot exists so the node's
+    // Python wrapper can report those objects to the collector, which is what
+    // makes a hook that captured its own node collectable.
+    const std::shared_ptr<void>& py_hook_state() const { return py_hook_state_; }
+    void set_py_hook_state(std::shared_ptr<void> state) {
+        py_hook_state_ = std::move(state);
+    }
+
     // Debug metadata for anomaly mode, created lazily on first access.
     AnomalyMetadata* anomaly_metadata() {
         if (!anomaly_metadata_) {
@@ -212,6 +221,7 @@ private:
     std::vector<PreHookFn> pre_hooks_;
     std::unordered_map<uint32_t, PreHookFn> retains_grad_hooks_;
     std::vector<PostHookFn> post_hooks_;
+    std::shared_ptr<void> py_hook_state_;
     std::unique_ptr<AnomalyMetadata> anomaly_metadata_ = nullptr;
 };
 
