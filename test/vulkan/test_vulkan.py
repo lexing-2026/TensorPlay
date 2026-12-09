@@ -17619,13 +17619,11 @@ class TestVulkanKthValue(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "out of range for dim"):
             scalar.kthvalue(2, 0)
 
-    def test_a_count_has_no_order_to_walk(self):
-        for values in (np.arange(6, dtype=np.int32).reshape(2, 3),
-                       np.arange(6, dtype=np.int64).reshape(2, 3),
-                       np.array([True, False, True], np.bool_)):
-            with self.subTest(dtype=values.dtype):
-                with self.assertRaisesRegex(RuntimeError, "Float32 and Float16"):
-                    self._device(values).kthvalue(1, 0)
+    def test_a_truth_payload_has_no_order_to_walk(self):
+        values = np.array([True, False, True], np.bool_)
+        with self.assertRaisesRegex(
+                RuntimeError, "Float32, Float16, Int32 and Int64"):
+            self._device(values).kthvalue(1, 0)
 
 
 class TestVulkanGroupNorm(unittest.TestCase):
@@ -24140,3 +24138,53 @@ class TestVulkanScalarReductions(unittest.TestCase):
             self.assertEqual(answers[0].dtype, answers[1].dtype)
             np.testing.assert_array_equal(
                 answers[0].cpu().numpy(), answers[1].cpu().numpy())
+
+
+class TestVulkanIntegerSelection(unittest.TestCase):
+    # A span of whole numbers is ordered by the same walk as a measured one,
+    # so the selected lane and its position answer the same way.
+
+    VALUES = (np.arange(24, dtype=np.int32) % 7).reshape(4, 6)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def test_the_selected_lane_and_its_position_agree(self):
+        for dtype in (np.int32, np.int64):
+            values = self.VALUES.astype(dtype)
+            for dim in (0, 1, -1):
+                for k in (1, 3):
+                    host = self._host(values).kthvalue(k, dim)
+                    device = self._device(values).kthvalue(k, dim)
+                    self.assertEqual(device[0].dtype, host[0].dtype)
+                    np.testing.assert_array_equal(
+                        device[0].cpu().numpy(), host[0].numpy())
+                    np.testing.assert_array_equal(
+                        device[1].cpu().numpy(), host[1].numpy())
+
+    def test_the_central_lane_is_the_same_lane(self):
+        for dtype in (np.int32, np.int64):
+            values = self.VALUES.astype(dtype)
+            host = self._host(values)
+            device = self._device(values)
+            np.testing.assert_array_equal(
+                device.median(1)[0].cpu().numpy(), host.median(1)[0].numpy())
+            np.testing.assert_array_equal(
+                device.median(1)[1].cpu().numpy(), host.median(1)[1].numpy())
+            np.testing.assert_array_equal(
+                device.median().cpu().numpy(), host.median().numpy())
+
+    def test_the_ordered_prefix_is_the_same(self):
+        for dtype in (np.int32, np.int64):
+            values = self.VALUES.astype(dtype)
+            host = self._host(values).topk(3, 1)
+            device = self._device(values).topk(3, 1)
+            np.testing.assert_array_equal(
+                device[0].cpu().numpy(), host[0].numpy())
+            np.testing.assert_array_equal(
+                device[1].cpu().numpy(), host[1].numpy())
