@@ -385,6 +385,12 @@ Tensor dense_payload_of_view(const Tensor& t) {
 // strides feed the gather directly.
 //
 Tensor view_kernel(const Tensor& self, const std::vector<int64_t>& shape) {
+  // The inferred strides describe the layout the caller sees, which only
+  // matches the storage layout once the payload is dense.
+  if (!self.is_contiguous() ||
+      self.unsafeGetTensorImpl()->storage_offset() != 0) {
+    return view_kernel(dense_payload_of_view(self), shape);
+  }
   const std::vector<int64_t> inferred =
       SizesAndStrides::infer_size(shape, self.numel());
   auto stride = SizesAndStrides::compute_view_strides(
@@ -474,6 +480,13 @@ Tensor expand_kernel(
 // is first gathered into a dense copy and the final view applies.
 //
 Tensor reshape_kernel(const Tensor& self, const std::vector<int64_t>& shape) {
+  // A payload that is itself a view is laid out densely first: the stride
+  // merge below reads the layout the caller sees, which only the storage
+  // layout once the payload is dense.
+  if (!self.is_contiguous() ||
+      self.unsafeGetTensorImpl()->storage_offset() != 0) {
+    return reshape_kernel(dense_payload_of_view(self), shape);
+  }
   const std::vector<int64_t> inferred =
       SizesAndStrides::infer_size(shape, self.numel());
   auto stride = SizesAndStrides::compute_view_strides(

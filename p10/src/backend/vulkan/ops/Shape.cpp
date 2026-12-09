@@ -139,14 +139,18 @@ std::vector<int64_t> permuted_sizes(
 Tensor permute_with_dims(const Tensor& self, const ivec4& perm) {
   api::Context* const context = api::context();
 
-  api::vTensor v_input = convert(self);
+  // A view has no payload of its own, so the reorder below reads one laid out
+  // densely first; the walk that gathers it also picks up a broadcast or a
+  // sliced extent, which a stride-renaming alone could not.
+  const Tensor source = dense_payload_of_view(self);
+  api::vTensor v_input = convert(source);
 
   // Permute over a linear payload is a stride-permuted view: output axis
   // k reads input slot perm[base + k], whose logical dim is that slot
   // minus the prepadded base.  Materializing through the strided gather
   // reorders the elements into a dense buffer in one pass.
   if (v_input.storage_type() == api::StorageType::BUFFER) {
-    const int64_t ndim = self.dim();
+    const int64_t ndim = source.dim();
     const int64_t base = 4 - ndim;
     std::vector<int64_t> out_strides;
     out_strides.reserve(static_cast<size_t>(ndim));
@@ -154,18 +158,18 @@ Tensor permute_with_dims(const Tensor& self, const ivec4& perm) {
       const int64_t in_slot =
           perm[static_cast<size_t>(base + static_cast<int64_t>(k))];
       out_strides.push_back(
-          self.stride(static_cast<size_t>(in_slot - base)));
+          source.stride(static_cast<size_t>(in_slot - base)));
     }
-    const int64_t offset = self.unsafeGetTensorImpl()->storage_offset();
+    const int64_t offset = source.unsafeGetTensorImpl()->storage_offset();
     return materialize_view(
-        self, permuted_sizes(self, perm), out_strides, offset);
+        source, permuted_sizes(source, perm), out_strides, offset);
   }
 
   // The reorder below samples and writes texels, so the result keeps the image
   // form even where an unasked allocation would choose words.
   api::vTensor v_output = allocate_output(
-      context, api::StorageType::TEXTURE_3D, permuted_sizes(self, perm),
-      self.dtype());
+      context, api::StorageType::TEXTURE_3D, permuted_sizes(source, perm),
+      source.dtype());
 
   // Prepadded {d0, d1, d2, d3} logical sizes, d0 = batch, d1 = channel.
   auto prepadded = [](const std::vector<int64_t>& sizes) {
@@ -177,9 +181,9 @@ Tensor permute_with_dims(const Tensor& self, const ivec4& perm) {
     return padded;
   };
 
-  const std::vector<int64_t> in_logical = prepadded(shape_vector(self));
+  const std::vector<int64_t> in_logical = prepadded(shape_vector(source));
   const std::vector<int64_t> out_logical =
-      prepadded(permuted_sizes(self, perm));
+      prepadded(permuted_sizes(source, perm));
 
   const struct PermuteBlock final {
     ivec4 in_logical;
@@ -210,7 +214,7 @@ Tensor permute_with_dims(const Tensor& self, const ivec4& perm) {
   api::PipelineBarrier pipeline_barrier{};
 
   context->submit_compute_job(
-      kernel_for("permute", self.dtype()),
+      kernel_for("permute", source.dtype()),
       pipeline_barrier, v_output.extents(),
       adaptive_work_group_size(v_output.extents()), VK_NULL_HANDLE,
       v_output.image(

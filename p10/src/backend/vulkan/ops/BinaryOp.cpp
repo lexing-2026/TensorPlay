@@ -655,8 +655,12 @@ Tensor& binary_op_tensor_inplace(
 
   api::Context* const context = api::context();
 
+  // The walk names one lane per storage position of the destination, so the
+  // incoming side is gathered into its own dense layout first; a view of a
+  // larger payload would otherwise be read at the wrong lanes.
+  const Tensor dense_other = dense_payload_of_view(other);
   api::vTensor v_self = convert(self_arg);
-  api::vTensor v_other = convert(other);
+  api::vTensor v_other = convert(dense_other);
 
   if (v_self.storage_type() == api::StorageType::BUFFER) {
     validate_buffer_elementwise_dtype(v_self, name);
