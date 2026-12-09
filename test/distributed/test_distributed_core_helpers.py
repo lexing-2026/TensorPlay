@@ -7,6 +7,7 @@ one-rank fixture from ``conftest.py``.
 """
 
 import datetime
+import os
 import warnings
 from types import SimpleNamespace
 
@@ -1045,3 +1046,142 @@ def test_a_registered_device_provider_is_created_and_cached(monkeypatch):
 
     assert first == ("provider", pg)
     assert second is pg.device_pg
+
+
+# --- default group and communicator ---------------------------------------
+
+def test_default_group_is_the_world_group(single_rank_group):
+    assert dist._get_default_group() is dist._world_group
+
+
+def test_check_default_pg_requires_initialisation(monkeypatch):
+    world_group = dist._world_group
+    monkeypatch.setattr(dist, "_world_group", None)
+
+    with pytest.raises(RuntimeError, match="has not been initialized"):
+        dist._check_default_pg()
+
+    # Restore before fixture teardown so the group is released normally.
+    monkeypatch.setattr(dist, "_world_group", world_group)
+
+
+def test_allreduce_coalesced_options_extend_the_base_options():
+    options = dist.AllreduceCoalescedOptions()
+
+    assert isinstance(options, dist.AllreduceOptions)
+
+
+def test_cpu_timeout_reads_the_group_timeout():
+    pg = SimpleNamespace(_timeout_s=2)
+
+    assert dist._cpu_timeout_ms(pg) == 2000
+
+
+def test_ensure_comm_provides_the_cpu_group_for_non_nccl_backends(single_rank_group):
+    assert dist._ensure_comm(dist._world_group, 1.0) is None
+
+
+def test_ensure_gloo_comm_builds_and_caches(single_rank_group):
+    pg = dist._world_group
+
+    first = dist._ensure_gloo_comm(pg)
+    second = dist._ensure_gloo_comm(pg)
+
+    assert first is not None
+    assert second is first
+
+
+def test_nccl_autotune_fills_unset_environment_defaults(monkeypatch):
+    monkeypatch.setattr(dist, "_NCCL_AUTOTUNED", False)
+    monkeypatch.delenv("NCCL_MIN_NCHANNELS", raising=False)
+    monkeypatch.delenv("NCCL_MAX_NCHANNELS", raising=False)
+
+    dist._apply_nccl_autotune()
+
+    assert os.environ["NCCL_MIN_NCHANNELS"] == "16"
+    assert os.environ["NCCL_MAX_NCHANNELS"] == "16"
+    assert dist._NCCL_AUTOTUNED is True
+
+
+def test_nccl_autotune_keeps_explicit_environment_values(monkeypatch):
+    monkeypatch.setattr(dist, "_NCCL_AUTOTUNED", False)
+    monkeypatch.setenv("NCCL_MIN_NCHANNELS", "7")
+    monkeypatch.setenv("NCCL_MAX_NCHANNELS", "8")
+
+    dist._apply_nccl_autotune()
+
+    assert os.environ["NCCL_MIN_NCHANNELS"] == "7"
+    assert os.environ["NCCL_MAX_NCHANNELS"] == "8"
+
+
+def test_select_nccl_device_is_a_no_op_without_cuda():
+    # CUDA is not available in this build, so the device probe declines.
+    assert dist._select_nccl_device(SimpleNamespace()) is None
+
+
+# --- collective views ------------------------------------------------------
+
+def test_device_index_of_reads_the_tensor_device():
+    assert dist._device_index_of(tp.ones(2)) == 0
+
+
+def test_contiguous_view_keeps_a_contiguous_tensor():
+    tensor = tp.ones(2, 3)
+
+    buffer, restore = dist._contiguous_view(tensor)
+
+    assert buffer is tensor
+    assert restore is None
+
+
+def test_contiguous_view_copies_a_strided_tensor():
+    tensor = tp.ones(2, 3).transpose(0, 1)
+
+    buffer, restore = dist._contiguous_view(tensor)
+
+    assert not tensor.is_contiguous()
+    assert buffer.tolist() == [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]]
+    assert restore is not None
+    restore()
+
+
+def test_collective_view_keeps_a_real_tensor():
+    tensor = tp.ones(2)
+
+    assert dist._collective_view(tensor) is tensor
+
+
+def test_single_gather_views_split_the_leading_dimension():
+    output = tp.zeros(3)
+    input_tensor = tp.ones(1)
+
+    views = dist._single_gather_views(output, input_tensor, 3)
+
+    assert [tuple(view.shape) for view in views] == [(1,), (1,), (1,)]
+
+
+def test_single_gather_views_of_scalars_are_scalars():
+    output = tp.zeros(3)
+    input_tensor = tp.tensor(1.0)
+
+    views = dist._single_gather_views(output, input_tensor, 3)
+
+    assert [tuple(view.shape) for view in views] == [(), (), ()]
+
+
+def test_single_gather_views_validate_the_output_shape():
+    with pytest.raises(RuntimeError, match="concatenation shape"):
+        dist._single_gather_views(tp.zeros(2), tp.ones(1), 3)
+
+
+# --- object marshalling ----------------------------------------------------
+
+def test_object_coll_device_prefers_the_cpu_for_gloo(single_rank_group):
+    assert dist._get_object_coll_device() == "cpu"
+    assert dist._get_object_coll_device(dist._world_group) == "cpu"
+
+
+def test_object_tensor_round_trip():
+    byte_tensor, local_size = dist._object_to_tensor({"a": [1, 2]}, "cpu")
+
+    assert dist._tensor_to_object(byte_tensor, local_size) == {"a": [1, 2]}
