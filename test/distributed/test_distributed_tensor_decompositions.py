@@ -113,7 +113,7 @@ def test_non_callable_decompositions_are_rejected():
     ("operation", "expected"),
     [
         ("torch.add", "add"),
-        ("aten::sub", "aten::sub"),
+        ("namespace::sub", "namespace::sub"),
         ("my_op_default", "my_op"),
         ("my_op_out", "my_op"),
         ("my_op_functional", "my_op"),
