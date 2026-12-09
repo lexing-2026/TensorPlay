@@ -8,6 +8,7 @@ one-rank fixture from ``conftest.py``.
 
 import datetime
 import warnings
+from types import SimpleNamespace
 
 import pytest
 
@@ -950,3 +951,97 @@ def test_check_p2p_tensor_rejects_sparse_tensors():
 def test_subgroup_enumeration_rejects_an_empty_input():
     with pytest.raises(ValueError, match="cannot be empty"):
         dist.new_subgroups_by_enumeration([])
+
+
+# --- backend names and availability ---------------------------------------
+
+
+def test_backend_availability_flags_are_booleans():
+    assert isinstance(dist.is_nccl_available(), bool)
+    assert isinstance(dist.is_gloo_available(), bool)
+    assert isinstance(dist.is_mpi_available(), bool)
+
+
+def test_builtin_backends_validate_against_the_build():
+    for backend in ("gloo", "nccl", "mpi"):
+        assert dist._validate_backend(backend) == backend
+
+
+def test_an_unknown_backend_is_rejected():
+    with pytest.raises(ValueError, match="Invalid backend"):
+        dist._validate_backend("bogus")
+
+
+def test_a_registered_plugin_backend_is_accepted(monkeypatch):
+    monkeypatch.setitem(dist.Backend._plugins, "CUSTOM", object())
+
+    assert dist._validate_backend("custom") == "custom"
+
+
+def test_the_current_store_requires_initialisation(monkeypatch):
+    monkeypatch.setattr(dist, "_store_ref", [None])
+
+    with pytest.raises(RuntimeError, match="No store available"):
+        dist._current_store()
+
+
+def test_the_current_store_is_returned_once_available(monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(dist, "_store_ref", [sentinel])
+
+    assert dist._current_store() is sentinel
+
+
+# --- device backend plumbing ----------------------------------------------
+
+
+def test_device_backend_factories_must_be_callable():
+    with pytest.raises(TypeError, match="must be callable"):
+        dist.register_device_backend("custom", object())
+
+
+def test_teardown_releases_and_destroys_a_device_backend():
+    events = []
+
+    class Impl:
+        def destroy(self):
+            events.append("destroy")
+
+    pg = SimpleNamespace(device_pg=Impl())
+
+    dist._teardown_device_pg(pg)
+
+    assert pg.device_pg is None
+    assert events == ["destroy"]
+
+
+def test_teardown_without_a_device_backend_is_a_no_op():
+    pg = SimpleNamespace(device_pg=None)
+
+    dist._teardown_device_pg(pg)
+
+    assert pg.device_pg is None
+
+
+def test_the_cpu_provider_rejects_unknown_backends():
+    with pytest.raises(RuntimeError, match="Unknown backend"):
+        dist._cpu_pg(SimpleNamespace(backend="bogus"))
+
+
+def test_a_registered_device_provider_is_created_and_cached(monkeypatch):
+    class Lock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    factory = lambda group: ("provider", group)
+    monkeypatch.setitem(dist._DEVICE_PG_FACTORIES, "custom", factory)
+    pg = SimpleNamespace(backend="custom", device_pg=None, _lock=Lock())
+
+    first = dist._cpu_pg(pg)
+    second = dist._cpu_pg(pg)
+
+    assert first == ("provider", pg)
+    assert second is pg.device_pg
