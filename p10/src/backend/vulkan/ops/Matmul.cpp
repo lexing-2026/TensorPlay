@@ -199,7 +199,7 @@ api::vTensor pack_rhs_height(const Tensor& src) {
 
 // Dense (K x M) holding A^T -> width-packed (M x K) planes for A: texel
 // (j, m) lane l gathers A[m][4j + l] from the source column m, row 4j + l.
-api::vTensor pack_lhs_width_transposed(const Tensor& src) {
+Tensor pack_lhs_width_transposed(const Tensor& src) {
   api::Context* const context = api::context();
 
   const std::vector<int64_t> src_sizes = shape_of(src);
@@ -215,13 +215,12 @@ api::vTensor pack_lhs_width_transposed(const Tensor& src) {
     TP_CHECK(
         src_sizes.size() == 2u,
         "Vulkan products over linear operands transpose a two-axis payload");
-    Tensor swapped = materialize_view(
+    return materialize_view(
         src,
         dst_sizes,
         std::vector<int64_t>{1, src_sizes[1]},
         0,
         api::StorageType::BUFFER);
-    return convert(swapped);
   }
 
   api::vTensor v_dst{
@@ -257,7 +256,18 @@ api::vTensor pack_lhs_width_transposed(const Tensor& src) {
           api::MemoryAccessType::WRITE),
       v_src.image(pack_barrier, api::PipelineStage::COMPUTE),
       params.buffer());
-  return v_dst;
+  return convert(v_dst);
+}
+
+// The transposed operand in the packed form the product reads, kept under the
+// source's storage identity.  The entry owns the payload itself rather than a
+// view: a linear source gathers into a temporary tensor, and a view of that
+// temporary would leave the entry naming memory the gather already released.
+api::vTensor packed_lhs_transposed(const Tensor& src) {
+  return ParamTextureCache::singleton().get_or_create(
+      src, shape_of(src), api::GPUMemoryLayout::TENSOR_WIDTH_PACKED,
+      kTagMmWidthPackedTransposed,
+      [&] { return pack_lhs_width_transposed(src); });
 }
 
 // Dense (N x K) holding B^T -> height-packed (K x N) planes for B: texel
@@ -713,11 +723,7 @@ api::vTensor product_weight_operand(
   }
   if (width_sweep) {
     return weight_is_input_major
-        ? packed_cached(
-              weight, shape_of(weight),
-              api::GPUMemoryLayout::TENSOR_WIDTH_PACKED,
-              kTagMmWidthPackedWeightTransposed,
-              [&] { return pack_lhs_width_transposed(weight); })
+        ? packed_lhs_transposed(weight)
         : packed_cached(
               weight, shape_of(weight),
               api::GPUMemoryLayout::TENSOR_WIDTH_PACKED,
@@ -1598,11 +1604,7 @@ Tensor mm_impl(
   // than relaying it.
   if (v_other.storage_type() == api::StorageType::BUFFER) {
     api::vTensor lhs = lhs_transposed
-        ? packed_cached(
-              lhs_src, shape_of(lhs_src),
-              api::GPUMemoryLayout::TENSOR_WIDTH_PACKED,
-              kTagMmWidthPackedTransposed,
-              [&] { return pack_lhs_width_transposed(lhs_src); })
+        ? packed_lhs_transposed(lhs_src)
         : gemv_operand_lhs(lhs_src);
     return buffer_product(
         lhs,
@@ -1642,11 +1644,7 @@ Tensor mm_impl(
       (v_self.gpu_memory_layout() == api::GPUMemoryLayout::TENSOR_WIDTH_PACKED)
       ? v_self
       : lhs_transposed
-      ? packed_cached(
-            lhs_source, shape_of(lhs_source),
-            api::GPUMemoryLayout::TENSOR_WIDTH_PACKED,
-            kTagMmWidthPackedTransposed,
-            [&] { return pack_lhs_width_transposed(lhs_source); })
+      ? packed_lhs_transposed(lhs_source)
       : packed_cached(
             lhs_source, shape_of(lhs_source),
             api::GPUMemoryLayout::TENSOR_WIDTH_PACKED, kTagMmWidthPacked,
