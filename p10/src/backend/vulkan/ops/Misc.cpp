@@ -596,84 +596,6 @@ Tensor flip_kernel(const Tensor& self, const std::vector<int64_t>& dims) {
   return convert(v_output);
 }
 
-namespace {
-
-Tensor pad2d_impl(
-    const Tensor& self,
-    const std::vector<int64_t>& pad,
-    bool replicate) {
-  validate_elementwise_4d(self, "pad2d");
-  TP_CHECK(
-      self.dim() == 4 || self.dim() == 3,
-      "Vulkan pad2d supports 3d and 4d tensors");
-  TP_CHECK(
-      pad.size() == 4,
-      "Vulkan pad2d expects four paddings (left, right, top, bottom)");
-
-  const int64_t W = self.size(self.dim() - 1);
-  const int64_t H = self.size(self.dim() - 2);
-  TP_CHECK(
-      pad[0] >= 0 && pad[1] >= 0 && pad[0] < W && pad[1] < W && pad[2] >= 0 &&
-          pad[3] >= 0 && pad[2] < H && pad[3] < H,
-      "Vulkan pad2d: padding must be smaller than the corresponding extent");
-
-  api::Context* const context = api::context();
-
-  api::vTensor v_input = convert(self);
-
-  std::vector<int64_t> new_sizes = shape_vector(self);
-  new_sizes[new_sizes.size() - 1] += pad[0] + pad[1];
-  new_sizes[new_sizes.size() - 2] += pad[2] + pad[3];
-
-  api::vTensor v_output{context, new_sizes, self.dtype()};
-
-  const struct Pad2DBlock final {
-    ivec4 in_sizes;
-    ivec4 out_sizes;
-    ivec2 padding;
-    int c_depth;
-    int fill;
-  } block{
-      make_whcn_ivec4(v_input.sizes()),
-      make_whcn_ivec4(v_output.sizes()),
-      ivec2(
-          static_cast<int32_t>(pad[0]),
-          static_cast<int32_t>(pad[2])),
-      c_depth_of(v_input.sizes()),
-      0,
-  };
-
-  api::UniformParamsBuffer params(context, block);
-  api::PipelineBarrier pipeline_barrier{};
-
-  context->submit_compute_job(
-      replicate ? VK_KERNEL(replication_pad2d) : VK_KERNEL(reflection_pad2d),
-      pipeline_barrier, v_output.extents(),
-      adaptive_work_group_size(v_output.extents()), VK_NULL_HANDLE,
-      v_output.image(
-          pipeline_barrier,
-          api::PipelineStage::COMPUTE,
-          api::MemoryAccessType::WRITE),
-      v_input.image(pipeline_barrier, api::PipelineStage::COMPUTE),
-      params.buffer());
-
-  return convert(v_output);
-}
-
-} // namespace
-
-Tensor reflection_pad_nd_kernel(
-    const Tensor& self,
-    const std::vector<int64_t>& pad) {
-  return pad2d_impl(self, pad, /*replicate=*/false);
-}
-
-Tensor replication_pad_nd_kernel(
-    const Tensor& self,
-    const std::vector<int64_t>& pad) {
-  return pad2d_impl(self, pad, /*replicate=*/true);
-}
-
 /*
  * Scalar extraction from a single-element tensor.  The read rides the
  * device-to-host copy path, which stages the payload out in logical order;
@@ -813,8 +735,6 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, MiscKernels) {
   m.impl("lerp_.Scalar", &tensorplay::vulkan::ops::lerp_scalar_inplace_kernel);
   m.impl("lerp_.Tensor", &tensorplay::vulkan::ops::lerp_tensor_inplace_kernel);
   m.impl("flip", &tensorplay::vulkan::ops::flip_kernel);
-  m.impl("reflection_pad_nd", &tensorplay::vulkan::ops::reflection_pad_nd_kernel);
-  m.impl("replication_pad_nd", &tensorplay::vulkan::ops::replication_pad_nd_kernel);
   m.impl("native_dropout", &tensorplay::vulkan::ops::native_dropout_kernel);
   m.impl("addcdiv_", &tensorplay::vulkan::ops::addcdiv__kernel);
   m.impl("addcmul_", &tensorplay::vulkan::ops::addcmul__kernel);

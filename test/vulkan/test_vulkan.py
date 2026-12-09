@@ -21913,5 +21913,113 @@ class TestVulkanQuotientsAndRemainders(unittest.TestCase):
             err_msg="the wrap credited another element")
 
 
+class TestVulkanPad(unittest.TestCase):
+    """Non-constant padding repeats the edges and credits them back.
+
+    Each padded axis names a source position on its own, so the whole map is a
+    product of per-axis maps and the answer can be assembled axis by axis.
+    Cropping with a negative count shares the same map: the interior supplies
+    the positions a crop keeps and the edges supply the ones a pad walks past.
+    The gradient of the walk has to credit a repeated position to the element
+    it repeats, including when one turn of a circular pad names every element
+    twice.
+    """
+
+    def _forward(self, label, operand, pad, mode):
+        device = tensorplay.nn.functional.pad(
+            tensorplay.from_numpy(operand.copy()).to("vulkan"), pad, mode=mode)
+        host = tensorplay.nn.functional.pad(
+            tensorplay.from_numpy(operand.copy()), pad, mode=mode)
+        self.assertEqual(
+            tuple(device.shape), tuple(host.shape),
+            f"{label}: the answer changed shape")
+        device_answer = device.detach().cpu().numpy()
+        host_answer = host.numpy()
+        self.assertEqual(
+            device_answer.dtype, host_answer.dtype,
+            f"{label}: the answer changed width")
+        np.testing.assert_array_equal(
+            device_answer, host_answer,
+            err_msg=f"{label}: the answer swept a different position")
+        return device_answer
+
+    def test_the_edges_repeat_by_the_mode(self):
+        rng = np.random.default_rng(21)
+        cases = (
+            ("one axis", (2, 3, 4), (1, 2, 1, 1, 1, 1)),
+            ("two axes", (2, 3, 4), (2, 3, 1, 2)),
+            ("three axes", (2, 3, 4, 5), (1, 2, 2, 1, 1, 2)),
+            ("trailing axis only", (2, 3, 4, 5), (1, 2)),
+            ("a plain row", (5,), (2, 3)),
+            ("a short turn", (2, 3, 4), (1, 1, 0, 0)),
+        )
+        for mode in ("reflect", "replicate", "circular"):
+            for name, shape, pad in cases:
+                operand = rng.standard_normal(shape).astype(np.float32)
+                with self.subTest(mode=mode, case=name):
+                    self._forward(f"{mode} {name}", operand, pad, mode)
+
+    def test_a_negative_pad_crops_before_it_pads(self):
+        rng = np.random.default_rng(22)
+        operand = rng.standard_normal((2, 3, 5, 6)).astype(np.float32)
+        crops = ((-1, 2, 1, -2), (2, -1, -1, 1), (-1, -1, 0, 0),
+                 (0, -3, 1, 0))
+        for mode in ("reflect", "replicate", "circular"):
+            for pad in crops:
+                with self.subTest(mode=mode, pad=pad):
+                    self._forward(f"{mode} crop {pad}", operand, pad, mode)
+
+    def test_a_full_turn_repeats_every_element(self):
+        rng = np.random.default_rng(23)
+        operand = rng.standard_normal((2, 3, 4, 6)).astype(np.float32)
+        turns = ((6, 0, 0, 0), (0, 6, 0, 0), (6, 6, 4, 0))
+        for pad in turns:
+            with self.subTest(pad=pad):
+                self._forward(f"circular full {pad}", operand, pad, "circular")
+
+    def test_the_gradient_credits_each_repeated_position(self):
+        rng = np.random.default_rng(24)
+        cases = (
+            ("two axes", (2, 3, 4, 5), (1, 2, 2, 1)),
+            ("one axis", (2, 3, 7), (2, 3, 0, 0)),
+            ("cropped", (2, 3, 5, 6), (-1, 2, 1, -2)),
+            ("full turn", (2, 3, 4), (4, 4, 0, 0)),
+        )
+        for mode in ("reflect", "replicate", "circular"):
+            for name, shape, pad in cases:
+                if name == "full turn" and mode != "circular":
+                    continue
+                operand = rng.standard_normal(shape).astype(np.float32)
+                host_operand = tensorplay.from_numpy(
+                    operand.copy()).requires_grad_(True)
+                device_operand = tensorplay.from_numpy(
+                    operand.copy()).to("vulkan").requires_grad_(True)
+                host_answer = tensorplay.nn.functional.pad(
+                    host_operand, pad, mode=mode)
+                device_answer = tensorplay.nn.functional.pad(
+                    device_operand, pad, mode=mode)
+                incoming = rng.standard_normal(
+                    tuple(host_answer.shape)).astype(np.float32)
+                host_answer.backward(tensorplay.from_numpy(incoming.copy()))
+                device_answer.backward(
+                    tensorplay.from_numpy(incoming.copy()).to("vulkan"))
+                with self.subTest(mode=mode, case=name):
+                    np.testing.assert_allclose(
+                        device_operand.grad.cpu().numpy(),
+                        host_operand.grad.numpy(), rtol=1e-5, atol=1e-5,
+                        err_msg=f"{mode} {name}: the gradient credits the "
+                                "wrong element")
+
+    def test_the_half_and_word_payloads_agree(self):
+        rng = np.random.default_rng(25)
+        words = (np.arange(120) % 9 - 4).astype(np.int32).reshape(2, 3, 4, 5)
+        for mode in ("reflect", "replicate", "circular"):
+            with self.subTest(dtype="int32", mode=mode):
+                self._forward(f"{mode} int32", words, (1, 2, 2, 1), mode)
+            halves = rng.standard_normal((2, 3, 4, 5)).astype(np.float16)
+            with self.subTest(dtype="float16", mode=mode):
+                self._forward(f"{mode} float16", halves, (1, 2, 2, 1), mode)
+
+
 if __name__ == "__main__":
     unittest.main()

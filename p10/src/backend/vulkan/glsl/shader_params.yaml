@@ -1857,14 +1857,36 @@ cat_buffer_to_buffer_half:
   parameter_names_with_default_values: {}
   shader_variants:
   - NAME: cat_buffer_to_buffer_half
-pad2d:
+pad_nd_gather:
   parameter_names_with_default_values:
-    REPLICATE: false
+    PAD_MODE: 0
+    DTYPE: float
   shader_variants:
-  - NAME: reflection_pad2d
-    REPLICATE: false
-  - NAME: replication_pad2d
-    REPLICATE: true
+  - NAME: pad_nd_gather_reflect
+    PAD_MODE: 0
+  - NAME: pad_nd_gather_reflect_i32
+    PAD_MODE: 0
+    DTYPE: int
+  - NAME: pad_nd_gather_replicate
+    PAD_MODE: 1
+  - NAME: pad_nd_gather_replicate_i32
+    PAD_MODE: 1
+    DTYPE: int
+  - NAME: pad_nd_gather_circular
+    PAD_MODE: 2
+  - NAME: pad_nd_gather_circular_i32
+    PAD_MODE: 2
+    DTYPE: int
+pad_nd_fold:
+  parameter_names_with_default_values:
+    PAD_MODE: 0
+  shader_variants:
+  - NAME: pad_nd_fold_reflect
+    PAD_MODE: 0
+  - NAME: pad_nd_fold_replicate
+    PAD_MODE: 1
+  - NAME: pad_nd_fold_circular
+    PAD_MODE: 2
 permute:
   parameter_names_with_default_values: {}
   shader_variants:
