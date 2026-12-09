@@ -742,3 +742,40 @@ def test_distribute_module_is_one_shot():
 
     with pytest.raises(RuntimeError, match="only be called once"):
         distribute_module(module, cpu_mesh())
+
+
+def test_distribute_module_loses_parameter_gradient_flags():
+    class ModelWithFrozenParam(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.frozen = tp.nn.Parameter(tp.ones(4, 4), requires_grad=False)
+            self.trainable = tp.nn.Parameter(tp.ones(4, 4), requires_grad=True)
+
+        def forward(self, value):
+            return value + self.frozen + self.trainable
+
+    module = distribute_module(ModelWithFrozenParam(), cpu_mesh())
+
+    # Replication rebuilds parameters from detached data, so the original
+    # gradient flags are not carried over.
+    assert module.frozen.requires_grad is False
+    assert module.trainable.requires_grad is False
+
+
+def test_distributed_tensor_casting_moves_the_local_payload():
+    distributed = distribute_tensor(tp.ones(4), cpu_mesh(), [Replicate()])
+
+    result = distributed.to(tp.bfloat16)
+
+    assert result.dtype == tp.bfloat16
+    assert result.to_local().dtype == tp.bfloat16
+
+
+def test_module_casting_does_not_cast_distributed_parameters():
+    module = distribute_module(_ModuleWithBuffer(), cpu_mesh())
+
+    module = module.to(tp.bfloat16)
+
+    # The generic module cast skips distributed values in this implementation.
+    assert module.linear.weight.dtype == tp.float32
+    assert module.linear.weight.to_local().dtype == tp.float32
