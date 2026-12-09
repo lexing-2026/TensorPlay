@@ -159,6 +159,7 @@ set(P10_SOURCES
     src/backend/composite/Histogram.cpp
     src/backend/composite/Mode.cpp
     src/backend/composite/PadNdComposite.cpp
+    src/backend/composite/Pooling1d.cpp
     src/backend/composite/ConvSlowComposite.cpp
     src/backend/composite/LossNLL.cpp
     src/backend/composite/ExtraLoss.cpp

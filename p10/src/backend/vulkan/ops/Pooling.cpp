@@ -13,6 +13,15 @@ namespace ops {
 
 namespace {
 
+// A pooling walk samples texels, so an operand whose payload the allocator
+// kept in words -- a small plane that reached the pass through a view or a
+// reshape -- is drawn as an image first.  An operand already resident as an
+// image comes back unchanged.  The staged payload is returned by value so the
+// caller keeps its storage alive until the job is recorded.
+Tensor image_operand(api::Context* const context, const Tensor& input) {
+  return to_image_storage(context, input);
+}
+
 void validate_pool_input(const Tensor& input) {
   TP_CHECK(
       input.dtype() == DType::Float32,
@@ -68,7 +77,8 @@ Tensor pool2d_impl(
 
   api::Context* const context = api::context();
 
-  api::vTensor v_input = convert(input_arg);
+  const Tensor input_image = image_operand(context, input_arg);
+  api::vTensor v_input = convert(input_image);
 
   const int64_t N = input_arg.size(0);
   const int64_t C = input_arg.size(1);
@@ -76,11 +86,11 @@ Tensor pool2d_impl(
   const int64_t W = input_arg.size(3);
 
   const int64_t OH = pool_output_extent(
-      H, kernel_size[1], resolved_padding[1], resolved_stride[1],
-      resolved_dilation[1], ceil_mode);
-  const int64_t OW = pool_output_extent(
-      W, kernel_size[0], resolved_padding[0], resolved_stride[0],
+      H, kernel_size[0], resolved_padding[0], resolved_stride[0],
       resolved_dilation[0], ceil_mode);
+  const int64_t OW = pool_output_extent(
+      W, kernel_size[1], resolved_padding[1], resolved_stride[1],
+      resolved_dilation[1], ceil_mode);
 
   TP_CHECK(OH > 0 && OW > 0, "Vulkan pooling: computed output size is empty");
 
@@ -108,17 +118,17 @@ Tensor pool2d_impl(
       make_whcn_ivec4(v_input.sizes()),
       make_whcn_ivec4(v_output.sizes()),
       ivec2(
-          static_cast<int32_t>(kernel_size[0]),
-          static_cast<int32_t>(kernel_size[1])),
+          static_cast<int32_t>(kernel_size[1]),
+          static_cast<int32_t>(kernel_size[0])),
       ivec2(
-          static_cast<int32_t>(resolved_stride[0]),
-          static_cast<int32_t>(resolved_stride[1])),
+          static_cast<int32_t>(resolved_stride[1]),
+          static_cast<int32_t>(resolved_stride[0])),
       ivec2(
-          static_cast<int32_t>(resolved_padding[0]),
-          static_cast<int32_t>(resolved_padding[1])),
+          static_cast<int32_t>(resolved_padding[1]),
+          static_cast<int32_t>(resolved_padding[0])),
       ivec2(
-          static_cast<int32_t>(resolved_dilation[0]),
-          static_cast<int32_t>(resolved_dilation[1])),
+          static_cast<int32_t>(resolved_dilation[1]),
+          static_cast<int32_t>(resolved_dilation[0])),
       c_depth_of(v_input.sizes()),
       1,
       0.0f,
@@ -175,7 +185,8 @@ Tensor avg_pool2d_kernel(
 
   api::Context* const context = api::context();
 
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
 
   const int64_t N = input.size(0);
   const int64_t C = input.size(1);
@@ -183,10 +194,10 @@ Tensor avg_pool2d_kernel(
   const int64_t W = input.size(3);
 
   const int64_t OH = pool_output_extent(
-      H, kernel_size[1], resolved_padding[1], resolved_stride[1], 1,
+      H, kernel_size[0], resolved_padding[0], resolved_stride[0], 1,
       ceil_mode);
   const int64_t OW = pool_output_extent(
-      W, kernel_size[0], resolved_padding[0], resolved_stride[0], 1,
+      W, kernel_size[1], resolved_padding[1], resolved_stride[1], 1,
       ceil_mode);
 
   TP_CHECK(OH > 0 && OW > 0, "Vulkan pooling: computed output size is empty");
@@ -215,14 +226,14 @@ Tensor avg_pool2d_kernel(
       make_whcn_ivec4(v_input.sizes()),
       make_whcn_ivec4(v_output.sizes()),
       ivec2(
-          static_cast<int32_t>(kernel_size[0]),
-          static_cast<int32_t>(kernel_size[1])),
+          static_cast<int32_t>(kernel_size[1]),
+          static_cast<int32_t>(kernel_size[0])),
       ivec2(
-          static_cast<int32_t>(resolved_stride[0]),
-          static_cast<int32_t>(resolved_stride[1])),
+          static_cast<int32_t>(resolved_stride[1]),
+          static_cast<int32_t>(resolved_stride[0])),
       ivec2(
-          static_cast<int32_t>(resolved_padding[0]),
-          static_cast<int32_t>(resolved_padding[1])),
+          static_cast<int32_t>(resolved_padding[1]),
+          static_cast<int32_t>(resolved_padding[0])),
       // The average window has no spaced-out taps.
       ivec2(1, 1),
       c_depth_of(v_input.sizes()),
@@ -271,7 +282,7 @@ Tensor max_pool2d_backward_kernel(
   const std::vector<int64_t> resolved_dilation =
       expand_axis_pair(dilation, "max_pool2d_backward dilation");
   TP_CHECK(
-      resolved_dilation[0] == 1 && resolved_dilation[1] == 1,
+      resolved_dilation[1] == 1 && resolved_dilation[0] == 1,
       "Vulkan max_pool2d_backward does not support dilation yet");
   validate_pool_input(input);
   TP_CHECK(
@@ -295,7 +306,8 @@ Tensor max_pool2d_backward_kernel(
   // words (a matrix product feeding a reshape), so it crosses into an image
   // first and stays named until the job is recorded.
   const Tensor grad_image = to_image_storage(context, grad_output);
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
   api::vTensor v_grad = convert(grad_image);
 
   api::vTensor v_output{
@@ -321,14 +333,14 @@ Tensor max_pool2d_backward_kernel(
       make_whcn_ivec4(v_input.sizes()),
       make_whcn_ivec4(v_grad.sizes()),
       ivec2(
-          static_cast<int32_t>(kernel_size[0]),
-          static_cast<int32_t>(kernel_size[1])),
+          static_cast<int32_t>(kernel_size[1]),
+          static_cast<int32_t>(kernel_size[0])),
       ivec2(
-          static_cast<int32_t>(resolved_stride[0]),
-          static_cast<int32_t>(resolved_stride[1])),
+          static_cast<int32_t>(resolved_stride[1]),
+          static_cast<int32_t>(resolved_stride[0])),
       ivec2(
-          static_cast<int32_t>(resolved_padding[0]),
-          static_cast<int32_t>(resolved_padding[1])),
+          static_cast<int32_t>(resolved_padding[1]),
+          static_cast<int32_t>(resolved_padding[0])),
       c_depth_of(v_input.sizes())};
 
   api::UniformParamsBuffer params(context, block);
@@ -383,7 +395,8 @@ Tensor avg_pool2d_backward_kernel(
   // words (a matrix product feeding a reshape), so it crosses into an image
   // first and stays named until the job is recorded.
   const Tensor grad_image = to_image_storage(context, grad_output);
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
   api::vTensor v_grad = convert(grad_image);
 
   api::vTensor v_output{
@@ -411,14 +424,14 @@ Tensor avg_pool2d_backward_kernel(
       make_whcn_ivec4(v_input.sizes()),
       make_whcn_ivec4(v_grad.sizes()),
       ivec2(
-          static_cast<int32_t>(kernel_size[0]),
-          static_cast<int32_t>(kernel_size[1])),
+          static_cast<int32_t>(kernel_size[1]),
+          static_cast<int32_t>(kernel_size[0])),
       ivec2(
-          static_cast<int32_t>(resolved_stride[0]),
-          static_cast<int32_t>(resolved_stride[1])),
+          static_cast<int32_t>(resolved_stride[1]),
+          static_cast<int32_t>(resolved_stride[0])),
       ivec2(
-          static_cast<int32_t>(resolved_padding[0]),
-          static_cast<int32_t>(resolved_padding[1])),
+          static_cast<int32_t>(resolved_padding[1]),
+          static_cast<int32_t>(resolved_padding[0])),
       c_depth_of(v_input.sizes()),
       count_include_pad ? 1 : 0,
       divisor_override.has_value()
@@ -455,7 +468,8 @@ Tensor adaptive_avg_pool2d_kernel(
 
   api::Context* const context = api::context();
 
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
 
   api::vTensor v_output{
       context,
@@ -522,7 +536,8 @@ Tensor adaptive_avg_pool2d_backward_kernel(
   // reserved as one.
   const Tensor grad_image = to_image_storage(context, grad_output);
   api::vTensor v_grad = convert(grad_image);
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
 
   api::vTensor v_output = allocate_output(
       context, api::StorageType::TEXTURE_3D, v_input.sizes(),
@@ -589,7 +604,8 @@ std::tuple<Tensor, Tensor> adaptive_max_pool2d_with_indices_kernel(
       input.size(0), input.size(1), output_size[0], output_size[1]};
 
   api::Context* const context = api::context();
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
   api::vTensor v_output = allocate_output(
       context, api::StorageType::TEXTURE_3D, out_sizes, input.dtype());
   TP_CHECK(
@@ -674,11 +690,11 @@ std::tuple<Tensor, Tensor> max_pool2d_with_indices_kernel(
       : expand_axis_pair(dilation_arg, "max_pool2d_with_indices dilation");
 
   const int64_t OH = pool_output_extent(
-      input.size(2), kernel_size[1], resolved_padding[1],
-      resolved_stride[1], resolved_dilation[1], ceil_mode);
-  const int64_t OW = pool_output_extent(
-      input.size(3), kernel_size[0], resolved_padding[0],
+      input.size(2), kernel_size[0], resolved_padding[0],
       resolved_stride[0], resolved_dilation[0], ceil_mode);
+  const int64_t OW = pool_output_extent(
+      input.size(3), kernel_size[1], resolved_padding[1],
+      resolved_stride[1], resolved_dilation[1], ceil_mode);
   TP_CHECK(
       OH > 0 && OW > 0,
       "Vulkan max_pool2d_with_indices: computed output size is empty");
@@ -686,7 +702,8 @@ std::tuple<Tensor, Tensor> max_pool2d_with_indices_kernel(
   const std::vector<int64_t> out_sizes{
       input.size(0), input.size(1), OH, OW};
   api::Context* const context = api::context();
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
   api::vTensor v_output = allocate_output(
       context, api::StorageType::TEXTURE_3D, out_sizes, input.dtype());
   TP_CHECK(
@@ -708,17 +725,17 @@ std::tuple<Tensor, Tensor> max_pool2d_with_indices_kernel(
       make_whcn_ivec4(v_input.sizes()),
       make_whcn_ivec4(v_output.sizes()),
       ivec2(
-          static_cast<int32_t>(kernel_size[0]),
-          static_cast<int32_t>(kernel_size[1])),
+          static_cast<int32_t>(kernel_size[1]),
+          static_cast<int32_t>(kernel_size[0])),
       ivec2(
-          static_cast<int32_t>(resolved_stride[0]),
-          static_cast<int32_t>(resolved_stride[1])),
+          static_cast<int32_t>(resolved_stride[1]),
+          static_cast<int32_t>(resolved_stride[0])),
       ivec2(
-          static_cast<int32_t>(resolved_padding[0]),
-          static_cast<int32_t>(resolved_padding[1])),
+          static_cast<int32_t>(resolved_padding[1]),
+          static_cast<int32_t>(resolved_padding[0])),
       ivec2(
-          static_cast<int32_t>(resolved_dilation[0]),
-          static_cast<int32_t>(resolved_dilation[1])),
+          static_cast<int32_t>(resolved_dilation[1]),
+          static_cast<int32_t>(resolved_dilation[0])),
       c_depth_of(v_input.sizes()),
       0,
   };
@@ -826,7 +843,8 @@ std::tuple<Tensor, Tensor> fractional_max_pool2d_kernel(
   TP_CHECK(
       v_samples.storage_type() == api::StorageType::BUFFER,
       "Vulkan fractional_max_pool2d: the samples must reach a linear payload");
-  api::vTensor v_input = convert(input);
+  const Tensor input_image = image_operand(context, input);
+  api::vTensor v_input = convert(input_image);
   api::vTensor v_output = allocate_output(
       context, api::StorageType::TEXTURE_3D, out_sizes, input.dtype());
   TP_CHECK(

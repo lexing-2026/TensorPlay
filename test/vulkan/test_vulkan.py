@@ -20223,6 +20223,48 @@ class TestVulkanSpatialParameterForms(unittest.TestCase):
             err_msg="adaptive_avg_pool2d transposed a non-square output")
 
 
+    def test_a_non_square_window_keeps_its_axes(self):
+        # The pair names height then width: a window that is taller than it
+        # is wide must not be rotated by the backend.
+        rng = np.random.default_rng(6)
+        image = rng.random((2, 2, 7, 9)).astype(np.float32)
+        grad = rng.standard_normal((2, 2, 3, 5)).astype(np.float32)
+        for name, call in (
+                ("max_pool2d",
+                 lambda x: tensorplay.nn.functional.max_pool2d(
+                     x, (2, 3), stride=(2, 1), padding=(0, 1))),
+                ("avg_pool2d",
+                 lambda x: tensorplay.nn.functional.avg_pool2d(
+                     x, (2, 3), stride=(2, 1), padding=(0, 1))),
+                ("max_pool2d_with_indices",
+                 lambda x: tensorplay.nn.functional.max_pool2d_with_indices(
+                     x, (2, 3), stride=(2, 1), padding=(0, 1))[0])):
+            with self.subTest(op=name):
+                host = call(tensorplay.from_numpy(image.copy()))
+                device = call(
+                    tensorplay.from_numpy(image.copy()).to("vulkan"))
+                self.assertEqual(tuple(device.shape), tuple(host.shape))
+                np.testing.assert_allclose(
+                    device.cpu().numpy(), host.cpu().numpy(),
+                    rtol=1e-6, atol=1e-7,
+                    err_msg=f"{name} rotated a non-square window")
+
+        # The gradient has to read the same orientation back.
+        host_input = tensorplay.from_numpy(image.copy()).requires_grad_(True)
+        tensorplay.nn.functional.max_pool2d(
+            host_input, (2, 3), stride=(2, 1), padding=(0, 1)).backward(
+                tensorplay.from_numpy(grad.copy()))
+        device_input = tensorplay.from_numpy(image.copy()).to(
+            "vulkan").requires_grad_(True)
+        tensorplay.nn.functional.max_pool2d(
+            device_input, (2, 3), stride=(2, 1), padding=(0, 1)).backward(
+                tensorplay.from_numpy(grad.copy()).to("vulkan"))
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="a non-square window's gradient was rotated")
+
+
 class TestVulkanQuantizedTensorQuery(unittest.TestCase):
     """Whether a payload carries a quantizer is answerable on this backend.
 
@@ -20937,6 +20979,84 @@ class TestVulkanMaxPoolingWithIndices(unittest.TestCase):
                     device.cpu().numpy(), host.cpu().numpy(),
                     rtol=1e-6, atol=1e-7,
                     err_msg="a window past the tensor was not dropped")
+
+
+class TestVulkanMaxPooling1d(unittest.TestCase):
+    """A one-lane signal pools as a one-row image.
+
+    The window, stride, padding and dilation act on the signal's own axis, and
+    the recorded position is the flat offset along that axis - the image is
+    one lane wide, so the image offset is the signal offset.  Both the value
+    answer and the position answer must match the host, and the gradient flows
+    back through the same lift.
+    """
+
+    def _pair(self, payload, **kwargs):
+        host = tensorplay.nn.functional.max_pool1d_with_indices(
+            tensorplay.from_numpy(payload.copy()), **kwargs)
+        device = tensorplay.nn.functional.max_pool1d_with_indices(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"), **kwargs)
+        self.assertEqual(tuple(device[0].shape), tuple(host[0].shape))
+        self.assertEqual(tuple(device[1].shape), tuple(host[1].shape))
+        np.testing.assert_allclose(
+            device[0].cpu().numpy(), host[0].cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="a one-dimensional window took a different value")
+        np.testing.assert_array_equal(
+            device[1].cpu().numpy(), host[1].cpu().numpy(),
+            err_msg="a one-dimensional window named a different position")
+
+    def test_values_and_positions_follow_the_host(self):
+        rng = np.random.default_rng(101)
+        for shape, kwargs in (
+                ((2, 3, 10), {"kernel_size": 2}),
+                ((2, 3, 11), {"kernel_size": 3, "stride": 2,
+                              "padding": 1}),
+                ((2, 3, 10), {"kernel_size": 3, "stride": 1,
+                              "padding": 1, "dilation": 2}),
+                ((2, 3, 9), {"kernel_size": 2, "stride": 2,
+                             "ceil_mode": True})):
+            payload = rng.standard_normal(shape).astype(np.float32)
+            with self.subTest(shape=shape, **kwargs):
+                self._pair(payload, **kwargs)
+
+    def test_a_two_axis_operand_is_one_signal(self):
+        rng = np.random.default_rng(102)
+        self._pair(
+            rng.standard_normal((3, 10)).astype(np.float32),
+            kernel_size=2, stride=2)
+
+    def test_the_backward_reaches_every_winner(self):
+        rng = np.random.default_rng(103)
+        payload = rng.standard_normal((2, 3, 12)).astype(np.float32)
+        grad = rng.standard_normal((2, 3, 4)).astype(np.float32)
+
+        host_input = tensorplay.from_numpy(payload.copy()).requires_grad_(
+            True)
+        tensorplay.nn.functional.max_pool1d(
+            host_input, 3, stride=3).backward(
+                tensorplay.from_numpy(grad.copy()))
+        device_input = tensorplay.from_numpy(payload.copy()).to(
+            "vulkan").requires_grad_(True)
+        tensorplay.nn.functional.max_pool1d(
+            device_input, 3, stride=3).backward(
+                tensorplay.from_numpy(grad.copy()).to("vulkan"))
+
+        np.testing.assert_allclose(
+            device_input.grad.cpu().numpy(), host_input.grad.cpu().numpy(),
+            rtol=1e-6, atol=1e-7,
+            err_msg="the backward pass missed a winning position")
+
+    def test_the_module_answers_the_same_shape(self):
+        rng = np.random.default_rng(104)
+        payload = rng.standard_normal((2, 3, 7)).astype(np.float32)
+        host = tensorplay.nn.MaxPool1d(2, 2)(
+            tensorplay.from_numpy(payload.copy()))
+        device = tensorplay.nn.MaxPool1d(2, 2)(
+            tensorplay.from_numpy(payload.copy()).to("vulkan"))
+        self.assertEqual(tuple(device.shape), tuple(host.shape))
+        np.testing.assert_allclose(
+            device.cpu().numpy(), host.cpu().numpy(), rtol=1e-6, atol=1e-7)
 
 
 class TestVulkanFractionalMaxPooling(unittest.TestCase):
