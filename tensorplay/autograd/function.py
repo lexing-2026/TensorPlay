@@ -229,8 +229,9 @@ class _Context:
 
     def register_prehook(self, hook):
         """
-        ``(grad_outputs,)`` before :meth:`Function.backward` runs; may
-        return replacement for ``grad_outputs``."""
+        ``hook(grad_outputs)`` before :meth:`Function.backward` runs, where
+        ``grad_outputs`` is the tuple of incoming gradients; may return a
+        replacement tuple of the same length."""
         self._prehooks.append(hook)
 
     def _backward_entry(self, *grads):
@@ -252,9 +253,9 @@ class _Context:
         if len(grads) < n_out:
             grads = grads + (None,) * (n_out - len(grads))
         for ph in self._prehooks:
-            replaced = ph((grads,))
+            replaced = ph(grads)
             if replaced is not None:
-                grads = tuple(replaced[0])
+                grads = tuple(replaced)
         engine_materializes = getattr(self, "_engine_materializes", False)
         if self.materialize_grads and not engine_materializes \
                 and any(g is None for g in grads):

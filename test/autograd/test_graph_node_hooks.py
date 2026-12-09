@@ -67,15 +67,21 @@ def test_pre_hooks_run_in_registration_order():
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_a_post_hook_sees_one_gradient_per_input_edge(device):
+def test_a_post_hook_sees_the_gradients_it_hands_on(device):
+    # First argument: one gradient per input edge.  Second: the incoming
+    # gradients the node consumed (one per output).  Returning the first
+    # keeps them, which is the shape a replacing hook must return.
     x = tp.randn(3, device=device, requires_grad=True)
     y = tp.randn(3, device=device, requires_grad=True)
     combined = tp.cat([x, y], 0)
-    counts = []
+    seen = []
     combined.grad_fn.add_post_hook(
-        lambda inputs, grads: (counts.append(len(grads)), grads)[1])
+        lambda inputs, grads: (seen.append((len(inputs), len(grads))),
+                               inputs)[1])
     combined.sum().backward()
-    assert counts == [2]
+    assert seen == [(2, 1)]
+    assert x.grad.tolist() == [1.0] * 3
+    assert y.grad.tolist() == [1.0] * 3
 
 
 def test_a_post_hook_can_replace_the_gradients_it_hands_on():
@@ -83,7 +89,7 @@ def test_a_post_hook_can_replace_the_gradients_it_hands_on():
     y = tp.randn(3, requires_grad=True)
     combined = tp.cat([x, y], 0)
     combined.grad_fn.add_post_hook(
-        lambda inputs, grads: [grad * 5 for grad in grads])
+        lambda inputs, grads: [grad * 5 for grad in inputs])
     combined.sum().backward()
     assert x.grad.tolist() == [5.0, 5.0, 5.0]
     assert y.grad.tolist() == [5.0, 5.0, 5.0]
@@ -94,9 +100,9 @@ def test_post_hooks_run_in_registration_order():
     mid = x * 2
     order = []
     mid.grad_fn.add_post_hook(
-        lambda inputs, grads: (order.append("first"), grads)[1])
+        lambda inputs, grads: (order.append("first"), inputs)[1])
     mid.grad_fn.add_post_hook(
-        lambda inputs, grads: (order.append("second"), grads)[1])
+        lambda inputs, grads: (order.append("second"), inputs)[1])
     mid.sum().backward()
     assert order == ["first", "second"]
 
@@ -108,8 +114,8 @@ def test_a_pre_hook_runs_before_the_node_and_a_post_hook_after():
     mid.grad_fn.add_pre_hook(
         lambda grads: (seen.append(("pre", grads[0].tolist())), grads)[1])
     mid.grad_fn.add_post_hook(
-        lambda inputs, grads: (seen.append(("post", grads[0].tolist())),
-                               grads)[1])
+        lambda inputs, grads: (seen.append(("post", inputs[0].tolist())),
+                               inputs)[1])
     mid.sum().backward()
     assert seen == [("pre", [1.0, 1.0]), ("post", [3.0, 3.0])]
 
@@ -149,7 +155,7 @@ def test_node_hooks_run_with_grad_mode_off(device):
     mid.grad_fn.add_pre_hook(
         lambda grads: (seen.append(tp.is_grad_enabled()), grads)[1])
     mid.grad_fn.add_post_hook(
-        lambda inputs, grads: (seen.append(tp.is_grad_enabled()), grads)[1])
+        lambda inputs, grads: (seen.append(tp.is_grad_enabled()), inputs)[1])
     mid.sum().backward()
     assert seen == [False, False]
 
@@ -160,7 +166,7 @@ def test_node_hooks_fire_once_for_each_pass():
     counts = []
     mid.grad_fn.add_pre_hook(lambda grads: (counts.append(1), grads)[1])
     mid.grad_fn.add_post_hook(
-        lambda inputs, grads: (counts.append(1), grads)[1])
+        lambda inputs, grads: (counts.append(1), inputs)[1])
     mid.sum().backward(retain_graph=True)
     mid.sum().backward(retain_graph=True)
     assert counts == [1, 1, 1, 1]
@@ -263,8 +269,8 @@ def test_a_custom_function_node_runs_pre_and_post_hooks(device):
         return grads
 
     def post(inputs, grads):
-        seen.append(("post", len(grads)))
-        return grads
+        seen.append(("post", len(inputs)))
+        return inputs
 
     result.grad_fn.add_pre_hook(pre)
     result.grad_fn.add_post_hook(post)
@@ -308,7 +314,7 @@ def test_hooks_see_tensors_on_the_device_of_the_tensor(device):
 def test_a_post_hook_that_returns_the_gradients_unchanged_keeps_them():
     x = tp.ones(3, requires_grad=True)
     mid = x * 2
-    mid.grad_fn.add_post_hook(lambda inputs, grads: grads)
+    mid.grad_fn.add_post_hook(lambda inputs, grads: inputs)
     mid.sum().backward()
     assert x.grad.tolist() == [2.0, 2.0, 2.0]
 
@@ -330,7 +336,7 @@ def test_hooks_run_after_a_partial_backward_request():
     combined = tp.cat([x, y], 0)
     seen = []
     combined.grad_fn.add_post_hook(
-        lambda inputs, grads: (seen.append(len(grads)), grads)[1])
+        lambda inputs, grads: (seen.append(len(inputs)), inputs)[1])
     (grad_x,) = tp.autograd.grad(combined.sum(), x)
     assert seen == [2]
     assert grad_x.tolist() == [1.0, 1.0, 1.0]

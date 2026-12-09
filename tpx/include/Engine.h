@@ -128,6 +128,10 @@ private:
 public:
     static Engine& get_default_engine();
     static bool current_graph_task_keep_graph();
+    // Id of the pass running on this thread, or -1 outside a pass.
+    static int64_t current_graph_task_id();
+    // Whether the pass running on this thread will evaluate `fn`.
+    static bool will_engine_execute(const Node* fn);
 
     ~Engine();
 

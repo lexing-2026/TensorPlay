@@ -69,9 +69,9 @@ class TestEngineParallel(unittest.TestCase):
             seen["pre"] = len(grads)
             return [g * 10.0 for g in grads]
 
-        def post_hook(_inputs, outputs):
-            seen["post"] = len(outputs)
-            return [o + 1.0 for o in outputs]
+        def post_hook(inputs, grads):
+            seen["post"] = len(inputs)
+            return [i + 1.0 for i in inputs]
 
         node = y.grad_fn
         node.add_pre_hook(pre_hook)

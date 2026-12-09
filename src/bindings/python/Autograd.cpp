@@ -12,6 +12,7 @@
 #include "CUDARuntime.h"
 #endif
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -1500,6 +1501,45 @@ public:
     py::object ctx() const { return resolve_ctx(); }
 };
 
+// One live node hook: the flag lets a handle deactivate it while the closure
+// itself stays parked on the node, since the engine may be iterating that
+// hook list when the handle is dropped.
+struct NodeHookState {
+    std::atomic<bool> active{true};
+};
+
+struct NodeHookHandle {
+    std::weak_ptr<tensorplay::tpx::Node> node;
+    std::shared_ptr<NodeHookState> state;
+
+    void remove() {
+        state->active.store(false, std::memory_order_release);
+        node.reset();
+    }
+};
+
+// Handle for hooks a Python node keeps on its context: removing drops the
+// callable from the context's list, so the node never calls it again.
+struct PyNodeHookHandle {
+    py::object ctx;
+    py::object hook;
+    std::string list_name;
+
+    void remove() {
+        if (!ctx) return;
+        py::list hooks = ctx.attr(list_name.c_str()).cast<py::list>();
+        for (py::ssize_t i = 0; i < static_cast<py::ssize_t>(hooks.size()); ++i) {
+            py::object item = hooks[i];
+            if (item.is(hook)) {
+                hooks.attr("pop")(i);
+                break;
+            }
+        }
+        hook = py::none();
+        ctx = py::none();
+    }
+};
+
 void init_autograd(py::module_& m) {
     init_apply_attr_names();
     py::class_<tensorplay::tpx::Node, std::shared_ptr<tensorplay::tpx::Node>>(m, "Node")
@@ -1512,12 +1552,19 @@ void init_autograd(py::module_& m) {
         .def("add_pre_hook", [](tensorplay::tpx::Node& self,
                                 std::function<std::vector<tensorplay::tpx::Tensor>(
                                     std::vector<tensorplay::tpx::Tensor>)> hook) {
+            auto state = std::make_shared<NodeHookState>();
             // Hooks may fire on engine worker threads; manage the GIL here so
             // the C++ hook invocation is always Python-safe.
-            self.add_pre_hook([hook](std::vector<tensorplay::tpx::Tensor>&& grads) {
+            self.add_pre_hook([hook, state](std::vector<tensorplay::tpx::Tensor>&& grads) {
+                if (!state->active.load(std::memory_order_acquire)) {
+                    return std::move(grads);
+                }
                 py::gil_scoped_acquire gil;
                 return hook(std::move(grads));
             });
+            return std::make_shared<NodeHookHandle>(
+                std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
+                state);
         }, py::arg("hook"))
         .def("_add_tensor_pre_hook", [](tensorplay::tpx::Node& self,
                                         std::function<std::vector<tensorplay::tpx::Tensor>(
@@ -1533,11 +1580,61 @@ void init_autograd(py::module_& m) {
                                  std::function<std::vector<tensorplay::tpx::Tensor>(
                                      const std::vector<tensorplay::tpx::Tensor>&,
                                      std::vector<tensorplay::tpx::Tensor>)> hook) {
-            self.add_post_hook([hook](const std::vector<tensorplay::tpx::Tensor>& inputs,
-                                      std::vector<tensorplay::tpx::Tensor>&& outputs) {
+            auto state = std::make_shared<NodeHookState>();
+            self.add_post_hook([hook, state](const std::vector<tensorplay::tpx::Tensor>& inputs,
+                                             std::vector<tensorplay::tpx::Tensor>&& outputs) {
+                if (!state->active.load(std::memory_order_acquire)) {
+                    // An inactive hook is a no-op: the gradients it would
+                    // have handed on are the ones the node computed.
+                    return std::vector<tensorplay::tpx::Tensor>(inputs);
+                }
                 py::gil_scoped_acquire gil;
                 return hook(inputs, std::move(outputs));
             });
+            return std::make_shared<NodeHookHandle>(
+                std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
+                state);
+        }, py::arg("hook"))
+        .def("register_hook", [](tensorplay::tpx::Node& self,
+                                 py::function hook) {
+            // Run after the node, receiving (grad_inputs, grad_outputs) and
+            // returning the gradients to hand on; returned handle removes it.
+            auto state = std::make_shared<NodeHookState>();
+            self.add_post_hook([hook, state](const std::vector<tensorplay::tpx::Tensor>& inputs,
+                                             std::vector<tensorplay::tpx::Tensor>&& outputs) {
+                if (!state->active.load(std::memory_order_acquire)) {
+                    return std::vector<tensorplay::tpx::Tensor>(inputs);
+                }
+                py::gil_scoped_acquire gil;
+                auto replaced = hook(inputs, outputs);
+                if (replaced.is_none()) {
+                    return std::vector<tensorplay::tpx::Tensor>(inputs);
+                }
+                return py::cast<std::vector<tensorplay::tpx::Tensor>>(replaced);
+            });
+            return std::make_shared<NodeHookHandle>(
+                std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
+                state);
+        }, py::arg("hook"))
+        .def("register_prehook", [](tensorplay::tpx::Node& self,
+                                    py::function hook) {
+            // Run before the node, receiving the incoming grad_outputs tuple
+            // and optionally returning a replacement of the same length.
+            auto state = std::make_shared<NodeHookState>();
+            self.add_pre_hook([hook, state](std::vector<tensorplay::tpx::Tensor>&& grads) {
+                if (!state->active.load(std::memory_order_acquire)) {
+                    return std::move(grads);
+                }
+                py::gil_scoped_acquire gil;
+                auto replaced = hook(grads);
+                if (replaced.is_none()) {
+                    return std::move(grads);
+                }
+                return py::cast<std::vector<tensorplay::tpx::Tensor>>(replaced);
+            });
+            return std::make_shared<NodeHookHandle>(
+                std::static_pointer_cast<tensorplay::tpx::Node>(self.shared_from_this()),
+                state);
         }, py::arg("hook"))
         .def_property_readonly("next_functions", [](const tensorplay::tpx::Node& self) {
             std::vector<std::pair<std::shared_ptr<tensorplay::tpx::Node>, int>> result;
@@ -1555,6 +1652,36 @@ void init_autograd(py::module_& m) {
         });
 
     py::module_ autograd = m.def_submodule("_autograd", "Autograd mechanism");
+
+    py::class_<PyNodeHookHandle, std::shared_ptr<PyNodeHookHandle>>(
+        autograd, "_PyNodeHookHandle")
+        .def("remove", &PyNodeHookHandle::remove)
+        .def("__enter__", [](PyNodeHookHandle& self) -> PyNodeHookHandle& {
+            return self;
+        }, py::return_value_policy::reference_internal)
+        .def("__exit__", [](PyNodeHookHandle& self, py::args) {
+            self.remove();
+        });
+
+    py::class_<NodeHookHandle, std::shared_ptr<NodeHookHandle>>(autograd, "_NodeHookHandle")
+        .def("remove", &NodeHookHandle::remove)
+        .def("__enter__", [](NodeHookHandle& self) -> NodeHookHandle& {
+            return self;
+        }, py::return_value_policy::reference_internal)
+        .def("__exit__", [](NodeHookHandle& self, py::args) {
+            self.remove();
+        });
+
+    autograd.def("_current_graph_task_id", []() {
+        return tensorplay::tpx::Engine::current_graph_task_id();
+    });
+    autograd.def("_will_engine_execute_node", [](const tensorplay::tpx::Node& node) {
+        if (tensorplay::tpx::Engine::current_graph_task_id() < 0) {
+            throw std::runtime_error(
+                "_will_engine_execute_node can only be called during the backward pass");
+        }
+        return tensorplay::tpx::Engine::will_engine_execute(&node);
+    }, "node"_a);
 
     py::class_<SavedTensorToken>(autograd, "_SavedTensorToken");
 
@@ -1634,13 +1761,19 @@ void init_autograd(py::module_& m) {
         .def(
             "register_hook",
             [](PyNode& self, py::function hook) {
-                self.ctx().attr("_hooks").cast<py::list>().append(hook);
+                py::object ctx = self.ctx();
+                ctx.attr("_hooks").cast<py::list>().append(hook);
+                return std::make_shared<PyNodeHookHandle>(
+                    PyNodeHookHandle{ctx, hook, "_hooks"});
             },
             py::keep_alive<1, 2>())
         .def(
             "register_prehook",
             [](PyNode& self, py::function hook) {
-                self.ctx().attr("_prehooks").cast<py::list>().append(hook);
+                py::object ctx = self.ctx();
+                ctx.attr("_prehooks").cast<py::list>().append(hook);
+                return std::make_shared<PyNodeHookHandle>(
+                    PyNodeHookHandle{ctx, hook, "_prehooks"});
             },
             py::keep_alive<1, 2>())
         .def(

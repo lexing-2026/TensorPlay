@@ -190,9 +190,15 @@ def test_saved_tensor_hooks_names_the_same_context():
     assert module.saved_tensor_hooks is module.saved_tensors_hooks
 
 
-def test_the_graph_module_exposes_the_two_contexts():
+def test_the_graph_module_exposes_its_public_names():
     exported = set(tp.autograd.graph.__all__)
-    assert {"saved_tensors_hooks", "save_on_cpu"} <= exported
+    assert {
+        "Node",
+        "disable_saved_tensors_hooks",
+        "register_multi_grad_hook",
+        "saved_tensors_hooks",
+        "save_on_cpu",
+    } <= exported
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -248,3 +254,26 @@ def test_nested_contexts_unwind_back_to_the_outer_pair():
         x * x
     assert len(outer_calls) == 2
     assert tp.autograd.graph._hook_stack == []
+
+
+def test_disable_saved_tensors_hooks_suppresses_an_outer_pair():
+    x = tp.randn(3, requires_grad=True)
+    packs = []
+    with tp.autograd.graph.saved_tensors_hooks(
+            lambda t: (packs.append(1), t)[1], lambda t: t):
+        with tp.autograd.graph.disable_saved_tensors_hooks():
+            (Square.apply(x).sum()).backward()
+    assert packs == []
+    assert tp.allclose(x.grad, 2 * x)
+
+
+def test_hooks_resume_after_a_disabled_block_exits():
+    x = tp.randn(3, requires_grad=True)
+    packs = []
+    with tp.autograd.graph.saved_tensors_hooks(
+            lambda t: (packs.append(1), t)[1], lambda t: t):
+        with tp.autograd.graph.disable_saved_tensors_hooks():
+            (Square.apply(x).sum()).backward()
+        x.grad = None
+        (Square.apply(x).sum()).backward()
+    assert packs == [1]

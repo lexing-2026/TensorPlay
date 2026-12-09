@@ -67,6 +67,10 @@ struct GraphTask {
     std::unordered_map<Node*, ExecInfo> exec_info_;
     // Captured gradients returned to the caller of grad().
     std::vector<Tensor> captured_vars_;
+    // Nodes the pass was started from, in request order.  A backward pass
+    // fills exec_info_ only for grad(), so membership of a root has to be
+    // recorded separately for the engine-introspection queries.
+    std::vector<Node*> roots_;
 
     // Callbacks queued while this graph is executing. The callback may queue
     // another callback, so execution consumes the vector by index.
@@ -115,6 +119,10 @@ struct GraphTask {
     }
 
     void init_to_execute(Node& graph_root, const edge_list& outputs, bool accumulate_grad, uint64_t min_topo_nr);
+
+    // Whether this pass will evaluate `fn`.  Structure is frozen before any
+    // node runs, so readers (hooks) may consult it without the lock.
+    bool will_engine_execute(const Node* fn) const;
 
     // Enqueue accounting: called with mutex_ NOT held.
     void task_enqueued() {

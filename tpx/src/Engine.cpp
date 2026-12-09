@@ -300,6 +300,30 @@ bool Engine::current_graph_task_keep_graph() {
     return current_graph_task == nullptr || current_graph_task->keep_graph_;
 }
 
+int64_t Engine::current_graph_task_id() {
+    return current_graph_task == nullptr
+        ? -1
+        : static_cast<int64_t>(current_graph_task->trace_id_);
+}
+
+bool Engine::will_engine_execute(const Node* fn) {
+    return current_graph_task != nullptr &&
+           current_graph_task->will_engine_execute(fn);
+}
+
+bool GraphTask::will_engine_execute(const Node* fn) const {
+    if (fn == nullptr) return false;
+    if (exec_info_.empty()) {
+        // accumulate_grad: everything reachable from the roots runs.
+        for (const Node* root : roots_) {
+            if (root == fn) return true;
+        }
+        return nodes_in_graph_.count(const_cast<Node*>(fn)) > 0;
+    }
+    const auto it = exec_info_.find(const_cast<Node*>(fn));
+    return it != exec_info_.end() && it->second.should_execute();
+}
+
 void Engine::queue_callback(std::function<void()> callback) {
     TP_CHECK(static_cast<bool>(callback), "queue_callback requires a callable");
     TP_CHECK(current_graph_task != nullptr,
@@ -569,6 +593,14 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs,
         for (const auto& hook : func->pre_hooks()) {
             vars = hook(std::move(vars));
         }
+        // The gradients the node consumes, kept only when post hooks exist:
+        // they receive (grad_inputs, grad_outputs) and may rewrite the
+        // former.  Nodes without hooks pay nothing here.
+        const bool has_post_hooks = !func->post_hooks().empty();
+        variable_list grad_outputs;
+        if (has_post_hooks) {
+            grad_outputs = vars;
+        }
         // Track the node under evaluation so nodes created during a
         // create_graph backward record it as their anomaly-mode parent, and
         // surface the forward traceback when the backward itself fails.
@@ -587,7 +619,7 @@ void Engine::evaluate_function(GraphTask& task, Node* func, InputBuffer& inputs,
             outputs = func->apply(std::move(vars));
         }
         for (const auto& hook : func->post_hooks()) {
-            outputs = hook(outputs, std::move(outputs));
+            outputs = hook(outputs, variable_list(grad_outputs));
         }
     }
     if (EngineTrace::level() >= 2) {
@@ -803,6 +835,13 @@ variable_list Engine::execute(const edge_list& root_edges, const variable_list& 
 
     auto min_topo_nr = compute_min_topological_nr(outputs);
     compute_dependencies(graph_root.get(), graph_task, min_topo_nr);
+
+    // Record the requested roots before execution starts: a backbone pass
+    // fills exec_info_ only for grad(), so introspection needs the roots
+    // themselves to answer whether they will run.
+    for (const auto& edge : root_edges) {
+        graph_task.roots_.push_back(edge.function.get());
+    }
 
     if (!outputs.empty()) {
         graph_task.init_to_execute(*graph_root, outputs, accumulate_grad, min_topo_nr);
