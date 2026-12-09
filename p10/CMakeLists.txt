@@ -157,6 +157,7 @@ set(P10_SOURCES
     src/backend/composite/Distance.cpp
     src/backend/composite/Dropout.cpp
     src/backend/composite/Histogram.cpp
+    src/backend/composite/Mode.cpp
     src/backend/composite/PadNdComposite.cpp
     src/backend/composite/ConvSlowComposite.cpp
     src/backend/composite/LossNLL.cpp

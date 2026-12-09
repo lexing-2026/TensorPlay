@@ -22560,5 +22560,120 @@ class TestVulkanUniqueGrouping(unittest.TestCase):
                     device.cpu().numpy(), host.numpy(), err_msg=name)
 
 
+class TestVulkanMode(unittest.TestCase):
+    """The most frequent value of an axis, and where it first sits.
+
+    Ordering the axis turns the groups of equal values into neighbouring runs,
+    so a run length is all the walk needs.  Equal lengths are settled by the
+    smaller value, and the reported position is the first element that carried
+    the winner - the last one when the winner is not a number, which is the
+    answer the reference walk gives.
+    """
+
+    @staticmethod
+    def _device(array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array)).to("vulkan")
+
+    @staticmethod
+    def _host(array):
+        return tensorplay.from_numpy(np.ascontiguousarray(array))
+
+    def _compare(self, name, device, host):
+        got_values, got_indices = device
+        want_values, want_indices = host
+        self.assertEqual(got_values.dtype, want_values.dtype, name)
+        self.assertEqual(got_indices.dtype, want_indices.dtype, name)
+        np.testing.assert_array_equal(
+            got_values.cpu().numpy(), want_values.numpy(),
+            err_msg=name)
+        np.testing.assert_array_equal(
+            got_indices.cpu().numpy(), want_indices.numpy(),
+            err_msg=name)
+
+    def test_every_payload_width_names_the_same_winner(self):
+        rng = np.random.default_rng(81)
+        payloads = [
+            rng.integers(-2, 3, (3, 7)).astype(np.float16),
+            rng.integers(-1, 2, (5, 9)).astype(np.float32),
+            rng.integers(-2, 3, (2, 3, 4, 5)).astype(np.float32),
+            rng.integers(-2, 3, (3, 4, 5)).astype(np.int32),
+            rng.integers(-2, 3, (4, 5)).astype(np.int64),
+            rng.integers(-2, 3, (2, 6)).astype(np.int8),
+            rng.integers(0, 250, (2, 6)).astype(np.uint8),
+            rng.integers(0, 2, (3, 5)).astype(bool),
+        ]
+        for payload in payloads:
+            for dim in range(payload.ndim):
+                for keepdim in (False, True):
+                    name = (f"mode {payload.dtype} {payload.shape} dim {dim} "
+                            f"keepdim {keepdim}")
+                    with self.subTest(shape=payload.shape, dim=dim,
+                                      element=payload.dtype,
+                                      keepdim=keepdim):
+                        self._compare(
+                            name,
+                            tensorplay.mode(self._device(payload), dim, keepdim),
+                            tensorplay.mode(self._host(payload), dim, keepdim))
+
+    def test_a_short_axis_still_names_its_only_entry(self):
+        rng = np.random.default_rng(82)
+        payloads = [
+            np.array([5, 5, 5, 5], np.float32),
+            np.array([5], np.float32),
+            rng.integers(-2, 3, (3, 1)).astype(np.float32),
+            rng.integers(-2, 3, (1, 4)).astype(np.int64),
+        ]
+        for payload in payloads:
+            for dim in range(payload.ndim):
+                with self.subTest(shape=payload.shape, dim=dim):
+                    self._compare(
+                        f"short {payload.dtype} {payload.shape} dim {dim}",
+                        tensorplay.mode(self._device(payload), dim),
+                        tensorplay.mode(self._host(payload), dim))
+
+    def test_a_tie_of_lengths_names_the_smaller_value(self):
+        payload = np.array([[4, 4, 1, 1], [2, 2, 3, 3],
+                            [-1, -1, -1, -1]], np.float32)
+        for dim in (0, 1):
+            with self.subTest(dim=dim):
+                self._compare(
+                    f"tie dim {dim}",
+                    tensorplay.mode(self._device(payload), dim),
+                    tensorplay.mode(self._host(payload), dim))
+
+    def test_a_run_of_unruly_values_counts_as_one(self):
+        rng = np.random.default_rng(83)
+        payloads = [
+            np.array([3, np.nan, 1, np.nan, 2, np.nan], np.float32),
+            np.array([np.nan, np.nan, 1.0], np.float32),
+            np.array([[1, np.nan], [np.nan, 1], [np.nan, np.nan]],
+                     np.float16),
+        ]
+        for payload in payloads:
+            for dim in range(payload.ndim):
+                name = f"unruly {payload.dtype} {payload.shape} dim {dim}"
+                with self.subTest(shape=payload.shape, dim=dim):
+                    self._compare(
+                        name,
+                        tensorplay.mode(self._device(payload), dim),
+                        tensorplay.mode(self._host(payload), dim))
+
+    def test_a_lone_entry_is_its_own_winner(self):
+        scalar = np.array(3.5, np.float32)
+        got_values, got_indices = tensorplay.mode(self._device(scalar))
+        want_values, want_indices = tensorplay.mode(self._host(scalar))
+        np.testing.assert_array_equal(got_values.cpu().numpy(),
+                                      want_values.numpy())
+        np.testing.assert_array_equal(got_indices.cpu().numpy(),
+                                      want_indices.numpy())
+
+    def test_an_empty_axis_refuses(self):
+        payload = np.zeros((2, 0), np.float32)
+        with self.assertRaisesRegex(RuntimeError, "non-zero size"):
+            tensorplay.mode(self._device(payload), 1)
+        with self.assertRaisesRegex(IndexError, "out of range"):
+            tensorplay.mode(self._device(np.zeros((2, 3), np.float32)), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
