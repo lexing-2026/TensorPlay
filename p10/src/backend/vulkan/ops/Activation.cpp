@@ -4,6 +4,7 @@
 #include "Common.h"
 #include "Convert.h"
 #include "Dispatcher.h"
+#include "Factory.h"
 
 #include <string>
 #include <utility>
@@ -279,24 +280,64 @@ Tensor& hardshrink_inplace_kernel(Tensor& self, Scalar lambd) {
       static_cast<float>(lambd.toDouble()), 0.0f);
 }
 
+// The band is dead: a lane whose value lies inside it receives no gradient,
+// while a lane outside it -- and a lane that is not a number, since it compares
+// false in both directions -- carries the incoming gradient through.  The two
+// mask entries read either storage, and the select takes a condition and two
+// operands, so the shape of a matrix payload never meets a texel walk.
+Tensor shrink_backward_kernel(
+    const Tensor& grad_out,
+    const Tensor& self,
+    const Scalar& lambd,
+    const char* name) {
+  TP_CHECK(
+      grad_out.dtype() == self.dtype() &&
+          (grad_out.dtype() == DType::Float32 ||
+           grad_out.dtype() == DType::Float16),
+      std::string("Vulkan ") + name +
+          " supports Float32 and Float16 tensors only");
+  const Tensor above = dispatch_vk<Tensor>(
+      "ge.Scalar", self, Scalar(-lambd.toDouble()));
+  const Tensor below = dispatch_vk<Tensor>("le.Scalar", self, lambd);
+  const Tensor dead = dispatch_vk<Tensor>("logical_and", above, below);
+  const Tensor zero = zeros_kernel(
+      static_cast<std::vector<int64_t>>(grad_out.sizes()), grad_out.dtype(),
+      grad_out.device(), false);
+  return dispatch_vk<Tensor>("where.self", dead, zero, grad_out);
+}
+
 Tensor hardshrink_backward_kernel(
     const Tensor& grad_out,
     const Tensor& self,
     const Scalar& lambd) {
-  TP_CHECK(
-      grad_out.dtype() == DType::Float32 && self.dtype() == DType::Float32,
-      "Vulkan hardshrink_backward supports Float32 tensors only");
+  return shrink_backward_kernel(
+      grad_out, self, lambd, "hardshrink_backward");
+}
 
-  // The dead band is where the forward pass pinned the value to zero, so the
-  // gradient carries the incoming one only past the threshold.  The gate and
-  // the select come from entries that read either storage, because a matrix
-  // keeps its elements in words while the mask that names them keeps them in
-  // bytes, and no single texel walk can be handed both.
-  const Tensor magnitude = dispatch_vk<Tensor>("abs", self);
-  const Tensor live = dispatch_vk<Tensor>(
-      "gt.Scalar", magnitude, Scalar(lambd.toDouble()));
-  const Tensor zero = dispatch_vk<Tensor>("zeros_like", grad_out);
-  return dispatch_vk<Tensor>("where.self", live, grad_out, zero);
+// The band keeps the value's sign but not its magnitude, so the answer is the
+// operand pulled toward zero by the half width of the band.  A lane inside the
+// band has no magnitude left, and a lane that is not a number keeps that
+// through the subtraction.
+Tensor softshrink_kernel(const Tensor& self, const Scalar& lambd) {
+  return activation_out(
+      "softshrink", "buffer_softshrink", self,
+      static_cast<float>(lambd.toDouble()), 0.0f);
+}
+
+Tensor& softshrink_inplace_kernel(Tensor& self, Scalar lambd) {
+  return activation_inplace(
+      "softshrink", "buffer_softshrink", self,
+      static_cast<float>(lambd.toDouble()), 0.0f);
+}
+
+// The dead band is where the forward pass pulled the value to zero, so the
+// gradient carries the incoming one only outside it.
+Tensor softshrink_backward_kernel(
+    const Tensor& grad_out,
+    const Tensor& self,
+    const Scalar& lambd) {
+  return shrink_backward_kernel(
+      grad_out, self, lambd, "softshrink_backward");
 }
 
 } // namespace ops
@@ -324,6 +365,10 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, ActivationKernels) {
   m.impl("hardshrink_", &tensorplay::vulkan::ops::hardshrink_inplace_kernel);
   m.impl("hardshrink_backward",
          &tensorplay::vulkan::ops::hardshrink_backward_kernel);
+  m.impl("softshrink", &tensorplay::vulkan::ops::softshrink_kernel);
+  m.impl("softshrink_", &tensorplay::vulkan::ops::softshrink_inplace_kernel);
+  m.impl("softshrink_backward",
+         &tensorplay::vulkan::ops::softshrink_backward_kernel);
 }
 
 #endif /* USE_VULKAN */

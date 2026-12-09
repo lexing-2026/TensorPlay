@@ -6,6 +6,7 @@
 #include "../impl/Common.h"
 #include "../api/ShaderRegistry.h"
 
+#include <cmath>
 #include <functional>
 
 namespace tensorplay {
@@ -33,7 +34,15 @@ Tensor& fill_impl(Tensor& self, Scalar value) {
 
   api::vTensor v_self = convert(self);
 
-  if (v_self.storage_type() == api::StorageType::BUFFER &&
+  // A negative zero is told from a positive one by its sign bit alone, and the
+  // zero-plus-value walk that fills a float payload answers a positive zero for
+  // it.  Such a fill therefore takes the staging writer below, which names the
+  // element rather than accumulating onto it.
+  const double scalar = value.to<double>();
+  const bool negative_zero = scalar == 0.0 && std::signbit(scalar);
+
+  if (!negative_zero &&
+      v_self.storage_type() == api::StorageType::BUFFER &&
       self.dtype() == DType::Float32) {
     const uint32_t n =
         safe_downcast_to_u32(static_cast<int64_t>(v_self.numel()));
@@ -68,7 +77,8 @@ Tensor& fill_impl(Tensor& self, Scalar value) {
     return self;
   }
 
-  if (v_self.storage_type() == api::StorageType::TEXTURE_3D &&
+  if (!negative_zero &&
+      v_self.storage_type() == api::StorageType::TEXTURE_3D &&
       self.dtype() == DType::Float32) {
     const struct Block final {
       ivec4 extents;

@@ -111,6 +111,15 @@ unary_op:
     OPERATOR: erfc_approx(X)
   - NAME: lgamma
     OPERATOR: lgamma_approx(X)
+  # The normalized sinc, sin(pi x)/(pi x), with the origin taking the limit
+  # one: the central band is a truncated series, where the ratio would lose its
+  # digits, and the outer band is the ratio itself.
+  - NAME: sinc
+    OPERATOR: tp_sinc(X)
+  - NAME: deg2rad
+    OPERATOR: 'X * 0.01745329251994329577f'
+  - NAME: rad2deg
+    OPERATOR: 'X * 57.29577951308232087680f'
   - NAME: ceil_i32
     DTYPE: int
     OPERATOR: X
@@ -335,6 +344,23 @@ binary_op_tensor:
     FORMAT: rgba32i
   - NAME: logaddexp
     OPERATOR: max(X, Y) + log(1.0f + exp(-abs(X - Y)))
+  # The same fold in base two.  Two lanes that are the same endless value have
+  # no finite difference to fold -- the subtraction leaves a non-number -- so
+  # the first operand answers directly there.
+  - NAME: logaddexp2
+    OPERATOR: 'mix(max(X, Y) + log2(1.0f + exp2(-abs(X - Y))), X, vec4(equal(X, Y)) * vec4(isinf(X)))'
+  - NAME: hypot
+    OPERATOR: tp_hypot(X, Y)
+  - NAME: copysign
+    OPERATOR: tp_copysign(X, Y)
+  # A positive lane answers one, a zero lane keeps the second operand and a
+  # negative lane -- or one that is not a number -- answers zero.
+  - NAME: heaviside
+    OPERATOR: 'mix(mix(vec4(0.0f), Y, equal(X, vec4(0.0f))), vec4(1.0f), greaterThan(X, vec4(0.0f)))'
+  - NAME: heaviside_i32
+    DTYPE: int
+    OPERATOR: 'mix(mix(ivec4(0), Y, equal(X, ivec4(0))), ivec4(1), greaterThan(X, ivec4(0)))'
+    FORMAT: rgba32i
   - NAME: sq_diff_i32
     DTYPE: int
     OPERATOR: (X - Y) * (X - Y)
@@ -468,6 +494,14 @@ buffer_unary_op:
     OPERATOR: erfc_approx(X)
   - NAME: buffer_lgamma
     OPERATOR: lgamma_approx(X)
+  # The normalized sinc, sin(pi x)/(pi x), with the origin taking the limit
+  # one: a series in the central band, the ratio elsewhere.
+  - NAME: buffer_sinc
+    OPERATOR: tp_sinc(X)
+  - NAME: buffer_deg2rad
+    OPERATOR: 'X * 0.01745329251994329577f'
+  - NAME: buffer_rad2deg
+    OPERATOR: 'X * 57.29577951308232087680f'
 upload_buffer:
   parameter_names_with_default_values: {}
   shader_variants:
@@ -576,6 +610,18 @@ buffer_binary_op_tensor:
     OPERATOR: atan(X, Y)
   - NAME: buffer_logaddexp
     OPERATOR: max(X, Y) + log(1.0f + exp(-abs(X - Y)))
+  - NAME: buffer_logaddexp2
+    OPERATOR: 'mix(max(X, Y) + log2(1.0f + exp2(-abs(X - Y))), X, vec4(equal(X, Y)) * vec4(isinf(X)))'
+  - NAME: buffer_hypot
+    OPERATOR: tp_hypot(X, Y)
+  - NAME: buffer_copysign
+    OPERATOR: tp_copysign(X, Y)
+  - NAME: buffer_heaviside
+    OPERATOR: 'mix(mix(vec4(0.0f), Y, equal(X, vec4(0.0f))), vec4(1.0f), greaterThan(X, vec4(0.0f)))'
+  - NAME: buffer_heaviside_i32
+    DTYPE: int
+    OPERATOR: 'mix(mix(ivec4(0), Y, equal(X, ivec4(0))), ivec4(1), greaterThan(X, ivec4(0)))'
+    FORMAT: rgba32i
   # The linear twin of the squared difference: one walk answers what a subtract
   # and a multiply would take two to lay down.
   - NAME: buffer_sq_diff
@@ -687,6 +733,10 @@ buffer_wide_binary_op_tensor:
     OPERATOR: wide_remainder(X, Y)
   - NAME: buffer_fmod_wide
     OPERATOR: wide_fmod(X, Y)
+  # A pair of words carries the sign in its high word, so the comparisons walk
+  # the pair rather than read one word of it.
+  - NAME: buffer_heaviside_wide
+    OPERATOR: 'wide_greater(X, uvec2(0u)) ? uvec2(1u, 0u) : (wide_equal(X, uvec2(0u)) ? Y : uvec2(0u))'
 buffer_wide_binary_op_scalar:
   parameter_names_with_default_values:
     OPERATOR: wide_add(X, Y)
@@ -2051,6 +2101,10 @@ activation_param:
   - NAME: hardshrink_i32
     DTYPE: int
     OPERATOR: mix(X, ivec4(0), lessThanEqual(abs(X), P0))
+  # The band is collapsed toward zero by its half width, so a lane inside it
+  # keeps no magnitude and a lane that is not a number still leaves as one.
+  - NAME: softshrink
+    OPERATOR: 'X - clamp(X, -P0, P0)'
 gelu:
   parameter_names_with_default_values:
     GELU_TANH: false
@@ -2097,6 +2151,10 @@ buffer_activation_param:
     OPERATOR: '(X <= P0) ? P1 : X'
   - NAME: buffer_hardshrink
     OPERATOR: '((X >= -P0) && (X <= P0)) ? 0.0f : X'
+  # The band is collapsed toward zero by its half width, so a lane inside it
+  # keeps no magnitude and a lane that is not a number still leaves as one.
+  - NAME: buffer_softshrink
+    OPERATOR: 'X - clamp(X, -P0, P0)'
 buffer_gelu:
   parameter_names_with_default_values:
     GELU_TANH: false
@@ -2701,6 +2759,24 @@ buffer_half_unary_op:
   - NAME: buffer_cosh_halfinplace
     OPERATOR: 'cosh(X)'
     INPLACE: true
+  - NAME: buffer_deg2rad_half
+    OPERATOR: 'X * 0.01745329251994329577f'
+    INPLACE: false
+  - NAME: buffer_deg2rad_halfinplace
+    OPERATOR: 'X * 0.01745329251994329577f'
+    INPLACE: true
+  - NAME: buffer_rad2deg_half
+    OPERATOR: 'X * 57.29577951308232087680f'
+    INPLACE: false
+  - NAME: buffer_rad2deg_halfinplace
+    OPERATOR: 'X * 57.29577951308232087680f'
+    INPLACE: true
+  - NAME: buffer_sinc_half
+    OPERATOR: tp_sinc(X)
+    INPLACE: false
+  - NAME: buffer_sinc_halfinplace
+    OPERATOR: tp_sinc(X)
+    INPLACE: true
   - NAME: buffer_erf_half
     OPERATOR: 'sign(X) * (1.0f - ((((1.061405429f * (1.0f / (1.0f + 0.3275911f * abs(X))) - 1.453152027f) * (1.0f / (1.0f + 0.3275911f * abs(X))) + 1.421413741f) * (1.0f / (1.0f + 0.3275911f * abs(X))) - 0.284496736f) * (1.0f / (1.0f + 0.3275911f * abs(X))) + 0.254829592f) * (1.0f / (1.0f + 0.3275911f * abs(X))) * exp(-X * X))'
     INPLACE: false
@@ -2923,6 +2999,12 @@ buffer_half_param_op:
   - NAME: buffer_hardshrink_halfinplace
     OPERATOR: '((X >= -P0) && (X <= P0)) ? 0.0f : X'
     INPLACE: true
+  - NAME: buffer_softshrink_half
+    OPERATOR: 'X - clamp(X, -P0, P0)'
+    INPLACE: false
+  - NAME: buffer_softshrink_halfinplace
+    OPERATOR: 'X - clamp(X, -P0, P0)'
+    INPLACE: true
   - NAME: buffer_leaky_relu_half
     OPERATOR: 'mix((X * P0), X, step(0.0f, X))'
     INPLACE: false
@@ -2983,6 +3065,21 @@ buffer_half_binary_op_tensor:
   - NAME: buffer_logaddexp_halfinplace
     OPERATOR: 'max(X, Y) + log(1.0f + exp(-abs(X - Y)))'
     INPLACE: true
+  - NAME: buffer_logaddexp2_half
+    OPERATOR: '(X == Y && isinf(X)) ? X : (max(X, Y) + log2(1.0f + exp2(-abs(X - Y))))'
+    INPLACE: false
+  - NAME: buffer_logaddexp2_halfinplace
+    OPERATOR: '(X == Y && isinf(X)) ? X : (max(X, Y) + log2(1.0f + exp2(-abs(X - Y))))'
+    INPLACE: true
+  - NAME: buffer_hypot_half
+    OPERATOR: 'tp_hypot(X, Y)'
+    INPLACE: false
+  - NAME: buffer_copysign_half
+    OPERATOR: 'tp_copysign(X, Y)'
+    INPLACE: false
+  - NAME: buffer_heaviside_half
+    OPERATOR: '(X > 0.0f) ? 1.0f : ((X == 0.0f) ? Y : 0.0f)'
+    INPLACE: false
   - NAME: buffer_maximum_half
     OPERATOR: 'max(X, Y)'
     INPLACE: false

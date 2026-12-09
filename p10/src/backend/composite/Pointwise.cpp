@@ -232,7 +232,70 @@ Tensor& conj_physical__native(Tensor& self) {
 }
 
 Tensor& negative__native(Tensor& self) {
+    // A boolean has no arithmetic sign to flip, so it stays exactly as it is.
+    if (self.dtype() == DType::Bool) return self;
     return ops::neg_(self);
+}
+
+// ---------------------------------------------------------------------------
+// Unary spellings.  A magnitude keeps a boolean as it is, because one is its
+// own magnitude; a negation and a sign do the same, since the two values of a
+// boolean are already a sign and its opposite.
+// ---------------------------------------------------------------------------
+
+Tensor absolute_native(const Tensor& self) {
+    if (self.dtype() == DType::Bool) return self.clone();
+    return ops::abs(self);
+}
+
+Tensor& absolute__native(Tensor& self) {
+    if (self.dtype() == DType::Bool) return self;
+    return ops::abs_(self);
+}
+
+Tensor negative_native(const Tensor& self) {
+    if (self.dtype() == DType::Bool) return self.clone();
+    return ops::neg(self);
+}
+
+Tensor positive_native(const Tensor& self) {
+    // Unary plus is the identity, and a boolean has no arithmetic sign, so the
+    // operator is refused for it.  A value that carries a gradient gets its own
+    // handle: the autograd layer above tags the result with this operation's
+    // history, and writing that onto the operand would rewrite its graph.
+    if (self.dtype() == DType::Bool) {
+        TP_THROW(NotImplementedError,
+                 "positive(): the unary plus operator is not defined for bool");
+    }
+    return self.clone();
+}
+
+Tensor sgn_native(const Tensor& self) {
+    // The sign of a boolean is the boolean itself.
+    if (self.dtype() == DType::Bool) return self.clone();
+    return ops::sign(self);
+}
+
+Tensor& sgn__native(Tensor& self) {
+    if (self.dtype() == DType::Bool) return self;
+    ops::copy_(self, ops::sign(self));
+    return self;
+}
+
+// The continuous rectifier with a scaled exponential tail.  The negative branch
+// is alpha * expm1(x / alpha), which is the shape the exponential rectifier
+// evaluates with scale one and an input scale of one over alpha.
+Tensor celu_native(const Tensor& self, const Scalar& alpha) {
+    const double a = alpha.toDouble();
+    if (a == 0.0) {
+        TP_THROW(RuntimeError, "ZeroDivisionError: alpha cannot be 0 for CELU");
+    }
+    return ops::elu(self, Scalar(a), Scalar(1.0), Scalar(1.0 / a));
+}
+
+Tensor& celu__native(Tensor& self, const Scalar& alpha) {
+    ops::copy_(self, celu_native(self, alpha));
+    return self;
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +421,14 @@ TENSORPLAY_LIBRARY_IMPL(Composite, PointwiseComposite) {
     m.impl("conj_physical", conj_physical_native);
     m.impl("conj_physical_", conj_physical__native);
     m.impl("negative_", negative__native);
+    m.impl("negative", negative_native);
+    m.impl("absolute", absolute_native);
+    m.impl("absolute_", absolute__native);
+    m.impl("positive", positive_native);
+    m.impl("sgn", sgn_native);
+    m.impl("sgn_", sgn__native);
+    m.impl("celu", celu_native);
+    m.impl("celu_", celu__native);
     m.impl("frexp", frexp_native);
     m.impl("igamma", igamma_native);
     m.impl("igammac", igammac_native);

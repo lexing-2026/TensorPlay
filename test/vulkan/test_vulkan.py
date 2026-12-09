@@ -22936,5 +22936,211 @@ class TestVulkanMode(unittest.TestCase):
             tensorplay.mode(self._device(np.zeros((2, 3), np.float32)), 5)
 
 
+class TestVulkanPointwiseSpellings(unittest.TestCase):
+    # The alternate names of the pointwise maps, the two-operand maps whose
+    # formula reads a fraction or a sign, and the shrink pair whose band decides
+    # which lane keeps a gradient.  Every case is held against the host lane on
+    # the same payload, so each answer is held against the host formula rather
+    # than against a re-derived array.
+
+    LANES = np.array(
+        [0.0, -0.0, 0.25, -0.5, 0.75, -1.25, 1e-8, -1e-8, 3.5, -4.5,
+         np.inf, -np.inf, np.nan],
+        dtype=np.float32)
+
+    @staticmethod
+    def _host(values):
+        return tensorplay.from_numpy(np.array(values))
+
+    @staticmethod
+    def _device(values):
+        return tensorplay.from_numpy(np.array(values)).to("vulkan")
+
+    def _same(self, label, got, want, rtol=1e-6, atol=1e-6):
+        self.assertEqual(got.dtype, want.dtype, msg=label)
+        self.assertEqual(tuple(got.shape), tuple(want.shape), msg=label)
+        np.testing.assert_allclose(
+            got.cpu().numpy(), want.cpu().numpy(), rtol=rtol, atol=atol,
+            equal_nan=True, err_msg=label)
+
+    def test_the_unary_spellings_match_the_host_lane(self):
+        host = self._host(self.LANES)
+        device = self._device(self.LANES)
+        for name in ("absolute", "negative", "positive", "sgn"):
+            self._same(name, getattr(device, name)(), getattr(host, name)(),
+                       rtol=0, atol=0)
+
+    def test_a_boolean_keeps_its_two_values(self):
+        values = np.array([True, False, True, False])
+        host = self._host(values)
+        device = self._device(values)
+        for name in ("absolute", "negative", "sgn"):
+            got = getattr(device, name)()
+            self.assertEqual(got.dtype, tensorplay.bool, msg=name)
+            np.testing.assert_array_equal(
+                got.cpu().numpy(), getattr(host, name)().numpy(),
+                err_msg=f"boolean {name}")
+
+    def test_the_unary_plus_refuses_a_boolean(self):
+        with self.assertRaisesRegex(NotImplementedError, "bool"):
+            self._device(np.array([True, False])).positive()
+
+    def test_the_radian_scales_and_the_normalized_sinc(self):
+        host = self._host(self.LANES)
+        device = self._device(self.LANES)
+        for name, rtol, atol in (("deg2rad", 1e-6, 1e-9),
+                                 ("rad2deg", 1e-6, 1e-6),
+                                 ("sinc", 2e-6, 2e-6)):
+            self._same(name, getattr(device, name)(), getattr(host, name)(),
+                       rtol, atol)
+
+    def test_a_count_is_read_in_single_precision(self):
+        counts = np.array([-3, -1, 0, 1, 2, 5], dtype=np.int32)
+        host = self._host(counts)
+        device = self._device(counts)
+        for name in ("sinc", "deg2rad", "rad2deg"):
+            got = getattr(device, name)()
+            self.assertEqual(got.dtype, tensorplay.float32, msg=name)
+            self._same(name, got, getattr(host, name)())
+
+    def test_the_two_operand_maps_match_the_host_lane(self):
+        left = np.array([3.0, -4.0, 0.0, 1.5, np.inf, -np.inf, np.nan, 2.0],
+                        dtype=np.float32)
+        right = np.array([-5.0, 6.0, 0.0, -2.5, -np.inf, np.inf, 1.0, np.nan],
+                         dtype=np.float32)
+        host = (self._host(left), self._host(right))
+        device = (self._device(left), self._device(right))
+        for name in ("hypot", "copysign", "logaddexp2", "heaviside"):
+            self._same(name, getattr(tensorplay, name)(*device),
+                       getattr(tensorplay, name)(*host))
+
+    def test_a_wide_pair_is_read_in_single_precision(self):
+        left = np.array([3, -4, 0, 5], dtype=np.int64)
+        right = np.array([-5, 6, 7, -2], dtype=np.int64)
+        host = (self._host(left), self._host(right))
+        device = (self._device(left), self._device(right))
+        for name in ("hypot", "copysign", "logaddexp2"):
+            got = getattr(tensorplay, name)(*device)
+            want = getattr(tensorplay, name)(*host)
+            self.assertEqual(got.dtype, tensorplay.float32, msg=name)
+            self._same(name, got, want)
+
+    def test_the_heaviside_of_two_booleans_is_a_disjunction(self):
+        left = np.array([True, False, True, False])
+        right = np.array([True, True, False, False])
+        got = tensorplay.heaviside(self._device(left), self._device(right))
+        want = tensorplay.heaviside(self._host(left), self._host(right))
+        self.assertEqual(got.dtype, tensorplay.bool)
+        np.testing.assert_array_equal(got.cpu().numpy(), want.numpy())
+        # A pair of words carries its sign in the high word, so the select walks
+        # the pair rather than reading one word of it.
+        wide_left = np.array([0, 0, -1, 2], dtype=np.int64)
+        wide_right = np.array([7, -7, 7, -7], dtype=np.int64)
+        np.testing.assert_array_equal(
+            tensorplay.heaviside(
+                self._device(wide_left), self._device(wide_right)).cpu().numpy(),
+            tensorplay.heaviside(
+                self._host(wide_left), self._host(wide_right)).numpy())
+
+    def test_the_sign_comes_from_a_scalar_too(self):
+        host = self._host(self.LANES)
+        device = self._device(self.LANES)
+        for other in (-2.0, 3.0, -0.0):
+            self._same(
+                "copysign(%r)" % other, device.copysign(other),
+                host.copysign(other), rtol=0, atol=0)
+
+    def test_the_smooth_rectifier_scales_its_tail(self):
+        values = np.array([-4.0, -2.0, -0.5, 0.0, 0.5, 2.0, 4.0],
+                          dtype=np.float32)
+        host = self._host(values)
+        device = self._device(values)
+        for alpha in (1.0, 2.5):
+            self._same(
+                "celu(%r)" % alpha,
+                tensorplay.nn.functional.celu(device, alpha),
+                tensorplay.nn.functional.celu(host, alpha),
+                rtol=1e-5, atol=1e-6)
+        with self.assertRaisesRegex(RuntimeError, "alpha cannot be 0"):
+            tensorplay.nn.functional.celu(device, 0.0)
+
+    def test_the_shrink_band_and_its_gradient(self):
+        values = np.array([0.0, -0.0, 0.25, -0.4, 0.5, -0.5, 0.75, -1.5, 2.0],
+                          dtype=np.float32)
+        grad = np.ones_like(values)
+        host = self._host(values)
+        device = self._device(values)
+        for lambd in (0.5, 0.1):
+            self._same(
+                "softshrink(%r)" % lambd,
+                tensorplay.nn.functional.softshrink(device, lambd),
+                tensorplay.nn.functional.softshrink(host, lambd),
+                rtol=0, atol=1e-7)
+            for name in ("softshrink_backward", "hardshrink_backward"):
+                op = getattr(tensorplay, name)
+                self._same(
+                    "%s(%r)" % (name, lambd),
+                    op(self._device(grad), device, lambd),
+                    op(self._host(grad), host, lambd), rtol=0, atol=0)
+
+    def test_the_shrink_gradient_passes_a_lane_that_is_not_a_number(self):
+        # The band is dead, so a lane that is not a number compares false in
+        # both directions and keeps the incoming gradient.
+        values = np.array([np.nan, 0.4, -0.6, 1.5], dtype=np.float32)
+        grad = np.full(4, 2.0, dtype=np.float32)
+        for name in ("softshrink_backward", "hardshrink_backward"):
+            op = getattr(tensorplay, name)
+            got = op(self._device(grad), self._device(values), 0.5)
+            self.assertEqual(got.cpu().numpy()[0], 2.0, msg=name)
+            self._same(
+                name, got, op(self._host(grad), self._host(values), 0.5),
+                rtol=0, atol=0)
+
+    def test_the_shrink_gradient_keeps_a_half_payload(self):
+        values = np.array([np.nan, 0.4, -0.6, 1.5], dtype=np.float16)
+        grad = np.ones_like(values)
+        for name in ("softshrink_backward", "hardshrink_backward"):
+            op = getattr(tensorplay, name)
+            got = op(self._device(grad), self._device(values), 0.5)
+            self.assertEqual(got.dtype, tensorplay.float16, msg=name)
+            np.testing.assert_array_equal(
+                got.cpu().numpy(),
+                op(self._host(grad), self._host(values), 0.5).numpy(),
+                err_msg=name)
+
+    def test_the_half_payload_answers_in_its_own_width(self):
+        values = np.array([-2.5, -0.4, 0.0, 0.6, 3.5], dtype=np.float16)
+        host = self._host(values)
+        device = self._device(values)
+        for name in ("sinc", "deg2rad", "rad2deg"):
+            self._same(name, getattr(device, name)(), getattr(host, name)(),
+                       rtol=5e-3, atol=5e-3)
+        self._same(
+            "celu", tensorplay.nn.functional.celu(device, 1.5),
+            tensorplay.nn.functional.celu(host, 1.5), rtol=5e-3, atol=5e-3)
+        self._same(
+            "softshrink",
+            tensorplay.nn.functional.softshrink(device, 0.5),
+            tensorplay.nn.functional.softshrink(host, 0.5),
+            rtol=5e-3, atol=5e-3)
+
+    def test_the_in_place_forms_write_where_the_payload_lies(self):
+        values = np.array([-2.5, -0.4, 0.0, 0.6, 3.5], dtype=np.float32)
+        for name in ("absolute_", "negative_", "sgn_", "sinc_", "deg2rad_",
+                     "rad2deg_"):
+            written = self._device(values)
+            out = getattr(written, name)()
+            self.assertIs(out, written, msg=name)
+            self._same(
+                name, out, getattr(self._host(values), name[:-1])(),
+                rtol=1e-6, atol=1e-6)
+        written = self._device(values)
+        out = written.celu_(1.5)
+        self.assertIs(out, written, msg="celu_")
+        self._same(
+            "celu_", out, tensorplay.nn.functional.celu(self._host(values), 1.5),
+            rtol=1e-5, atol=1e-6)
+
+
 if __name__ == "__main__":
     unittest.main()

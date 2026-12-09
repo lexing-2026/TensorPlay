@@ -1389,6 +1389,83 @@ Tensor logaddexp_kernel(const Tensor& self, const Tensor& other) {
                           Scalar(1.0), "logaddexp");
 }
 
+// The length of a pair, the sign copied from one side, and the base-two fold
+// read a floating element.  A whole number -- and a boolean, which is a whole
+// number with two values -- meets the formula in single precision, the width
+// such an element is read in; a pair that already carries a floating width
+// keeps the one its promotion names.
+std::pair<Tensor, Tensor> to_floating_pair(
+    const Tensor& self,
+    const Tensor& other) {
+  const DType common = promoteTypes(self.dtype(), other.dtype());
+  const DType vocabulary = isFloatingType(common) ? common : DType::Float32;
+  return {self.to(vocabulary), other.to(vocabulary)};
+}
+
+Tensor hypot_kernel(const Tensor& self, const Tensor& other) {
+  const auto operands = to_floating_pair(self, other);
+  return binary_op_tensor("hypot", "buffer_hypot", operands.first,
+                          operands.second, Scalar(1.0), "hypot");
+}
+
+Tensor& hypot__kernel(Tensor& self, const Tensor& other) {
+  self.copy_(hypot_kernel(self, other));
+  return self;
+}
+
+Tensor copysign_kernel(const Tensor& self, const Tensor& other) {
+  const auto operands = to_floating_pair(self, other);
+  return binary_op_tensor("copysign", "buffer_copysign", operands.first,
+                          operands.second, Scalar(1.0), "copysign");
+}
+
+Tensor copysign_scalar_kernel(const Tensor& self, const Scalar& other) {
+  // The sign comes from the scalar alone, so it is held as a single
+  // single-precision element and the pair walk answers with it.
+  const Tensor sign_source =
+      Tensor::full({}, other, DType::Float32, self.device());
+  return copysign_kernel(self, sign_source);
+}
+
+Tensor& copysign__kernel(Tensor& self, const Tensor& other) {
+  self.copy_(copysign_kernel(self, other));
+  return self;
+}
+
+Tensor& copysign_scalar__kernel(Tensor& self, const Scalar& other) {
+  self.copy_(copysign_scalar_kernel(self, other));
+  return self;
+}
+
+Tensor logaddexp2_kernel(const Tensor& self, const Tensor& other) {
+  const auto operands = to_floating_pair(self, other);
+  return binary_op_tensor("logaddexp2", "buffer_logaddexp2", operands.first,
+                          operands.second, Scalar(1.0), "logaddexp2");
+}
+
+Tensor& logaddexp2__kernel(Tensor& self, const Tensor& other) {
+  self.copy_(logaddexp2_kernel(self, other));
+  return self;
+}
+
+// A positive lane answers one, a zero lane keeps the second operand and every
+// other lane answers zero.  Two booleans are the same select over two values,
+// which is a disjunction, so that pair is answered without a walk.
+Tensor heaviside_kernel(const Tensor& self, const Tensor& values) {
+  const DType common = promoteTypes(self.dtype(), values.dtype());
+  if (common == DType::Bool) {
+    return self.to(DType::Bool).logical_or(values.to(DType::Bool));
+  }
+  return binary_op_tensor("heaviside", "buffer_heaviside",
+                          self.to(common), values.to(common),
+                          Scalar(1.0), "heaviside");
+}
+
+Tensor& heaviside__kernel(Tensor& self, const Tensor& values) {
+  self.copy_(heaviside_kernel(self, values));
+  return self;
+}
+
 Tensor rsub_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& alpha) {
   return binary_op_scalar("rsub_scalar", "buffer_rsub_scalar", self, other,
                           alpha, "rsub");
@@ -1511,6 +1588,17 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, BinaryOpKernels) {
   m.impl("atan2", &tensorplay::vulkan::ops::atan2_kernel);
   m.impl("atan2_", &tensorplay::vulkan::ops::atan2__kernel);
   m.impl("logaddexp", &tensorplay::vulkan::ops::logaddexp_kernel);
+  m.impl("hypot", &tensorplay::vulkan::ops::hypot_kernel);
+  m.impl("hypot_", &tensorplay::vulkan::ops::hypot__kernel);
+  m.impl("copysign.Tensor", &tensorplay::vulkan::ops::copysign_kernel);
+  m.impl("copysign.Scalar", &tensorplay::vulkan::ops::copysign_scalar_kernel);
+  m.impl("copysign_.Tensor", &tensorplay::vulkan::ops::copysign__kernel);
+  m.impl("copysign_.Scalar",
+         &tensorplay::vulkan::ops::copysign_scalar__kernel);
+  m.impl("logaddexp2", &tensorplay::vulkan::ops::logaddexp2_kernel);
+  m.impl("logaddexp2_", &tensorplay::vulkan::ops::logaddexp2__kernel);
+  m.impl("heaviside", &tensorplay::vulkan::ops::heaviside_kernel);
+  m.impl("heaviside_", &tensorplay::vulkan::ops::heaviside__kernel);
   m.impl("rsub.Scalar", &tensorplay::vulkan::ops::rsub_scalar_kernel);
   m.impl("rsub.Tensor", &tensorplay::vulkan::ops::subtract_tensor_kernel);
   m.impl("logit", &tensorplay::vulkan::ops::logit_kernel);

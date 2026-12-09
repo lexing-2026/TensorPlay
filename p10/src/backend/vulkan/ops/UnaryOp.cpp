@@ -579,6 +579,37 @@ Tensor& lgamma_inplace_kernel(Tensor& self) {
       self, "lgammainplace", "buffer_lgammainplace", "unary lgamma");
 }
 
+// The normalized sinc, sin(pi x) / (pi x), with the origin taking the limit
+// one.  A count is read through the single-precision ratio.
+Tensor sinc_kernel(const Tensor& self) {
+  return unary_op_typed(self, "sinc", "buffer_sinc", false, "unary sinc");
+}
+
+Tensor& sinc_inplace_kernel(Tensor& self) {
+  return unary_op_typed_inplace(
+      self, "sincinplace", "buffer_sincinplace", "unary sinc");
+}
+
+Tensor deg2rad_kernel(const Tensor& self) {
+  return unary_op_typed(
+      self, "deg2rad", "buffer_deg2rad", false, "unary deg2rad");
+}
+
+Tensor& deg2rad_inplace_kernel(Tensor& self) {
+  return unary_op_typed_inplace(
+      self, "deg2radinplace", "buffer_deg2radinplace", "unary deg2rad");
+}
+
+Tensor rad2deg_kernel(const Tensor& self) {
+  return unary_op_typed(
+      self, "rad2deg", "buffer_rad2deg", false, "unary rad2deg");
+}
+
+Tensor& rad2deg_inplace_kernel(Tensor& self) {
+  return unary_op_typed_inplace(
+      self, "rad2deginplace", "buffer_rad2deginplace", "unary rad2deg");
+}
+
 // Conjugation is the identity for the real and integer dtypes this backend
 // supports; complex tensors are rejected at allocation time.
 Tensor conj_kernel(const Tensor& self) {
@@ -657,6 +688,12 @@ TENSORPLAY_LIBRARY_IMPL(Vulkan, UnaryOpKernels) {
   m.impl("erfc_", &tensorplay::vulkan::ops::erfc_inplace_kernel);
   m.impl("lgamma", &tensorplay::vulkan::ops::lgamma_kernel);
   m.impl("lgamma_", &tensorplay::vulkan::ops::lgamma_inplace_kernel);
+  m.impl("sinc", &tensorplay::vulkan::ops::sinc_kernel);
+  m.impl("sinc_", &tensorplay::vulkan::ops::sinc_inplace_kernel);
+  m.impl("deg2rad", &tensorplay::vulkan::ops::deg2rad_kernel);
+  m.impl("deg2rad_", &tensorplay::vulkan::ops::deg2rad_inplace_kernel);
+  m.impl("rad2deg", &tensorplay::vulkan::ops::rad2deg_kernel);
+  m.impl("rad2deg_", &tensorplay::vulkan::ops::rad2deg_inplace_kernel);
   m.impl("conj", &tensorplay::vulkan::ops::conj_kernel);
 }
 

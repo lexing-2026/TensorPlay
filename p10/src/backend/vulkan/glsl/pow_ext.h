@@ -88,3 +88,50 @@ ivec4 pow_count(const ivec4 base, const ivec4 exponent) {
                pow_count(base.z, exponent.z),
                pow_count(base.w, exponent.w));
 }
+
+/*
+ * The length of the pair (x, y) without squaring either side past the range of
+ * a word: the larger magnitude is factored out, so the answer is that magnitude
+ * times the root of one plus the squared ratio.  A lane with an endless side is
+ * endless -- even when the other side is not a number, since no finite length
+ * describes it.  Two zeroes give zero, and a pair with a not-a-number side and
+ * no endless side stays not a number.
+ */
+float tp_hypot(const float x, const float y) {
+  const float ax = abs(x);
+  const float ay = abs(y);
+  if (isinf(ax) || isinf(ay)) {
+    return isinf(ax) ? ax : ay;
+  }
+  if (isnan(ax) || isnan(ay)) {
+    return x + y;
+  }
+  const float big = max(ax, ay);
+  if (big == 0.0f) {
+    return 0.0f;
+  }
+  const float ratio = min(ax, ay) / big;
+  return big * sqrt(1.0f + ratio * ratio);
+}
+
+vec4 tp_hypot(const vec4 x, const vec4 y) {
+  return vec4(tp_hypot(x.x, y.x),
+              tp_hypot(x.y, y.y),
+              tp_hypot(x.z, y.z),
+              tp_hypot(x.w, y.w));
+}
+
+/*
+ * The magnitude of x carrying the sign bit of y.  The sign is a word of its
+ * own, so it is taken from the bits rather than from an arithmetic comparison:
+ * a y of nothing still has a sign, and a y that is not a number has one too.
+ */
+float tp_copysign(const float x, const float y) {
+  return intBitsToFloat((floatBitsToInt(x) & 0x7fffffff) |
+                        (floatBitsToInt(y) & int(0x80000000u)));
+}
+
+vec4 tp_copysign(const vec4 x, const vec4 y) {
+  return intBitsToFloat((floatBitsToInt(x) & ivec4(0x7fffffff)) |
+                        (floatBitsToInt(y) & ivec4(int(0x80000000u))));
+}

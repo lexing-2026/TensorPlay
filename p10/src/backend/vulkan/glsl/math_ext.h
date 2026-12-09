@@ -155,3 +155,25 @@ vec4 lgamma_approx(const vec4 x) {
 vec4 hardswish_approx(const vec4 x) {
   return x * clamp(x + 3.0f, 0.0f, 6.0f) / 6.0f;
 }
+
+/*
+ * The normalized sinc, sin(pi x) / (pi x), with the origin taking the limit
+ * one.  The ratio loses its digits near zero, where the device sine is also
+ * least accurate, so a short series covers the central band; its truncation
+ * error there is far below a word.  Outside that band the ratio is the whole
+ * answer, and a lane that is not a number stays one through it.
+ */
+float tp_sinc(const float x) {
+  const float t = 3.14159265358979323846f * x;
+  const float t2 = t * t;
+  const float series = 1.0f +
+      t2 * (-0.16666666666666666f +
+            t2 * (0.008333333333333333f +
+                  t2 * (-0.0001984126984126984f +
+                        t2 * 2.7557319223985893e-06f)));
+  return abs(t) < 1.0f ? series : sin(t) / t;
+}
+
+vec4 tp_sinc(const vec4 x) {
+  return vec4(tp_sinc(x.x), tp_sinc(x.y), tp_sinc(x.z), tp_sinc(x.w));
+}
