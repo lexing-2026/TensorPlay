@@ -724,6 +724,7 @@ def aot_function(
                         True,
                         0,
                         list(head),
+                        True,
                     )
                 except Exception:  # noqa: BLE001 - the entry is an accelerator
                     return None

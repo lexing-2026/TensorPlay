@@ -98,14 +98,18 @@ struct StatePlan {
     std::vector<StateModule> modules;
 };
 
-// The call the steady state was last resolved for: which tensors were passed
-// (pinned by strong references), the counters they carried, and what a
-// lowering reads each of them for.  It lives on the dispatcher -- the one
-// object that outlives every trampoline bound to it -- and a bound trampoline
-// reads through it, so the C fast path and the Python memo can never disagree
-// about which call was recorded.
+// The call the steady state was last resolved for: which tensors were passed,
+// the counters they carried, and what a lowering reads each of them for.  It
+// lives on the dispatcher -- the one object that outlives every trampoline
+// bound to it -- and a bound trampoline reads through it, so the C fast path
+// and the Python memo can never disagree about which call was recorded.
+//
+// The recorded tensors are held weakly: a certificate about a call must not be
+// the reason a caller's input outlives the call, and an object that has been
+// freed simply stops matching, which is what a fresh one with the same
+// metadata is anyway.
 struct Fingerprint {
-    std::vector<PyObject*> ids;
+    std::vector<PyObject*> ids;  // weak references to the recorded tensors
     std::vector<long long> versions;  // kFpNoVersion marks an inference tensor
     std::vector<int> rg;              // fast-path view: 0 unless a gradient plan exists
     std::vector<int> rg_live;          // memo view: live requires_grad flag
@@ -152,6 +156,13 @@ struct CallTrampolineState {
     // An empty id vector means "not stored", so a fresh trampoline never
     // fast-hits before its first resolution.
     Fingerprint* fp;
+    // Whether this entry answers a call that passes different tensors which
+    // describe themselves the way the recorded ones did.  A program written
+    // from the recorded arguments can, because every argument is read for what
+    // its description says; a recording that replays the addresses of the
+    // tensors it was captured against cannot, since a new address is exactly
+    // what it does not read.
+    bool fresh_ok;
     // Captured-state certificate and the ambient autograd flag it was taken
     // under.  Present only where the recorded region's validity depends on
     // state the fingerprint cannot see; -1 means "not compared".
@@ -366,6 +377,24 @@ bool fp_meta_equal(const TensorSlotMeta& a, const TensorSlotMeta& b) {
 //      describes just as well (the caller decides whether that is enough);
 //   0  something else, so the call has to be resolved again.
 //
+// True when the recorded slot still refers to ``candidate``.  The recorded
+// object is held weakly, so a freed one answers "no" rather than reading a
+// pointer that may have been reused.
+bool fp_recorded_is(PyObject* weak, PyObject* candidate) {
+    if (weak == nullptr) return false;
+#if PY_VERSION_HEX >= 0x030D0000
+    PyObject* recorded = nullptr;
+    int alive = PyWeakref_GetRef(weak, &recorded);
+    if (alive <= 0) return false;
+    bool same = recorded == candidate;
+    Py_DECREF(recorded);
+    return same;
+#else
+    PyObject* recorded = PyWeakref_GetObject(weak);  // borrowed
+    return recorded != nullptr && recorded != Py_None && recorded == candidate;
+#endif
+}
+
 // Read-only.  This is the certificate the steady state runs on: one C pass
 // over the arguments instead of a signature rebuilt in Python per call.
 int fingerprint_level(const Fingerprint& fp, PyObject* const* args,
@@ -385,9 +414,11 @@ int fingerprint_level(const Fingerprint& fp, PyObject* const* args,
         if (probe == 1) vv = kFpNoVersion;
         int rgi = tpx_tensor_requires_grad(v);
         if (rgi < 0) return 0;
-        if (fp.ids[i] != v || fp.versions[i] != vv || fp.rg_live[i] != rgi) {
-            identity = false;
+        if (fp_recorded_is(fp.ids[i], v) && fp.versions[i] == vv &&
+            fp.rg_live[i] == rgi) {
+            continue;
         }
+        identity = false;
     }
     if (identity) return 2;
     if (fp.meta.size() != static_cast<size_t>(nargs)) return 0;
@@ -443,7 +474,14 @@ void fingerprint_store(Fingerprint& fp, PyObject* tensor_type,
         // A slot whose description does not fit is still fingerprinted by
         // identity; it simply never matches at the metadata level.
         if (tpx_tensor_slot_meta(v, &slot) == 0) slot.rank = -1;
-        ids.push_back(v);
+        // Weak, so the certificate is never what keeps a caller's input alive.
+        PyObject* weak = PyWeakref_NewRef(v, nullptr);
+        if (weak == nullptr) {
+            PyErr_Clear();
+            ok = false;
+            break;
+        }
+        ids.push_back(weak);
         versions.push_back(vv);
         rg_fast.push_back(rgi);
         rg_live.push_back(rgi);
@@ -453,7 +491,9 @@ void fingerprint_store(Fingerprint& fp, PyObject* tensor_type,
         // A call the fingerprint cannot describe (scalars, kwargs-only
         // positionals, exotic objects) must not leave a stale certificate
         // behind: the Python memo would then pair old slots with the quick
-        // parts of another call.  Clear instead.
+        // parts of another call.  Clear instead, and drop the references this
+        // attempt already took.
+        for (PyObject* id : ids) Py_XDECREF(id);
         fp.reset();
         return;
     }
@@ -467,7 +507,6 @@ void fingerprint_store(Fingerprint& fp, PyObject* tensor_type,
     fp.rg_live = std::move(rg_live);
     fp.meta = std::move(meta);
     fp.tensor_type = expect;
-    for (PyObject* id : fp.ids) Py_INCREF(id);
 }
 
 PyObject* call_trampoline(PyObject* self, PyObject* const* args,
@@ -491,7 +530,8 @@ PyObject* call_trampoline(PyObject* self, PyObject* const* args,
                     st->fp != nullptr;
     if (can_fast) {
         int level = fingerprint_level(*st->fp, args, nargs, st->tensor_type);
-        can_fast = level == 2 || (level == 1 && st->fp->meta_reuse);
+        can_fast = level == 2 ||
+                   (level == 1 && st->fresh_ok && st->fp->meta_reuse);
     }
     if (can_fast && st->gradient_plan) {
         // Autograd route decided by the Python lowering: any input demanding
@@ -1094,7 +1134,8 @@ void init_stax(py::module_& m) {
         [](py::object lowering, py::object exec_fn, py::list tail,
            py::object tensor_type, Py_ssize_t nargs_expected,
            int output_count, bool gradient_plan,
-           unsigned long long direct_addr, py::object head) -> py::object {
+           unsigned long long direct_addr, py::object head,
+           bool fresh_arguments = false) -> py::object {
             auto* st = new CallTrampolineState();
             st->lowering = lowering.ptr();
             st->fallback = nullptr;
@@ -1105,6 +1146,7 @@ void init_stax(py::module_& m) {
             st->nargs_expected = nargs_expected;
             st->output_count = output_count;
             st->gradient_plan = gradient_plan;
+            st->fresh_ok = fresh_arguments;
             st->state_plan = nullptr;
             st->grad_enabled_expected = -1;
             st->fp = nullptr;
@@ -1140,7 +1182,8 @@ void init_stax(py::module_& m) {
         py::arg("lowering"), py::arg("exec_fn"), py::arg("tail"),
         py::arg("tensor_type"), py::arg("nargs_expected"),
         py::arg("output_count"), py::arg("gradient_plan"),
-        py::arg("direct_addr") = 0ULL, py::arg("head") = py::none());
+        py::arg("direct_addr") = 0ULL, py::arg("head") = py::none(),
+        py::arg("fresh_arguments") = false);
 
     stax_m.def(
         "capture_state_enter",
