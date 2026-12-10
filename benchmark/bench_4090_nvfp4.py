@@ -38,8 +38,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--k", type=int, default=4096)
     parser.add_argument("--out-features", default="4096,16384")
+    parser.add_argument("--rows", default="1,2,4,8")
     args = parser.parse_args()
     shapes = [int(v) for v in str(args.out_features).split(",")]
+    row_counts = [int(v) for v in str(args.rows).split(",")]
 
     for n in shapes:
         k = args.k
@@ -50,33 +52,22 @@ def main():
         packed, scales, global_scale = nvfp4.pack_weight(weight)
         print(f"   pack {time.time()-start:.1f}s", flush=True)
 
-        rows = 1
-        x = tp.randn(rows, k, dtype=tp.bfloat16, device="cuda")
-        out = nvfp4.gemv(x, packed, scales, global_scale)
-        tp.cuda.synchronize()
-        reference = tp.matmul(x, weight.t()).float().cpu().numpy()[0]
-        got = out.float().cpu().numpy()[0]
-        rel = np.linalg.norm(got - reference) / np.linalg.norm(reference)
-        print(f"   rows=1 relative error vs wide product: {rel:.4f}", flush=True)
-
-        wide_bytes = n * k * 2
         narrow_bytes = n * k * 0.5 + n * (k // 16)
-        fp8_w = weight.to(tp.float8_e4m3fn)
-        one = tp.ones(1, dtype=tp.float32, device="cuda")
-        cases = [
-            ("narrow 4-bit gemv", narrow_bytes,
-             lambda: nvfp4.gemv(x, packed, scales, global_scale)),
-            ("wide bf16 matmul", wide_bytes,
-             lambda: tp.matmul(x, weight.t())),
-            ("eight-bit mm", n * k, 
-             lambda: tp._scaled_mm(x.to(tp.float8_e4m3fn), fp8_w.t(), one, one,
-                                   None, None, tp.bfloat16, False)),
-        ]
-        for name, weight_bytes, fn in cases:
-            us = bench_tp(fn)
-            print(f"   {name:20s} {us:8.2f} us   {weight_bytes/(us*1e-6)/1e9:7.1f} GB/s",
+        wide_bytes = n * k * 2
+        for rows in row_counts:
+            x = tp.randn(rows, k, dtype=tp.bfloat16, device="cuda")
+            out = nvfp4.gemv(x, packed, scales, global_scale)
+            tp.cuda.synchronize()
+            reference = tp.matmul(x, weight.t()).float().cpu().numpy()
+            got = out.float().cpu().numpy()
+            rel = np.linalg.norm(got - reference) / np.linalg.norm(reference)
+            narrow_us = bench_tp(lambda: nvfp4.gemv(x, packed, scales, global_scale))
+            wide_us = bench_tp(lambda: tp.matmul(x, weight.t()))
+            print(f"   rows={rows}  narrow {narrow_us:7.2f} us "
+                  f"({narrow_bytes/(narrow_us*1e-6)/1e9:5.0f} GB/s)   "
+                  f"wide {wide_us:8.2f} us   {wide_us/narrow_us:4.1f}x   rel {rel:.3f}",
                   flush=True)
-        del weight, packed, scales, fp8_w
+        del weight, packed, scales
 
 
 if __name__ == "__main__":

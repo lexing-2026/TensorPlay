@@ -45,6 +45,10 @@ constexpr int kNvFp4MaxRows = 8;
 // Codes one lane consumes per step, so a warp step is 32 * 32 codes.
 constexpr int kNvFp4CodesPerLane = 32;
 constexpr int kNvFp4WarpsPerBlock = 8;
+// Output columns one warp owns.  Each of them costs a packed weight stream but
+// shares the activation load, so the factor trades registers for activation
+// traffic.
+constexpr int kNvFp4ColumnsPerWarp = 4;
 
 // Magnitude of an E2M1 code: one sign bit, two exponent bits, one mantissa bit,
 // with an exponent bias that puts the largest magnitude at six.
@@ -73,12 +77,25 @@ __device__ __forceinline__ float nvFp4BlockScale(uint8_t bits) {
     return sign ? -value : value;
 }
 
+// The low and the high half of a 32-bit word hold two neighbouring reduction
+// positions.  Both are handed back as floats without touching memory: a wide
+// value's top half is already a float, and a narrow one needs one shift or one
+// conversion.  Staying in registers matters here because the same eight
+// activation values are spent on every output column of the block.
 template <bool kBFloat16>
-__device__ __forceinline__ float loadActivation(const uint16_t* ptr) {
+__device__ __forceinline__ float lowHalf(uint32_t word) {
     if (kBFloat16) {
-        return __uint_as_float(static_cast<uint32_t>(*ptr) << 16);
+        return __uint_as_float((word & 0xffffu) << 16);
     }
-    return __half2float(__ushort_as_half(*ptr));
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(word & 0xffffu)));
+}
+
+template <bool kBFloat16>
+__device__ __forceinline__ float highHalf(uint32_t word) {
+    if (kBFloat16) {
+        return __uint_as_float(word & 0xffff0000u);
+    }
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(word >> 16)));
 }
 
 template <bool kBFloat16>
@@ -92,7 +109,7 @@ __device__ __forceinline__ uint16_t storeResult(float value) {
     return __half_as_ushort(__float2half(value));
 }
 
-template <bool kBFloat16, int kRows>
+template <bool kBFloat16, int kRows, int kCols>
 __global__ void nvFp4GemvKernel(const uint16_t* __restrict__ x,
                                 const uint8_t* __restrict__ packed,
                                 const uint8_t* __restrict__ block_scales,
@@ -113,7 +130,7 @@ __global__ void nvFp4GemvKernel(const uint16_t* __restrict__ x,
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int64_t column =
-        static_cast<int64_t>(blockIdx.x) * kNvFp4WarpsPerBlock + warp;
+        (static_cast<int64_t>(blockIdx.x) * kNvFp4WarpsPerBlock + warp) * kCols;
     if (column >= out_features) {
         return;
     }
@@ -121,60 +138,83 @@ __global__ void nvFp4GemvKernel(const uint16_t* __restrict__ x,
     // block's walks: the scale is uniform over the whole weight.
     const float global = __ldg(global_scale);
 
-    const uint4* __restrict__ packed_row =
-        reinterpret_cast<const uint4*>(packed + column * (reduction / 2));
-    const uint8_t* __restrict__ scale_row =
-        block_scales + column * (reduction / kNvFp4BlockElems);
-
-    float accumulator[kRows];
-#pragma unroll
-    for (int row = 0; row < kRows; ++row) {
-        accumulator[row] = 0.0f;
+    const uint4* __restrict__ packed_row[kCols];
+    const uint8_t* __restrict__ scale_row[kCols];
+    #pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+        const int64_t owner = (column + c < out_features) ? column + c : column;
+        packed_row[c] = reinterpret_cast<const uint4*>(packed + owner * (reduction / 2));
+        scale_row[c] = block_scales + owner * (reduction / kNvFp4BlockElems);
     }
 
-    constexpr int64_t kGroupCodes = 8;   // codes in one 4-byte group
+    float accumulator[kCols][kRows];
+    #pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+        #pragma unroll
+        for (int row = 0; row < kRows; ++row) {
+            accumulator[c][row] = 0.0f;
+        }
+    }
+
+    // A step covers 32 codes per lane, held as four 32-bit words.  One word is
+    // eight codes, which is exactly eight reduction positions, so one aligned
+    // 16-byte activation load per row pairs with it and serves every column the
+    // warp owns -- that reuse is what keeps a multi-row step from paying the
+    // activation once per column.
     constexpr int64_t kStep = kNvFp4CodesPerLane * 32;
     for (int64_t base = lane * kNvFp4CodesPerLane; base + kNvFp4CodesPerLane <= reduction;
          base += kStep) {
-        // Each byte holds the codes of two neighbouring reduction positions, and
-        // both of them fall inside the same block of sixteen, so one scale byte
-        // serves eight packed bytes.
-        const int64_t byte_index = base >> 1;
-        const uint4 raw = packed_row[byte_index >> 4];
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&raw);
-        const float scale_low =
-            nvFp4BlockScale(scale_row[byte_index >> 3]) * global;
-        const float scale_high =
-            nvFp4BlockScale(scale_row[(byte_index + 15) >> 3]) * global;
-
-        // Eight codes at a time: one aligned 16-byte activation load per row
-        // covers the same eight reduction positions.
+        uint32_t words[kCols][4];
+        float scale_low[kCols];
+        float scale_high[kCols];
         #pragma unroll
-        for (int group = 0; group < 4; ++group) {
-            const float scale = (group < 2) ? scale_low : scale_high;
-            uint4 activation[kRows];
+        for (int c = 0; c < kCols; ++c) {
+            const uint4 raw = packed_row[c][base >> 5];
+            words[c][0] = raw.x;
+            words[c][1] = raw.y;
+            words[c][2] = raw.z;
+            words[c][3] = raw.w;
+            // Eight bytes of a word share one block scale, so a step needs the
+            // two scales its sixteen bytes fall into.
+            const int64_t scale_index = base >> 4;
+            scale_low[c] = nvFp4BlockScale(scale_row[c][scale_index]) * global;
+            scale_high[c] = nvFp4BlockScale(scale_row[c][scale_index + 1]) * global;
+        }
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            // The same eight reduction positions for every row of the call.
+            float activation[8][kRows];
             #pragma unroll
             for (int row = 0; row < kRows; ++row) {
-                activation[row] = *reinterpret_cast<const uint4*>(
-                    x + static_cast<int64_t>(row) * reduction + base +
-                    static_cast<int64_t>(group) * kGroupCodes);
+                const uint4 packed_activation = *reinterpret_cast<const uint4*>(
+                    x + static_cast<int64_t>(row) * reduction + base + 8 * i);
+                activation[0][row] = lowHalf<kBFloat16>(packed_activation.x);
+                activation[1][row] = highHalf<kBFloat16>(packed_activation.x);
+                activation[2][row] = lowHalf<kBFloat16>(packed_activation.y);
+                activation[3][row] = highHalf<kBFloat16>(packed_activation.y);
+                activation[4][row] = lowHalf<kBFloat16>(packed_activation.z);
+                activation[5][row] = highHalf<kBFloat16>(packed_activation.z);
+                activation[6][row] = lowHalf<kBFloat16>(packed_activation.w);
+                activation[7][row] = highHalf<kBFloat16>(packed_activation.w);
             }
+
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int code_byte = bytes[group * 4 + j];
-                const float weight_low = magnitude[code_byte & 15] * scale;
-                const float weight_high = magnitude[code_byte >> 4] * scale;
-                const int offset = 2 * j;
+            for (int c = 0; c < kCols; ++c) {
+                const float scale = (i < 2) ? scale_low[c] : scale_high[c];
+                const uint32_t word = words[c][i];
                 #pragma unroll
-                for (int row = 0; row < kRows; ++row) {
-                    const uint16_t* values =
-                        reinterpret_cast<const uint16_t*>(&activation[row]);
-                    accumulator[row] =
-                        fmaf(loadActivation<kBFloat16>(values + offset), weight_low,
-                             accumulator[row]);
-                    accumulator[row] =
-                        fmaf(loadActivation<kBFloat16>(values + offset + 1), weight_high,
-                             accumulator[row]);
+                for (int b = 0; b < 4; ++b) {
+                    const int code_byte = static_cast<int>((word >> (8 * b)) & 0xffu);
+                    const float weight_low = magnitude[code_byte & 15] * scale;
+                    const float weight_high = magnitude[code_byte >> 4] * scale;
+                    #pragma unroll
+                    for (int row = 0; row < kRows; ++row) {
+                        accumulator[c][row] =
+                            fmaf(activation[2 * b][row], weight_low, accumulator[c][row]);
+                        accumulator[c][row] = fmaf(activation[2 * b + 1][row], weight_high,
+                                                   accumulator[c][row]);
+                    }
                 }
             }
         }
@@ -182,17 +222,36 @@ __global__ void nvFp4GemvKernel(const uint16_t* __restrict__ x,
 
     // The row is reduced across the lanes that walked it before it is written.
     #pragma unroll
-    for (int row = 0; row < kRows; ++row) {
-        float total = accumulator[row];
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            total += __shfl_down_sync(0xffffffffu, total, offset);
+    for (int c = 0; c < kCols; ++c) {
+        const int64_t owner = column + c;
+        if (owner >= out_features) {
+            continue;
         }
-        if (lane == 0) {
-            out[static_cast<int64_t>(row) * out_features + column] =
-                storeResult<kBFloat16>(total);
+        #pragma unroll
+        for (int row = 0; row < kRows; ++row) {
+            float total = accumulator[c][row];
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                total += __shfl_down_sync(0xffffffffu, total, offset);
+            }
+            if (lane == 0) {
+                out[static_cast<int64_t>(row) * out_features + owner] =
+                    storeResult<kBFloat16>(total);
+            }
         }
     }
+}
+
+template <bool kBFloat16, int kRows>
+void launchNvFp4Rows(const uint16_t* x, const uint8_t* packed, const uint8_t* scales,
+                     const float* global, uint16_t* out, int64_t out_features,
+                     int64_t reduction, cudaStream_t stream) {
+    constexpr int kCols = kNvFp4ColumnsPerWarp;
+    const dim3 block(kNvFp4WarpsPerBlock * 32);
+    const dim3 grid(static_cast<unsigned>(
+        (out_features + kNvFp4WarpsPerBlock * kCols - 1) / (kNvFp4WarpsPerBlock * kCols)));
+    nvFp4GemvKernel<kBFloat16, kRows, kCols><<<grid, block, 0, stream>>>(
+        x, packed, scales, global, out, out_features, reduction);
 }
 
 template <bool kBFloat16>
@@ -200,41 +259,38 @@ void launchNvFp4Gemv(const uint16_t* x, const uint8_t* packed,
                      const uint8_t* scales, const float* global, uint16_t* out,
                      int64_t rows, int64_t out_features, int64_t reduction,
                      cudaStream_t stream) {
-    const dim3 block(kNvFp4WarpsPerBlock * 32);
-    const dim3 grid(static_cast<unsigned>((out_features + kNvFp4WarpsPerBlock - 1) /
-                                          kNvFp4WarpsPerBlock));
     switch (rows) {
         case 1:
-            nvFp4GemvKernel<kBFloat16, 1><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 1>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
         case 2:
-            nvFp4GemvKernel<kBFloat16, 2><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 2>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
         case 3:
-            nvFp4GemvKernel<kBFloat16, 3><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 3>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
         case 4:
-            nvFp4GemvKernel<kBFloat16, 4><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 4>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
         case 5:
-            nvFp4GemvKernel<kBFloat16, 5><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 5>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
         case 6:
-            nvFp4GemvKernel<kBFloat16, 6><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 6>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
         case 7:
-            nvFp4GemvKernel<kBFloat16, 7><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 7>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
         default:
-            nvFp4GemvKernel<kBFloat16, 8><<<grid, block, 0, stream>>>(
-                x, packed, scales, global, out, out_features, reduction);
+            launchNvFp4Rows<kBFloat16, 8>(x, packed, scales, global, out, out_features,
+                                          reduction, stream);
             return;
     }
 }
