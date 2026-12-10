@@ -15,16 +15,35 @@ _SYMBOL = re.compile(r"s\d+")
 
 
 def solve_equation(left_expression: str | Any, right_expression: str | Any) -> tuple[str, int]:
-    equation = sympy.sympify(f"{left_expression} - ({right_expression})")
-    names = _SYMBOL.findall(str(equation))
+    raw = f"{left_expression} - {right_expression}"
+    names = _SYMBOL.findall(raw)
     if not names:
-        raise ValueError(f"no symbolic variable in {equation}")
+        raise ValueError(f"no symbolic variable in {raw}")
     name = names[0]
     symbol = sympy.Symbol(name)
-    solutions = sympy.solve(equation, symbol)
-    if not solutions:
-        raise ValueError(f"equation has no solution: {equation}")
-    value = solutions[0]
+    equation = sympy.sympify(raw)
+
+    # A whole-number division cannot be inverted directly, so the quotient is
+    # treated as its own unknown and solved together with the whole equation.
+    nested = _PAREN.findall(raw)
+    if nested and "//" in nested[0]:
+        quotient = nested[0]
+        numerator, divisor = (part.strip() for part in quotient.split("//"))
+        auxiliary = sympy.Symbol("quotient")
+        system = (
+            sympy.sympify(numerator) - sympy.sympify(divisor) * auxiliary,
+            auxiliary + equation - sympy.sympify(quotient),
+        )
+        solutions = sympy.solve(system, (auxiliary, symbol))
+        if not solutions:
+            raise ValueError(f"equation has no solution: {equation}")
+        value = solutions[symbol]
+    else:
+        solutions = sympy.solve(equation, symbol)
+        if not solutions:
+            raise ValueError(f"equation has no solution: {equation}")
+        value = solutions[0]
+
     if value.free_symbols:
         raise ValueError(f"equation is underdetermined: {equation}")
     return name, int(value)
@@ -116,8 +135,21 @@ def infer_symbol_values(
             known *= dimension
         else:
             unknown.append(dimension)
-    equation = sympy.cancel(total / known)
-    variables = list(equation.free_symbols)
+    # The symbolic dimensions are what the total is divided by; the numeric
+    # ones only decide the modulus carried into the next constraint.
+    divisor = sympy.Integer(1)
+    for dimension in unknown:
+        divisor *= dimension
+    equation = sympy.cancel(total / divisor)
+    variables = sorted(
+        equation.free_symbols,
+        key=lambda item: symbol_idx_dict.get(str(item), len(symbol_idx_dict)),
+    )
+    if len(variables) > 1:
+        # The leading batch dimension cancels out of a reshape equation, so it
+        # is divided through to leave the single dimension being solved for.
+        equation = sympy.cancel(equation / variables[0])
+        variables = variables[1:]
     if len(variables) != 1:
         return
     variable = variables[0]
