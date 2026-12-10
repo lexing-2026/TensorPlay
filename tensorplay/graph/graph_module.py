@@ -31,9 +31,19 @@ class _HookHandle:
 
     def __init__(self, *tables: dict[int, Any]) -> None:
         self.id = next(self._next_id)
-        self._table_refs = tuple(weakref.ref(table) for table in tables)
+        self._table_refs: list[weakref.ref[dict[int, Any]]] = []
+        # A plain dict cannot be tracked weakly, so such a table is held
+        # directly: the handle belongs to the module that owns it.
+        self._held_tables: list[dict[int, Any]] = []
+        for table in tables:
+            try:
+                self._table_refs.append(weakref.ref(table))
+            except TypeError:
+                self._held_tables.append(table)
 
     def remove(self) -> None:
+        for table in self._held_tables:
+            table.pop(self.id, None)
         for table_ref in self._table_refs:
             table = table_ref()
             if table is not None:

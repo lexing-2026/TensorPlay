@@ -186,6 +186,15 @@ class TracerBase:
         self.trace_asserts = False
         self.proxy_buffer_attributes = False
         self.traced_func_name = "forward"
+        # A tracer of this base kind carries no example values: a proxy it
+        # makes reads metadata and control-flow gates as unknown rather than
+        # as absent.  The bookkeeping the proxy writes into is owned here so
+        # every consumer finds the same, empty, starting point.
+        self._node_samples: dict[str, Any] = {}
+        self._samples: dict[str, Any] = {}
+        self.data_specializations: list[tuple[str, str]] = []
+        self.metadata_touches: set[tuple[str, str]] = set()
+        self.dynamic_extent_nodes: set[str] = set()
 
     def create_node(
         self,
