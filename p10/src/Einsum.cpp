@@ -325,19 +325,42 @@ std::optional<Tensor> try_two_operand_fast(
         for (const uint8_t s : wanted) p.push_back(pos[s]);
         return p;
     };
-    std::vector<uint8_t> want_a = bo_a;
-    want_a.insert(want_a.end(), fa.begin(), fa.end());
-    want_a.insert(want_a.end(), cseq.begin(), cseq.end());
-    std::vector<uint8_t> want_b = bo_b;
-    want_b.insert(want_b.end(), cseq.begin(), cseq.end());
-    want_b.insert(want_b.end(), fb.begin(), fb.end());
-    const Tensor ta = ops::permute(A, perm_of(op_labels[0], want_a));
-    const Tensor tb = ops::permute(B, perm_of(op_labels[1], want_b));
+    // Which side's free dimensions the output names first. When that side is
+    // the second operand's, multiplying the other way round writes the result
+    // straight out in the requested order instead of writing it in one order
+    // and handing back a reordering view of that buffer.
+    bool right_first = false;
+    if (!fa.empty() && !fb.empty() && !cseq.empty()) {
+        auto pos_in_out = [&](uint8_t l) {
+            for (size_t k = 0; k < out_seq.size(); ++k) {
+                if (out_seq[k] == l) return static_cast<int64_t>(k);
+            }
+            return int64_t(-1);
+        };
+        right_first = pos_in_out(fb.back()) < pos_in_out(fa.front());
+    }
 
+    std::vector<uint8_t> want_a = bo_a;
+    std::vector<uint8_t> want_b = bo_b;
     // Natural result order before applying the requested output permutation.
     std::vector<uint8_t> natural = bo_b;
-    natural.insert(natural.end(), fa.begin(), fa.end());
-    natural.insert(natural.end(), fb.begin(), fb.end());
+    if (right_first) {
+        want_a.insert(want_a.end(), cseq.begin(), cseq.end());
+        want_a.insert(want_a.end(), fa.begin(), fa.end());
+        want_b.insert(want_b.end(), fb.begin(), fb.end());
+        want_b.insert(want_b.end(), cseq.begin(), cseq.end());
+        natural.insert(natural.end(), fb.begin(), fb.end());
+        natural.insert(natural.end(), fa.begin(), fa.end());
+    } else {
+        want_a.insert(want_a.end(), fa.begin(), fa.end());
+        want_a.insert(want_a.end(), cseq.begin(), cseq.end());
+        want_b.insert(want_b.end(), cseq.begin(), cseq.end());
+        want_b.insert(want_b.end(), fb.begin(), fb.end());
+        natural.insert(natural.end(), fa.begin(), fa.end());
+        natural.insert(natural.end(), fb.begin(), fb.end());
+    }
+    const Tensor ta = ops::permute(A, perm_of(op_labels[0], want_a));
+    const Tensor tb = ops::permute(B, perm_of(op_labels[1], want_b));
 
     Tensor result;
     if (cseq.empty()) {  // pure outer product (no batch reaches here)
@@ -345,7 +368,15 @@ std::optional<Tensor> try_two_operand_fast(
     } else if (fa.empty() && fb.empty()) {
         return ops::dot(ops::reshape(ta, {K}), ops::reshape(tb, {K}));
     } else if (!fa.empty() && !fb.empty()) {
-        if (has_batch) {
+        if (right_first) {
+            // ta is (Bn, K, M) and tb is (Bn, N, K), so multiplying tb by ta
+            // produces the free dimensions in the order the output names them.
+            if (has_batch) {
+                result = ops::bmm(ops::reshape(tb, {Bn, N, K}), ops::reshape(ta, {Bn, K, M}));
+            } else {
+                result = ops::mm(ops::reshape(tb, {N, K}), ops::reshape(ta, {K, M}));
+            }
+        } else if (has_batch) {
             result = ops::bmm(ops::reshape(ta, {Bn, M, K}), ops::reshape(tb, {Bn, K, N}));
         } else {
             result = ops::mm(ops::reshape(ta, {M, K}), ops::reshape(tb, {K, N}));
@@ -974,7 +1005,12 @@ Tensor einsum_kernel(const std::string& equation,
         int64_t dim = 0;
         for (const auto s : op_labels[i]) {
             if (s == ELLIPSIS) {
-                const int64_t ndim = op.dim() - (static_cast<int64_t>(op_labels[i].size()) - 1);
+                // How many dimensions the ellipsis covers is a property of
+                // the operand as written: taking a diagonal earlier in this
+                // walk shrinks the value being aligned, but the subscripts
+                // still name the axes of the value the caller passed.
+                const int64_t ndim =
+                    operands[i].dim() - (static_cast<int64_t>(op_labels[i].size()) - 1);
                 for (int64_t j = ell_num_dim - ndim; j < ell_num_dim; ++j) {
                     if (op.size(dim) != 1) {
                         if (ell_sizes[j] != 1 && ell_sizes[j] != op.size(dim)) {
