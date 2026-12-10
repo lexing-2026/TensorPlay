@@ -1220,9 +1220,8 @@ class TileLangKernel(Kernel):
 
         if not self._walked:
             return self.threads
-        wanted = max(self.threads, min(self._walk_extent or 1, _BLOCK_THREADS[-1]))
         for threads in _BLOCK_THREADS:
-            if threads >= wanted:
+            if threads >= self.threads:
                 return threads
         return _BLOCK_THREADS[-1]
 

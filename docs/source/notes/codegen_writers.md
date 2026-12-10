@@ -152,6 +152,52 @@ value that a later body reaches for is written into the line that reaches for
 it, which gives that line the value at the point it is itself written at; a
 value that only holds at one point of the fold is refused instead.
 
+### A group that walks an axis
+
+A running total — `x.cumsum(dim)` — is a fold whose every partial answer is
+read, so it is written into the same tile as a fold and then walked instead of
+folded: the language's own running combination over the walked axis answers
+every point of it, and each of them is an output.
+
+```python
+for i, r in T.Parallel(1, 1024):
+    xindex = bx * 1 + i
+    rindex = r
+    tmp0 = in_ptr0[xindex, rindex]
+    tile[i, r] = tmp0
+T.cumsum(tile, walked0, dim=1)
+for i, r in T.Parallel(1, 1024):
+    xindex = bx * 1 + i
+    rindex = r
+    out_ptr0[xindex, rindex] = walked0[i, r]
+```
+
+Because the answer is the whole row, the part written after the walk is
+written at every point rather than at the first column of each output, and the
+walked tile stays in place: a fold that follows a walk reads it where it lies,
+so `x.cumsum(1).sum(-1)` and `x.cumsum(1).sum(-1, keepdim=True)` are one
+launch each.
+
+A walk is a block-wide primitive: the language emits it for block sizes 32 to
+1024 and for nothing in between, so a launch that walks an axis is rounded up
+to the nearest of those sizes. It does not have to match the length of the
+walked axis — a 8192-long axis is walked by 256 threads in segments — but a
+block cannot be smaller than a legal size, and a launch of two threads would
+have been refused by the language's own assertion rather than written.
+
+What a walk refuses is narrower than what a fold refuses, and the reasons are
+the language's:
+
+- **A combination other than addition.** `T.cumsum` is the running form the
+  language has; `x.cumprod`, `x.cummax` and `logcumsumexp` combine otherwise,
+  and `x.cummax` is not a scan of a value at all but of a maximum.
+- **An integer walk.** The running form is defined over the floating types, and
+  the integer accumulation a scan of `int64` asks for is not what it produces.
+- **A walk followed by a part that answers every folded point.** A walk leaves
+  the tile it walked rather than a buffer, so the two bodies share no read;
+  which axis of the space was walked is then decided by nothing, and the group
+  is left whole to the writer that names the points itself.
+
 ### What it refuses, and why
 
 A refusal is a decision taken before a kernel is written, and the region then
@@ -161,9 +207,10 @@ goes to the other writer. The list is short and every entry has a reason:
   argument to be packed in the order its shape declares; a transposed or
   sliced view is not, and passing one is a runtime error inside the language.
   So a region whose operands are not dense is not this writer's.
-- **Scans, sorts, bucketize, indirect indexing.** These are not elementwise
-  bodies, and their order is part of their meaning; the template layer writes
-  them.
+- **Sorts, bucketize, indirect indexing.** These are not elementwise bodies,
+  and their order is part of their meaning; the template layer writes them.
+  A scan is written (see above), and the parts of a scan family that are not
+  are listed there.
 - **A fold whose epilogue covers neither the outputs nor the whole tile**, or
   whose epilogue writes at a point of the folded axis. The first is a body that
   answers some of the points and not others; the second writes one element of
@@ -204,6 +251,17 @@ same region (RTX 3090, TileLang 0.1.15):
 | RMS normalisation, 4096x1024 | 41.5 µs | 40.9 µs | 98.7% |
 | `x.var(dim=-1)`, 4096x1024 | 21.4 µs | 20.2 µs | 94.5% |
 | `x.argmax(dim=-1)`, 4096x1024 | 21.4 µs | 19.8 µs | 92.3% |
+| `x.cumsum(-1)`, 4096x1024 | 42.8 µs | 41.1 µs | 95.9% |
+| `x.cumsum(1)`, 1024x4096 | 48.0 µs | 42.2 µs | 87.9% |
+| `x.cumsum(0)`, 4096x1024 | 219.4 µs | 183.9 µs | 83.8% |
+| `x.cumsum(1)`, 64x8192 | 16.6 µs | 6.6 µs | 39.5% |
+| `x.cumsum(1).sum(-1)`, 2048x2048 | 30.0 µs | 20.7 µs | 68.8% |
+
+A very long walked axis is the one place where the two do not meet: a walk is
+one launch over the whole axis, while the other writer cuts the axis into
+pieces, scans them side by side and adds the pieces in a second pass. With 64
+rows there are 64 launches of work in the first case and four times as many in
+the second, so the 64x8192 row is a shape this writer serves but does not win.
 
 `softmax` reads level because both writers reach the same template: the
 running-maximum softmax is a reduction this writer does not have a form for, so
