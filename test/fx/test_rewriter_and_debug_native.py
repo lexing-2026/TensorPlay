@@ -56,7 +56,7 @@ def _shape_checked():
 
 def _unvalued_annotation():
     def fn(x):
-        y: int
+        y: int  # noqa: F842  # the unvalued annotation is the subject here
         return x
 
     return fn

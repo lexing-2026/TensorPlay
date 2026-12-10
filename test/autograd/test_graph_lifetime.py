@@ -114,7 +114,7 @@ def test_a_post_accumulate_hook_is_reclaimed_with_the_leaf(node_type, state):
     marker_ref = weakref.ref(marker)
 
     def hook(tensor):
-        marker
+        marker  # noqa: F821  # the capture; released by the del below
 
     a.register_post_accumulate_grad_hook(hook)
     STATES[state](b)
@@ -278,8 +278,8 @@ def test_a_hook_that_captures_its_own_tensor_is_collected():
     marker_ref = weakref.ref(marker)
 
     def hook(grad):
-        tensor
-        marker
+        tensor  # noqa: F821  # the capture; released by the del below
+        marker  # noqa: F821
         return grad
 
     tensor.register_hook(hook)
@@ -295,7 +295,7 @@ def test_a_removed_hook_stops_holding_its_capture():
     marker_ref = weakref.ref(marker)
 
     def hook(grad):
-        marker
+        marker  # noqa: F821  # the capture; released by the del below
         return grad
 
     handle = tensor.register_hook(hook)

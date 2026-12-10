@@ -180,7 +180,9 @@ class TestVulkanMemoryCrossThread(unittest.TestCase):
 
         def worker():
             try:
-                result["sum"] = float((a + 1).sum().cpu())
+                # `a` is the capture the test then deletes to release the
+                # storage; pyflakes reads that del as an undefined name here.
+                result["sum"] = float((a + 1).sum().cpu())  # noqa: F821
             except BaseException as error:  # pragma: no cover - failure path
                 result["error"] = error
 

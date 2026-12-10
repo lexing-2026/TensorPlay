@@ -218,7 +218,7 @@ def test_python_node_without_saved_tensors_frees_by_refcount(device):
     marker_ref = weakref.ref(marker)
 
     def hook(*args):
-        marker
+        marker  # noqa: F821  # the capture; released by the del below
 
     wrapper.register_hook(hook)
     node_ref = weakref.ref(wrapper)
@@ -235,7 +235,7 @@ def test_leaf_post_accumulate_hook_is_released(device):
     marker_ref = weakref.ref(marker)
 
     def hook(_param):
-        marker
+        marker  # noqa: F821  # the capture; released by the del below
 
     param.register_post_accumulate_grad_hook(hook)
     (param * 2).sum().backward()

@@ -251,7 +251,6 @@ SAMPLES = {
     "_safe_softmax.default": lambda: ((tp.tensor([[1.0, 2.0], [-float("inf"), -float("inf")]]), 1), {}),
     "mse_loss.default": lambda: ((_t(3, 4), _t(3, 4)), {"reduction": 2}),
     "mse_loss_backward.default": lambda: ((tp.tensor(1.5), _t(3, 4), _t(3, 4)), {}),
-    "l1_loss.default": lambda: ((_t(3, 4), _t(3, 4)), {}),
     "smooth_l1_loss.default": lambda: ((_t(8), _t(8)), {"beta": 0.5}),
     "smooth_l1_loss_backward.default": lambda: ((tp.tensor(1.0), _t(8), _t(8), 1, 0.5), {}),
     "huber_loss.default": lambda: ((_t(8), _t(8)), {"delta": 0.5, "reduction": 0}),
@@ -259,7 +258,6 @@ SAMPLES = {
     "binary_cross_entropy.default": lambda: ((_unit(6), _unit(6)), {}),
     "binary_cross_entropy_backward.default": lambda: ((tp.tensor(1.0), _unit(6), _unit(6)), {}),
     "binary_cross_entropy_with_logits.default": lambda: ((_t(6), _unit(6)), {"pos_weight": _unit(6) + 0.5}),
-    "soft_margin_loss.default": lambda: ((_t(6), tp.sign(_t(6)) + 0.0), {}),
     "soft_margin_loss_backward.default": lambda: ((tp.tensor(1.0), _t(6), tp.sign(_t(6)), 1), {}),
     "pixel_shuffle.default": lambda: ((_t(2, 8, 3, 3), 2), {}),
     "pixel_unshuffle.default": lambda: ((_t(2, 2, 4, 6), 2), {}),
@@ -407,12 +405,6 @@ SAMPLES = {
     "poisson_nll_loss.default": lambda: ((_t(3, 4), _unit(3, 4) * 4, True, True, 1e-8, 1), {}),
     "soft_margin_loss.default": lambda: (
         (_t(3, 4), tp.tensor([[1.0, -1.0, 1.0, -1.0]] * 3), 1), {}
-    ),
-    "hinge_embedding_loss.default": lambda: (
-        (_t(3, 4), tp.tensor([[1.0, -1.0, -1.0, 1.0]] * 3), 0.5, 1), {}
-    ),
-    "margin_ranking_loss.default": lambda: (
-        (_t(5), _t(5), tp.tensor([1.0, -1.0, 1.0, 1.0, -1.0]), 0.2, 1), {}
     ),
     # Activations, losses, and their backward plumbing.
     "sigmoid.default": lambda: ((_t(2, 3),), {}),
