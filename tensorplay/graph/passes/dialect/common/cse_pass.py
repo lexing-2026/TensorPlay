@@ -77,8 +77,18 @@ def _is_mutating_target(node: Node) -> bool:
         target = node.target
         return isinstance(target, str) and target.endswith("_")
     if node.op == "call_function":
-        name = getattr(node.target, "__name__", None)
-        return isinstance(name, str) and name.endswith("_")
+        target = node.target
+        name = getattr(target, "__name__", None)
+        if isinstance(name, str) and name.split(".")[0].endswith("_"):
+            return True
+        # An operator overload states in its schema whether it writes to an
+        # argument; the name alone does not, since it carries the overload too.
+        schema = getattr(target, "_schema", None)
+        return bool(
+            schema is not None
+            and not isinstance(schema, str)
+            and getattr(schema, "is_mutable", False)
+        )
     return False
 
 

@@ -164,10 +164,15 @@ class Tracer:
         override this hook; returning ``True`` makes the tracer emit a
         ``call_module`` node targeting the module's qualified name instead of
         descending into ``forward``.
+
+        A module that declares itself effectful is never descended into: the
+        declaration would otherwise be spread over primitive operations that
+        each look pure, and a pass dropping values nobody reads would drop the
+        effect with them.
         """
 
-        del module, qualified_name
-        return False
+        del qualified_name
+        return bool(getattr(module, "_is_impure", False))
 
     def path_of_module(self, module: Any) -> str:
         named_modules = getattr(self.root, "named_modules", None)

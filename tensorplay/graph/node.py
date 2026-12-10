@@ -669,6 +669,11 @@ class Node:
             except (AttributeError, KeyError):
                 return True
             return bool(getattr(module, "_is_impure", False))
+        # A call asked to write its result into a value handed to it changes
+        # what someone else may read, whether or not anything reads the value
+        # returned to the caller.
+        if self.kwargs.get("out") is not None or self.kwargs.get("inplace") is True:
+            return True
         if self.op == "call_method":
             return isinstance(self.target, str) and self.target.endswith("_")
         if self.op == "call_function":
