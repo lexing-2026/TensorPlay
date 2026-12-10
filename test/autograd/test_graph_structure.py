@@ -178,6 +178,17 @@ def test_only_an_accumulator_node_carries_a_variable():
     assert (x * 2).sum().grad_fn.variable is None
 
 
+def test_a_leafs_accumulator_reports_the_leaf_whichever_way_it_is_reached():
+    leaf = tp.randn(2, 3, requires_grad=True)
+    direct = leaf._accumulate_grad_node
+    through_graph = leaf.sum().grad_fn.next_functions[0][0]
+    assert direct is through_graph
+    for node in (direct, through_graph):
+        assert node.variable is not None
+        assert node.variable.tolist() == leaf.tolist()
+        assert node.variable.requires_grad
+
+
 def test_each_edge_carries_an_input_slot():
     x = tp.randn(3, requires_grad=True)
     y = tp.randn(3, requires_grad=True)
