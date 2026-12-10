@@ -734,6 +734,8 @@ from . import __config__
 
 from . import amp
 
+from . import cpu
+
 from .amp.autocast_mode import (  # noqa: E402
     autocast_decrement_nesting,
     autocast_increment_nesting,
@@ -759,6 +761,7 @@ from .amp import (  # noqa: E402
 __all__.extend([
     "GradScaler",
     "amp",
+    "cpu",
     "cuda",
     "mps",
     "autocast",

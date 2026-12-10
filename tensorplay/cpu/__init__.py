@@ -13,7 +13,8 @@ from functools import lru_cache
 from types import MappingProxyType
 from typing import Any
 
-from tensorplay._streambase import EventBase, StreamBase
+import tensorplay
+from .._streambase import EventBase, StreamBase
 
 __all__ = [
     "is_available",
@@ -33,12 +34,12 @@ __all__ = [
 
 def _native_capabilities() -> dict:
     try:
-        from . import _C as _native_mod
-
-        probe = getattr(getattr(_native_mod, "_cpu", None), "_get_cpu_capability", None)
+        probe = getattr(
+            getattr(tensorplay._C, "_cpu", None), "_get_cpu_capability", None
+        )
         if callable(probe):
             return dict(probe())
-    except ImportError:
+    except (ImportError, AttributeError):
         pass
     return {"architecture": "unknown"}
 
@@ -56,6 +57,44 @@ def get_capabilities() -> Mapping[str, Any]:
 
 def _is_feature_supported(name: str) -> bool:
     return bool(get_capabilities().get(name, False))
+
+
+def _is_avx2_supported() -> bool:
+    """Whether the host reports AVX2 support."""
+    return _is_feature_supported("avx2")
+
+
+def _is_avx512_supported() -> bool:
+    """Whether the host reports the AVX-512 foundation instructions."""
+    return _is_feature_supported("avx512_f")
+
+
+def _is_avx512_bf16_supported() -> bool:
+    """Whether the host reports AVX-512 bfloat16 conversion support."""
+    return _is_feature_supported("avx512_bf16")
+
+
+def _is_vnni_supported() -> bool:
+    """Whether the host reports AVX-512 VNNI support."""
+    return _is_feature_supported("avx512_vnni")
+
+
+def _is_amx_tile_supported() -> bool:
+    """Whether the host reports the AMX tile registers."""
+    return _is_feature_supported("amx_tile")
+
+
+def _is_amx_fp16_supported() -> bool:
+    """Whether the host reports AMX float16 support."""
+    return _is_feature_supported("amx_fp16")
+
+
+def _init_amx() -> bool:
+    """Ask the kernel to grant this process the AMX tile state."""
+    init = getattr(getattr(tensorplay._C, "_cpu", None), "_init_amx", None)
+    if init is None:
+        return False
+    return bool(init())
 
 
 def is_available() -> bool:
@@ -161,3 +200,6 @@ def current_device() -> str:
 def is_initialized() -> bool:
     """The host backend needs no lazy initialization."""
     return True
+
+
+from . import amp as amp

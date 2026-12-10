@@ -21,6 +21,7 @@ __all__ = [
     "fp32_precision",
     "mkl",
     "mkldnn",
+    "mps",
     "nnpack",
     "openmp",
     "set_flags",
@@ -120,5 +121,6 @@ from . import cuda as cuda
 from . import cudnn as cudnn
 from . import mkl as mkl
 from . import mkldnn as mkldnn
+from . import mps as mps
 from . import nnpack as nnpack
 from . import openmp as openmp
