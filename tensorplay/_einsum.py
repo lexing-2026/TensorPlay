@@ -2,6 +2,12 @@
 # dependency is needed: with more than two operands the kernel plans the
 # contraction order itself (exact search for small counts, greedy beyond).
 
+_NOTHING_TO_SUM = (
+    "einsum(): must specify the equation string and at least one operand, "
+    "or at least one operand and its subscripts list"
+)
+
+
 def _parse_subscript(n):
     if n is Ellipsis:
         return "..."
@@ -49,12 +55,14 @@ def einsum(*args):
     import tensorplay
 
     if len(args) < 2:
-        raise ValueError(
-            "einsum(): must specify the equation string and at least one operand, "
-            "or at least one operand and its subscripts list"
-        )
+        raise ValueError(_NOTHING_TO_SUM)
 
     equation, operands = parse_equation(args)
+    if not operands:
+        # Writing the operands as one list is allowed, but the list still has
+        # to name something: a call with no operand has no equation to be read
+        # against.
+        raise ValueError(_NOTHING_TO_SUM)
 
     from tensorplay.graph import capture_call, capturing
 
