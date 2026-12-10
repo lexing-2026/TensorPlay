@@ -372,6 +372,32 @@ class NumericEquivalenceTest(unittest.TestCase):
         x = tp.randn(256, 64, device="cuda")
         self.assert_matches(model, x, strict=True)
 
+    def test_a_fold_that_answers_a_position(self):
+        # The position is folded as well as the value: the tile keeps the value,
+        # and a second fold of the positions settles on the first one that holds
+        # it, which is what a tie means.
+        def model(x):
+            return tp.stack(
+                [x.max(dim=1).values, x.argmax(dim=1).float()], 1
+            )
+
+        x = tp.randn(256, 64, device="cuda")
+        self.assert_matches(model, x, strict=True)
+
+    def test_a_fold_that_answers_the_smallest_position(self):
+        def model(x):
+            return x.argmin(dim=1).float()
+
+        x = tp.randn(37, 53, device="cuda")
+        self.assert_matches(model, x, strict=True)
+
+    def test_a_fold_that_answers_a_position_of_a_constantly_tied_row(self):
+        def model(x):
+            return x.argmax(dim=1).float()
+
+        x = tp.zeros(64, 64, device="cuda") + 3.0
+        self.assert_matches(model, x, strict=True)
+
     def test_a_written_group_beside_a_fallen_back_one_runs(self):
         def model(x):
             centred = x - x.mean(dim=1, keepdim=True)

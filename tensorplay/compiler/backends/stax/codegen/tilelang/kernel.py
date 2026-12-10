@@ -73,6 +73,29 @@ _FOLD_IDENTITY = {
 _TILE = "tile"
 _REDUCED = "folded"
 
+#: The tile a fold of positions is filled into, and the position it settles on.
+_WHERE = "found_at"
+_FOUND = "found"
+
+#: The position of a value that does not hold the answer: beyond the end of the
+#: axis where the fold keeps the smallest position, and before the start of it
+#: where the fold keeps the largest.
+_FAR = {
+    "min": "T.int32(2147483647)",
+    "max": "T.int32(-1)",
+}
+
+#: A fold that answers a position: it folds the value one way and the position
+#: it came from the other, which is the position of the first of equals.
+_ARG_FOLDS = {
+    "argmax": ("max", "min"),
+    "argmin": ("min", "max"),
+    "argmax_value": ("max", "min"),
+    "argmin_value": ("min", "max"),
+    "argmax_with_value": ("max", "min"),
+    "argmin_with_value": ("min", "max"),
+}
+
 #: A name the kernel gave a computed value, which is what makes one part of a
 #: body reachable from another.
 _TEMP = re.compile(r"\b(tmp\d+)\b")
@@ -895,10 +918,12 @@ class TileLangKernel(Kernel):
             raise UnsupportedTileLangKernel(
                 "a body folds its axis, and the region it belongs to has none"
             )
-        if reduction_type not in _REDUCERS:
+        arg = _ARG_FOLDS.get(reduction_type, (None, None))
+        if reduction_type not in _REDUCERS and arg[0] is None:
             raise UnsupportedTileLangKernel(
                 f"{reduction_type} has no fold in the tile language"
             )
+        kind = arg[0] or reduction_type
         if self._masks:
             raise UnsupportedTileLangKernel(
                 "a fold written under an explicit mask is not written here"
@@ -908,7 +933,7 @@ class TileLangKernel(Kernel):
         # was read as: a narrow float accumulated in place loses the sum of a
         # long axis to rounding.
         held = tl_dtype(src_dtype)
-        if reduction_type in ("any", "all"):
+        if kind in ("any", "all"):
             # A fold of a condition is a count of them that never passes one.
             held = "int32"
         elif getattr(src_dtype, "itemsize", 4) < 4:
@@ -922,7 +947,8 @@ class TileLangKernel(Kernel):
         self._seen = {}
         self._folds.append(
             {
-                "kind": str(reduction_type),
+                "kind": str(kind),
+                "found": arg[1],
                 "dtype": dtype,
                 "held": held,
                 "value": str(value),
@@ -931,6 +957,7 @@ class TileLangKernel(Kernel):
             }
         )
         self._reduction = (str(reduction_type), dtype, held, str(value))
+        folded = len(self._folds) - 1
         self.loads = IndentedBuffer()
         self.compute = IndentedBuffer()
         self.stores = IndentedBuffer()
@@ -938,7 +965,17 @@ class TileLangKernel(Kernel):
         # The fold's answer is a register, not a name: a body that reads it reads
         # the register, so nothing has to be written between the fold and its
         # readers.
-        return self._held(f"{_REDUCED}{len(self._folds) - 1}[i]", dtype)
+        value_at = _REDUCED + f"{folded}[i]"
+        if held != tl_dtype(dtype):
+            value_at = f"T.Cast({tl_dtype(dtype)!r}, {value_at})"
+        position_at = f"T.Cast({tl_dtype(dtype)!r}, {_FOUND}{folded}[i])"
+        if arg[1] is None:
+            return self._held(value_at, dtype)
+        if reduction_type.endswith("_with_value"):
+            return (self._held(value_at, dtype), self._held(position_at, dtype))
+        if reduction_type.endswith("_value"):
+            return self._held(value_at, dtype)
+        return self._held(position_at, dtype)
 
     def store_reduction(self, name, index, value) -> None:
         """One output written, after its axis has been folded."""
@@ -1095,7 +1132,7 @@ class TileLangKernel(Kernel):
         # What each body wrote, so the next one can write the same value itself
         # instead of naming a temporary that no longer exists.
         written: dict[str, str] = {}
-        for fold in self._folds:
+        for n, fold in enumerate(self._folds):
             value = str(fold["value"])
             if held != tl_dtype(fold["dtype"]):
                 value = f"T.Cast({held!r}, {value})"
@@ -1127,11 +1164,31 @@ class TileLangKernel(Kernel):
                 f"                {_INDEX} = bx * {block} + i\n"
                 f"                {_RINDEX} = r\n"
                 f"{text}"
-                f"            {_REDUCERS[fold['kind']]}({_TILE}, {_REDUCED}"
-                f"{len(fills)}, dim=1)\n"
+                f"            {_REDUCERS[fold['kind']]}({_TILE}, {_REDUCED}{n}, dim=1)\n"
             )
+            if fold["found"] is not None:
+                far = _FAR[fold["found"]]
+                # Where the answer was found: the position that holds it, and the
+                # farthest position where it does not, so that the fold of
+                # positions settles on the first position that does.
+                fills.append(
+                    f"            for i, r in T.Parallel({block}, {padded}):\n"
+                    f"                {_RINDEX} = r\n"
+                    f"                {_WHERE}{n}[i, r] = T.if_then_else(\n"
+                    f"                    {_TILE}[i, r] == {_REDUCED}{n}[i],\n"
+                    f"                    T.if_then_else(r < {folded}, r, {far}),\n"
+                    f"                    {far},\n"
+                    f"                )\n"
+                    f"            {_REDUCERS[fold['found']]}({_WHERE}{n}, {_FOUND}{n}, dim=1)\n"
+                )
         allocations = "".join(
             f"            {_REDUCED}{n} = T.alloc_fragment(({block},), {fold['held']!r})\n"
+            + (
+                f"            {_WHERE}{n} = T.alloc_fragment(({block}, {padded}), 'int32')\n"
+                f"            {_FOUND}{n} = T.alloc_fragment(({block},), 'int32')\n"
+                if fold["found"] is not None
+                else ""
+            )
             for n, fold in enumerate(self._folds)
         )
 
