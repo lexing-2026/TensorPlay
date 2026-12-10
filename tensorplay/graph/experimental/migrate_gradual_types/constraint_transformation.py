@@ -389,9 +389,53 @@ def generate_calc_maxpool(constraint: Constraint, counter: int) -> tuple[Constra
 
 @register_transformation_rule(CalcProduct)
 def generate_calc_product(constraint: Constraint, counter: int) -> tuple[Constraint, int]:
+    """Flattening keeps the dimensions outside ``[start, end)`` unchanged.
+
+    The merged slot is a fresh dimension equal to the product of the merged
+    dimensions when they are all known, and unknown as soon as one of them is.
+    """
+
     assert isinstance(constraint, CalcProduct)
-    product = Prod(constraint.dims_to_flatten[constraint.start:constraint.end])
-    return BinConstraintT(constraint.flattened, product, op_eq), counter
+    dims = list(constraint.dims_to_flatten)
+    start, end = constraint.start, constraint.end
+    flattened = constraint.flattened
+    rank = len(dims)
+
+    boundary = T() if 0 <= start and start < end and end <= rank else F()
+
+    before = dims[:start]
+    after = dims[end:]
+    merged = dims[start:end]
+
+    branches: list[Constraint] = []
+    for possibility in generate_all_int_dyn_dim_possibilities(merged):
+        possibility = list(possibility)
+        contains_unknown = not all(item.op == op_neq for item in possibility)
+
+        if contains_unknown:
+            target_dims = before + [Dyn] + after
+            if len(target_dims) > MAX_TENSOR_RANK:
+                branches.append(F())
+            else:
+                branches.append(
+                    Conj([BinConstraintT(flattened, TensorType(target_dims), op_eq), *possibility])
+                )
+        else:
+            product, counter = gen_dvar(counter)
+            target_dims = before + [product] + after
+            if len(target_dims) > MAX_TENSOR_RANK:
+                branches.append(F())
+            else:
+                branches.append(
+                    Conj([
+                        BinConstraintT(flattened, TensorType(target_dims), op_eq),
+                        BinConstraintD(product, Prod(merged), op_eq),
+                        BinConstraintD(product, Dyn, op_neq),
+                        *possibility,
+                    ])
+                )
+
+    return Conj([Disj(branches), boundary]), counter
 
 
 @register_transformation_rule(CanReshape)

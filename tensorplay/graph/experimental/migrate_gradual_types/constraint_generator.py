@@ -755,6 +755,106 @@ def maxpool_inference_rule(n: Node, module_instance: MaxPool2d, symbols: _Symbol
     return [BinConstraintT(source, TensorType(dims), op_matching), CalcMaxPool(output, source, module_instance.kernel_size, module_instance.padding, module_instance.stride, module_instance.dilation, dims), *gen_nat_constraints(dims)], counter
 
 
+def _param_shape(value: Any) -> tuple[int, ...] | None:
+    """The concrete shape recorded for a parameter read, when there is one."""
+
+    if not isinstance(value, Node):
+        return None
+    shape = value.meta.get("param_shape")
+    return tuple(int(item) for item in shape) if shape is not None else None
+
+
+def _attribute_value(root: Any, target: str) -> Any:
+    """Walk an attribute path from ``root``, returning ``None`` when missing."""
+
+    value = root
+    for name in target.split("."):
+        if not hasattr(value, name):
+            return None
+        value = getattr(value, name)
+    return value
+
+
+def _spatial_argument(n: Node, position: int, keyword: str, default: Any) -> Any:
+    if len(n.args) > position and n.args[position] is not None:
+        return n.args[position]
+    return n.kwargs.get(keyword, default)
+
+
+def conv2d_function_inference_rule(
+    n: Node, symbols: _SymbolDict, constraints: list[Constraint], counter: int
+) -> tuple[list[Constraint], int]:
+    weight_shape = _param_shape(n.args[1])
+    if weight_shape is None or len(weight_shape) != 4:
+        raise NotImplementedError("conv2d needs the weight shape")
+    out_channels, in_channels, kernel_height, kernel_width = weight_shape
+    source = _tensor(n.args[0], symbols)
+    output, counter = gen_tvar(counter)
+    symbols[n] = output
+    dims, counter = gen_tensor_dims(MAX_TENSOR_RANK, counter)
+    return [
+        BinConstraintT(source, TensorType(dims), op_matching),
+        BinConstraintD(in_channels, dims[1], op_consistency),
+        CalcConv(
+            output,
+            source,
+            out_channels,
+            (kernel_height, kernel_width),
+            _spatial_argument(n, 4, "padding", 0),
+            _spatial_argument(n, 3, "stride", 1),
+            _spatial_argument(n, 5, "dilation", 1),
+            dims,
+        ),
+        *gen_nat_constraints(dims),
+    ], counter
+
+
+def maxpool_function_inference_rule(
+    n: Node, symbols: _SymbolDict, constraints: list[Constraint], counter: int
+) -> tuple[list[Constraint], int]:
+    source = _tensor(n.args[0], symbols)
+    output, counter = gen_tvar(counter)
+    symbols[n] = output
+    dims, counter = gen_tensor_dims(MAX_TENSOR_RANK, counter)
+    return [
+        BinConstraintT(source, TensorType(dims), op_matching),
+        CalcMaxPool(
+            output,
+            source,
+            _spatial_argument(n, 1, "kernel_size", 1),
+            _spatial_argument(n, 3, "padding", 0),
+            _spatial_argument(n, 2, "stride", 1),
+            _spatial_argument(n, 4, "dilation", 1),
+            dims,
+        ),
+        *gen_nat_constraints(dims),
+    ], counter
+
+
+def linear_function_inference_rule(
+    n: Node, symbols: _SymbolDict, constraints: list[Constraint], counter: int
+) -> tuple[list[Constraint], int]:
+    weight_shape = _param_shape(n.args[1])
+    if weight_shape is None or len(weight_shape) != 2:
+        raise NotImplementedError("linear needs the weight shape")
+    out_features, in_features = weight_shape
+    return linear_constraints(n, in_features, out_features, symbols, counter)
+
+
+def batch_norm_function_inference_rule(
+    n: Node, symbols: _SymbolDict, constraints: list[Constraint], counter: int
+) -> tuple[list[Constraint], int]:
+    source = _tensor(n.args[0], symbols)
+    output, counter = gen_tvar(counter)
+    symbols[n] = output
+    dims, counter = gen_tensor_dims(MAX_TENSOR_RANK, counter)
+    return [
+        BinConstraintT(source, TensorType(dims), op_matching),
+        BinConstraintT(source, output, op_eq),
+        *gen_nat_constraints(dims),
+    ], counter
+
+
 def _register_function_names(fn: _Rule, *names: str) -> None:
     _register_names(fn, *names)
     for module in (functional, nn_functional):
@@ -789,6 +889,10 @@ _register_function_names(broadcasting_inference_rule, "add", "mul")
 _register_function_names(flatten_inference_rule, "flatten")
 _register_function_names(layer_norm_functional, "layer_norm")
 _register_function_names(dim_inference_rule, "dim")
+_register_function_names(conv2d_function_inference_rule, "conv2d")
+_register_function_names(maxpool_function_inference_rule, "max_pool2d")
+_register_function_names(linear_function_inference_rule, "linear")
+_register_function_names(batch_norm_function_inference_rule, "batch_norm")
 
 for _target in (operator.add, operator.mul, operator.eq, operator.ne, operator.lt, operator.gt, operator.getitem):
     _INFERENCE_RULES.setdefault(_target, _lookup_rule(_target.__name__))
@@ -874,9 +978,12 @@ class ConstraintGenerator:
             return rule(n, module, self.symbol_dict, self.constraints, counter)
         if n.op == "get_attr":
             value = self.traced_params.get(n.target)
+            if value is None:
+                value = _attribute_value(self.traced, str(n.target))
             shape = getattr(value, "shape", None)
             if shape is None:
                 return [], counter
+            n.meta["param_shape"] = tuple(shape)
             output, counter = gen_tvar(counter)
             self.symbol_dict[n] = output
             return [BinConstraintT(output, TensorType(tuple(shape)), op_eq)], counter
