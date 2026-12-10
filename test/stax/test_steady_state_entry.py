@@ -110,3 +110,53 @@ def test_steady_state_answers_keyword_calls_the_long_way():
     f = _compiled(lambda x, k=2.0: (x * k).sum())
     x = tp.randn(3, 3)
     assert float(f(x, k=3.0)) == pytest.approx(float(f(x, k=1.0)) * 3.0, rel=1e-6)
+
+
+def test_training_steady_state_does_not_resolve_in_python(monkeypatch):
+    calls = {"n": 0}
+    original = api._module_state_component
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(api, "_module_state_component", counted)
+    f = _compiled(lambda x, w: (x @ w).relu().sum())
+    weight = tp.randn(4, 4, requires_grad=True)
+    f(tp.randn(6, 4), weight).backward()
+    weight.grad = None
+    calls["n"] = 0
+    for _ in range(5):
+        f(tp.randn(6, 4), weight).backward()
+        weight.grad = None
+    # A call whose arguments the entry certified never reaches the wrapper:
+    # the whole resolution -- state read, guard, key -- is skipped, not sped up.
+    assert calls["n"] == 0
+
+
+def test_training_steady_state_accumulates_gradients_over_fresh_batches():
+    rng = np.random.default_rng(11)
+    values = rng.standard_normal((6, 6)).astype(np.float32)
+    batches = [rng.standard_normal((4, 6)).astype(np.float32) for _ in range(3)]
+    compiled_weight = tp.tensor(values.copy(), requires_grad=True)
+    eager_weight = tp.tensor(values.copy(), requires_grad=True)
+    f = _compiled(lambda x, w: (x @ w).relu().sum())
+
+    for batch in batches:
+        f(tp.tensor(batch), compiled_weight).backward()
+    for batch in batches:
+        (tp.tensor(batch) @ eager_weight).relu().sum().backward()
+
+    np.testing.assert_allclose(
+        compiled_weight.grad.numpy(), eager_weight.grad.numpy(), rtol=1e-6, atol=1e-6
+    )
+
+
+def test_training_region_keeps_refusing_second_order():
+    f = _compiled(lambda x: x.sin())
+    value = tp.tensor([0.3, 0.7], requires_grad=True)
+    tangent = tp.tensor([0.5, 1.5])
+    actual, = tp.autograd.grad(f(value), value, tangent, create_graph=True)
+    assert actual.requires_grad
+    with pytest.raises(RuntimeError, match="do not support second-order gradients"):
+        tp.autograd.grad(actual.sum(), value, retain_graph=True)

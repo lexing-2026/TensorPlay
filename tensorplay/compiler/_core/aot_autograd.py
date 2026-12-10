@@ -306,6 +306,50 @@ def _mark_replays_under_autograd(compiled: Any) -> None:
         pass
 
 
+def _native_replay_entry(
+    call: Callable[..., Any], head: Sequence[Any], nargs: int, *, writes_history: bool
+) -> Any:
+    """A native steady-state entry over a recorded call, or None.
+
+    The dispatcher has already certified the caller's arguments and the state
+    list is the one the recording was taken under, so the call needs no
+    specialization lookup, no binding and no layout check: the entry rebuilds
+    the argument vector in C and hands it to the region.
+
+    ``writes_history`` says whether the region itself decides the autograd
+    route.  An inference recording does not: it was captured under no-grad, and
+    any argument that demands grad would need history it never writes, so the
+    entry declares that such a call diverts.  A training recording writes the
+    history its backward reads, so it answers the same way with or without it.
+    """
+
+    try:
+        from tensorplay._C import _stax as _stax_native
+
+        installer = _stax_native.install_call_trampoline
+    except Exception:  # noqa: BLE001 - the entry is an accelerator
+        return None
+
+    def replay(inputs: list[Any]) -> Any:
+        return call(*inputs)
+
+    try:
+        return installer(
+            replay,
+            replay,
+            [],
+            tensorplay.Tensor,
+            nargs,
+            2,
+            not writes_history,
+            0,
+            list(head),
+            True,
+        )
+    except Exception:  # noqa: BLE001 - the entry is an accelerator
+        return None
+
+
 def _detach_input_updates(
     gm: GraphModule,
 ) -> tuple[GraphModule, list[tuple[int, int]]]:
@@ -692,44 +736,11 @@ def aot_function(
             run_inference._tensorplay_guard = guard
 
         if not input_updates:
-
-            def _replay_entry(*, head: Sequence[Any], nargs: int) -> Any:
-                """A native steady-state entry over this recording, or None.
-
-                The dispatcher has already certified the caller's arguments,
-                and the state list is the one the recording was taken under,
-                so the call needs no specialization lookup, no binding and no
-                layout check: the entry rebuilds the argument vector in C and
-                hands it to the compiled forward.
-                """
-
-                try:
-                    from tensorplay._C import _stax as _stax_native
-
-                    installer = _stax_native.install_call_trampoline
-                except Exception:  # noqa: BLE001 - the entry is an accelerator
-                    return None
-
-                def replay(inputs: list[Any]) -> Any:
-                    return run_inference(*inputs)
-
-                try:
-                    return installer(
-                        replay,
-                        replay,
-                        [],
-                        tensorplay.Tensor,
-                        nargs,
-                        2,
-                        True,
-                        0,
-                        list(head),
-                        True,
-                    )
-                except Exception:  # noqa: BLE001 - the entry is an accelerator
-                    return None
-
-            run_inference._replay_entry = _replay_entry  # type: ignore[attr-defined]
+            run_inference._replay_entry = (  # type: ignore[attr-defined]
+                lambda *, head, nargs: _native_replay_entry(
+                    run_inference, head, nargs, writes_history=False
+                )
+            )
         return run_inference
 
     (
@@ -802,6 +813,26 @@ def aot_function(
         )
 
     from tensorplay.autograd import Function
+
+    #: How many of a backward pass's own inputs the compiled backward reads.
+    #: The rest are the forward's inputs, attached so that a second
+    #: differentiation reaches the error below instead of silently finding no
+    #: gradient.  Both counts are fixed by the graph, so the node that carries
+    #: them is defined once per region rather than once per backward call.
+    backward_inputs = len(bw_module.graph.placeholders)
+
+    class CompiledFunctionBackward(Function):
+        @staticmethod
+        def forward(double_ctx, *args):
+            return _call(compiled_bw_box[0], list(args[:backward_inputs]))
+
+        @staticmethod
+        def backward(double_ctx, *args):
+            raise RuntimeError(
+                "Compiled regions do not support second-order gradients "
+                "(double backward). Run the function without compilation "
+                "to compute higher-order derivatives."
+            )
 
     class CompiledFunction(Function):
         @staticmethod
@@ -880,23 +911,6 @@ def aot_function(
                     compiled_bw_box[0], "_tensorplay_codegen", None
                 )
             if recording:
-                num_backward_inputs = len(inputs)
-
-                class CompiledFunctionBackward(Function):
-                    @staticmethod
-                    def forward(double_ctx, *args):
-                        return _call(
-                            compiled_bw_box[0], list(args[:num_backward_inputs])
-                        )
-
-                    @staticmethod
-                    def backward(double_ctx, *args):
-                        raise RuntimeError(
-                            "Compiled regions do not support second-order gradients "
-                            "(double backward). Run the function without compilation "
-                            "to compute higher-order derivatives."
-                        )
-
                 # The saved intermediates were computed without recording.
                 # Connect the first gradients to the original inputs so a
                 # second differentiation reaches the explicit error handler.
@@ -938,6 +952,17 @@ def aot_function(
         return tree_unflatten(list(user), out_spec)
 
     run_training._tensorplay_aot_graphs = (joint, fw_module, bw_module)  # type: ignore[attr-defined]
+    #: A training call is a forward followed, one step later, by its backward:
+    #: what the caller buys in between is the autograd history this region
+    #: writes, which a replay cannot stand in for.  The bookkeeping around the
+    #: region -- specialization lookup, argument binding, the guard -- is the
+    #: same bookkeeping an inference call skips, so the same entry serves it.
+    if not input_updates:
+        run_training._replay_entry = (  # type: ignore[attr-defined]
+            lambda *, head, nargs: _native_replay_entry(
+                run_training, head, nargs, writes_history=True
+            )
+        )
     run_training._tensorplay_codegen = fw_codegen  # type: ignore[attr-defined]
     run_training._tensorplay_backward_codegen = None  # type: ignore[attr-defined]
     guard = getattr(compiled_fw, "_tensorplay_guard", None)
