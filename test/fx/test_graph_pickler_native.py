@@ -132,3 +132,61 @@ def test_graph_appending_tracer_builds_native_proxy_nodes() -> None:
 
     assert result.op == "call_function"
     assert result.args == (value, 1)
+
+
+def _debug(value, **kwargs):
+    return GraphPickler.debug_dumps(value, verbose=False, **kwargs)
+
+
+def test_debug_path_of_a_picklable_object_is_none() -> None:
+    assert _debug([1, 2, 3]) is None
+    assert _debug(frozenset([1, 2, 3])) is None
+
+
+def test_debug_path_of_a_lambda_at_the_root() -> None:
+    bad = lambda value: value  # noqa: E731
+    assert "root" in _debug(bad)
+
+
+def test_debug_path_through_a_list() -> None:
+    assert "root[1]" in _debug([1, lambda value: value, 3])
+
+
+def test_debug_path_through_a_dict() -> None:
+    assert "root['bad']" in _debug({"good": 1, "bad": lambda value: value})
+
+
+def test_debug_path_is_reported_all_the_way_down() -> None:
+    nested = {"level1": {"level2": {"level3": [1, 2, lambda value: value]}}}
+    path = _debug(nested)
+    assert "level3" in path
+    assert "[2]" in path
+
+
+def test_debug_path_through_a_tuple() -> None:
+    assert "root[2]" in _debug((1, 2, lambda value: value))
+
+
+def test_debug_path_stops_at_the_depth_limit() -> None:
+    def build(depth):
+        return (lambda value: value) if depth == 0 else [build(depth - 1)]
+
+    assert "depth_limit" in _debug(build(100), max_depth=5)
+
+
+def test_debug_path_through_an_object_attribute() -> None:
+    class _Container:
+        def __init__(self):
+            self.good = 1
+            self.bad = lambda value: value
+
+    assert "bad" in _debug(_Container())
+
+
+def test_debug_path_of_a_graph_itself_is_none() -> None:
+    """A whole graph module, and its graph, serialize; only bare nodes do not."""
+
+    module = _make_graph()
+    assert _debug(module) is None
+    assert _debug(module.graph) is None
+    assert _debug(list(module.graph.nodes)) is not None
