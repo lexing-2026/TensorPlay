@@ -10,6 +10,7 @@ amp_examples
 autograd
 backends
 broadcasting
+codegen_writers
 cuda
 ddp
 extending

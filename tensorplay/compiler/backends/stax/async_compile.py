@@ -337,6 +337,32 @@ class AsyncCompile:
         if isinstance(pool, SubprocPool):
             pool.wakeup()
 
+    def tilelang(self, kernel_name: str, source_code: str, device_str: str = "cuda"):
+        """Build one tile programme, or hand back the one already built from it.
+
+        A tile programme is compiled when its module is loaded, from the source
+        alone: the module is cached by that source, so the second compilation
+        of the same region is a lookup rather than a build.  A kernel the
+        language has already built for this machine is found by its own cache
+        as well, which is why a fresh process pays for a region once.
+        """
+
+        from .codegen.tilelang import driver
+
+        driver.require_tilelang()
+        module = PyCodeCache.load(source_code)
+        kernel = getattr(module, kernel_name, None)
+        if kernel is None and kernel_name != "kernel":
+            # The module names its programme itself; the name the caller gave it
+            # is only what this call is about.
+            kernel = getattr(module, "kernel", None)
+        if kernel is None:
+            raise RuntimeError(
+                f"tile programme source for {kernel_name!r} defines no kernel"
+            )
+        counters["tp"]["async_compile_tilelang"] += 1
+        return kernel
+
     def triton(self, kernel_name: str, source_code: str, device_str: str = "cuda"):
         load_kernel = functools.partial(
             _load_triton_kernel_from_source, kernel_name, source_code

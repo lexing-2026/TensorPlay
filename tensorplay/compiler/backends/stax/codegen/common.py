@@ -55,6 +55,11 @@ from .. import config, metrics
 
 log = logging.getLogger(__name__)
 
+#: The names an accelerator's kernels may be written by, in the order a caller
+#: is told about them.  A name is a setting (``TP_CUDA_BACKEND``), so it is
+#: checked wherever it is read and not only where a device is first equipped.
+CUDA_WRITERS = ("triton", "tilelang")
+
 
 class DeviceOpOverrides:
     """The parts of a wrapper that are written in a device's own words.
@@ -754,12 +759,24 @@ def init_backend_registration() -> None:
             device_cpp_wrapper_codegen=CppWrapperCodegen,
         )
 
+    # The setting is checked whether or not the device is already equipped, so
+    # that a name which selects no writer is refused where the choice is read
+    # rather than quietly leaving the default in place.
+    if config.cuda_backend not in CUDA_WRITERS:
+        raise RuntimeError(
+            f"unknown device kernel writer {config.cuda_backend!r}; expected one "
+            f"of {', '.join(CUDA_WRITERS)} (TP_CUDA_BACKEND)"
+        )
+
     if get_scheduling_for_device("cuda") is None:
         #: An accelerator's work may be written by more than one printer, and
         #: which one is named rather than fixed, so that the choice is a setting
         #: and not a branch in every method that writes a kernel.
+        from .tilelang.scheduling import TileLangScheduling
+
         cuda_backends = {
             "triton": CUDACombinedScheduling,
+            "tilelang": TileLangScheduling,
         }
         register_backend_for_device(
             "cuda",

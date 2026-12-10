@@ -584,8 +584,21 @@ def _lower_stax_region(
     # The report is on what the caller actually receives, which is this and not
     # the module behind it -- a caller asking which route produced its callable
     # would otherwise be told nothing, since the module is not what it holds.
-    _publish_codegen(compiled, "triton" if on_triton_device else "stax-cpu", backward=training)
+    _publish_codegen(compiled, _codegen_tag(on_triton_device), backward=training)
     return compiled
+
+
+def _codegen_tag(on_device: bool) -> str:
+    """Which writer's kernels a device region was built from.
+
+    The writer is a setting rather than a property of the region, so the answer
+    is read from that setting; a region that never reached a device is reported
+    as what it is, the processor's own writer.
+    """
+
+    if not on_device:
+        return "stax-cpu"
+    return getattr(config, "cuda_backend", None) or "triton"
 
 
 #: Everything the layers own, re-exported under one name so the
