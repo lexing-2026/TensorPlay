@@ -686,6 +686,11 @@ class Proxy:
             return val.numel()
         return self.tracer.create_proxy("call_method", "numel", (self,), {})
 
+    def nelement(self) -> Any:
+        """How many values this value stands for; the other name for ``numel``."""
+
+        return self.numel()
+
     @property
     def ndim(self) -> Any:
         return self.dim()
