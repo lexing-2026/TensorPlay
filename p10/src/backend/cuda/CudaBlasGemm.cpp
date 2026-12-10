@@ -842,16 +842,31 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
 #else
     const bool prefer_classic_precision = false;
 #endif
-    // The custom half-precision GEMV kernels cover the memory-bound skinny
-    // shapes (single vector or a small activation batch against a large
-    // output axis), where the BLAS tile kernels run far below the copy
-    // bandwidth.  beta != 0 is fine: the kernels read-modify-write the
-    // output, matching this function's accumulate contract.  With a bias the
-    // epilogue path below stays in charge.
-    if (!has_bias && (dtype == DType::Float16 || dtype == DType::BFloat16) &&
-        pinned_blas != BlasBackend::Cublaslt) {
-        // The hand-written product folds beta into the destination it also
-        // writes, so a seed held in another buffer has to land there first.
+    constexpr int64_t kHalfShortBatch = 16;
+    const bool half_dtype = dtype == DType::Float16 || dtype == DType::BFloat16;
+#if defined(USE_ROCM)
+    // The AMD math library's reduced-precision surface is the classic one, so
+    // these products keep the path they already had.
+    const bool half_vector = false;
+    const bool half_short_batch = false;
+#else
+    const bool half_vector = !has_bias && !self_kept_transposed && half_dtype &&
+                             pinned_blas != BlasBackend::Cublaslt &&
+                             result.size(-1) == 1;
+    const bool half_short_batch = !has_bias && !self_kept_transposed &&
+                                  half_dtype && M <= kHalfShortBatch &&
+                                  pinned_blas != BlasBackend::Cublaslt;
+#endif
+    // The hand-written product gives each thread an output row and has it read
+    // the whole reduction.  A single output column is the shape that schedule
+    // was written for, and there it beats the library tiles.  With more
+    // columns every thread re-reads the same activation row, which leaves the
+    // kernel an order of magnitude below the copy bandwidth, so those columns
+    // are left to the library.  beta != 0 is fine: the kernel folds the
+    // destination into the value it writes.
+    if (half_vector) {
+        // The kernel reads and rewrites the destination, so a seed held in
+        // another buffer has to land there first.
         if (accum != nullptr) {
             result.copy_(*accum);
             accum = nullptr;
@@ -861,9 +876,12 @@ void gemm_impl(const Tensor& self, const Tensor& other, Tensor& result,
             return;
         }
     }
-    if (!has_bias && pinned_blas != BlasBackend::Cublaslt &&
-        (dtype == DType::Float16 || dtype == DType::BFloat16 ||
-         prefer_classic_precision || self_kept_transposed)) {
+    // A half-precision product with a short activation batch is memory bound:
+    // the blocked tiles leave most of the device idle on that shape, and the
+    // classic entry point has no vector-shaped kernel to fall back on.  The Lt
+    // heuristic does, so these products are routed there.
+    if (!has_bias && pinned_blas != BlasBackend::Cublaslt && !half_short_batch &&
+        (half_dtype || prefer_classic_precision || self_kept_transposed)) {
         // Same reason: the classic API accumulates into what it writes.
         if (accum != nullptr) {
             result.copy_(*accum);
