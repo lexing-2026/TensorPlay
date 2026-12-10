@@ -5310,6 +5310,9 @@
 - func: _int8_mm_rescale(Tensor out, Tensor row_scale, Tensor col_scale) -> Tensor
   variants: function
 
+- func: _nvfp4_gemv(Tensor self, Tensor packed, Tensor block_scales, Tensor global_scale) -> Tensor
+  variants: function
+
 - func: dequantize.self(Tensor self) -> Tensor
   variants: function, method
   dispatch:
