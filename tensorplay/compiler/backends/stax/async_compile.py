@@ -169,6 +169,34 @@ def _process_pool_allowed() -> bool:
     )
 
 
+class _RestartingJob:
+    """A job whose sidecar can be replaced underneath it.
+
+    A pool that exits while a job is queued or running fails that job with its
+    own closure, which says nothing about the work itself.  Offering it to
+    another sidecar once turns a crashed worker into a delay instead of a
+    failure; a job that fails while its pool is still running is a real error,
+    and it is reported as it came.
+    """
+
+    def __init__(self, submit: Callable[[], tuple[AnyPool, Future[Any]]]) -> None:
+        self._submit = submit
+        self._pool, self._future = submit()
+        self._retried = False
+
+    def result(self, timeout: float | None = None) -> Any:
+        while True:
+            try:
+                return self._future.result(timeout=timeout)
+            except Exception:  # noqa: BLE001 - the pool decides whether to retry
+                if self._retried or getattr(self._pool, "running", True):
+                    raise
+                self._retried = True
+                log.warning("compile worker pool exited mid-job; starting another")
+                AsyncCompile._discard_process_pool(self._pool)
+                self._pool, self._future = self._submit()
+
+
 class AsyncCompile:
     """Where long work is sent, and whether the workers are ready.
 
@@ -265,10 +293,29 @@ class AsyncCompile:
         if getattr(pool, "running", True):
             return pool
         log.warning("compile worker pool exited; starting another")
+        cls._discard_process_pool(pool)
+        return cls.process_pool()
+
+    @classmethod
+    def _discard_process_pool(cls, pool: AnyPool) -> None:
+        """Forget a pool so the next job starts a fresh sidecar."""
+
         cls.process_pool.cache_clear()
         cls._ready_future = None
         _pool_set.discard(pool)
-        return cls.process_pool()
+
+    @classmethod
+    def _submit_to_live_pool(cls, fn: Any, *args: Any) -> tuple[AnyPool, Future[Any]]:
+        """Hand a job to a running sidecar, starting one when there is none.
+
+        The pool that carries a job can also die *while* it runs, which fails
+        the job through no fault of its own.  The pair returned here is what
+        lets the caller tell the two apart and offer the work again.
+        """
+
+        pool = cls._live_process_pool()
+        return pool, pool.submit(fn, *args)
+
 
     @classmethod
     def warm_pool(cls) -> None:
@@ -417,16 +464,18 @@ class AsyncCompile:
             extra_config = {
                 "use_static_triton_launcher": config.use_static_triton_launcher,
             }
-            task = self._live_process_pool().submit(
-                _worker_compile_triton,
-                load_kernel,
-                extra_env,
-                extra_config,
+            job = _RestartingJob(
+                lambda: self._submit_to_live_pool(
+                    _worker_compile_triton,
+                    load_kernel,
+                    extra_env,
+                    extra_config,
+                )
             )
 
             def get_result() -> Any:
                 try:
-                    kernel, _elapsed_us = task.result()
+                    kernel, _elapsed_us = job.result()
                 except SubprocException as e:
                     raise e.with_name(kernel_name) from e
                 CompiledTritonKernels.remove_future(source_code)
@@ -439,7 +488,7 @@ class AsyncCompile:
                 )
                 return kernel
 
-            future = LambdaFuture(get_result, future=task)
+            future = LambdaFuture(get_result, future=job)
             CompiledTritonKernels.save(source_code, future)
             return future
 

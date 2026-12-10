@@ -150,3 +150,72 @@ def test_utils_detects_a_reassigned_parent(monkeypatch):
     assert utils.has_parent_changed() is False
     monkeypatch.setattr(utils, "_original_parent", os.getppid() + 1)
     assert utils.has_parent_changed() is True
+
+class _Finished:
+    """A job that is already decided: a value, or the failure it ended with."""
+
+    def __init__(self, value=None, error=None):
+        self._value = value
+        self._error = error
+
+    def result(self, timeout=None):
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
+class _Sidecar:
+    def __init__(self, running, job):
+        self.running = running
+        self.job = job
+
+    def submit(self, fn, *args):
+        return self.job
+
+
+def _offered(pools):
+    """The submit function a restarting job calls: the next sidecar in line."""
+
+    def submit():
+        pool = pools.pop(0)
+        return pool, pool.job
+
+    return submit
+
+
+def test_restarting_job_moves_work_off_a_sidecar_that_exited(monkeypatch):
+    from tensorplay.compiler.backends.stax import async_compile
+
+    dead = _Sidecar(False, _Finished(error=RuntimeError("SubprocPool closed")))
+    alive = _Sidecar(True, _Finished(value=("built", 12)))
+    discarded = []
+    monkeypatch.setattr(
+        async_compile.AsyncCompile,
+        "_discard_process_pool",
+        classmethod(lambda cls, pool: discarded.append(pool)),
+    )
+
+    job = async_compile._RestartingJob(_offered([dead, alive]))
+
+    assert job.result() == ("built", 12)
+    # The pool that died is forgotten, so the next job starts a fresh sidecar.
+    assert discarded == [dead]
+
+
+def test_restarting_job_reports_a_failure_from_a_live_sidecar(monkeypatch):
+    from tensorplay.compiler.backends.stax import async_compile
+
+    broken = RuntimeError("worker refused the kernel")
+    alive = _Sidecar(True, _Finished(error=broken))
+    discarded = []
+    monkeypatch.setattr(
+        async_compile.AsyncCompile,
+        "_discard_process_pool",
+        classmethod(lambda cls, pool: discarded.append(pool)),
+    )
+
+    job = async_compile._RestartingJob(_offered([alive]))
+
+    with pytest.raises(RuntimeError, match="worker refused the kernel"):
+        job.result()
+    assert discarded == []
