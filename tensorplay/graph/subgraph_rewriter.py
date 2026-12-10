@@ -79,18 +79,26 @@ def _match_value(
     node_name_match: str,
 ) -> bool:
     if isinstance(pattern_value, Node):
+        if pattern_value.op == "placeholder":
+            # A placeholder stands for whatever the graph supplies there --
+            # which need not be a node: the pattern may be written against a
+            # literal the graph happens to hold at that position.
+            if pattern_value in mapping:
+                existing = mapping[pattern_value]
+                if isinstance(existing, Node) or isinstance(graph_value, Node):
+                    return existing is graph_value
+                return _same_literal(existing, graph_value)
+            if isinstance(graph_value, Node):
+                previous = reverse.get(graph_value)
+                if previous is not None and previous is not pattern_value:
+                    return False
+                reverse[graph_value] = pattern_value
+            mapping[pattern_value] = graph_value
+            return True
         if not isinstance(graph_value, Node):
             return False
-        existing = mapping.get(pattern_value)
-        if existing is not None:
-            return existing is graph_value
-        if pattern_value.op == "placeholder":
-            previous = reverse.get(graph_value)
-            if previous is not None and previous is not pattern_value:
-                return False
-            mapping[pattern_value] = graph_value
-            reverse[graph_value] = pattern_value
-            return True
+        if pattern_value in mapping:
+            return mapping[pattern_value] is graph_value
         if graph_value.op != pattern_value.op or not _same_target(
             pattern_value.target, graph_value.target
         ):
@@ -191,15 +199,16 @@ def _find_matches(
     node_name_match: str,
 ) -> list[Match]:
     output = pattern.output_node.args[0]
-    returning = set(_iter_nodes(output))
+    returning_nodes = list(_iter_nodes(output))
+    returning = set(returning_nodes)
     candidates = [node for node in graph.nodes if node.op not in {"placeholder", "output"}]
     matches: list[Match] = []
     occupied: set[Node] = set()
     for candidate in candidates:
-        mapping: dict[Node, Node] = {}
+        mapping: dict[Node, Any] = {}
         reverse: dict[Node, Node] = {}
         if not _match_value(
-            output,
+            returning_nodes[0],
             candidate,
             mapping,
             reverse,
@@ -207,10 +216,35 @@ def _find_matches(
             node_name_match=node_name_match,
         ):
             continue
+        # A pattern with several results is anchored once per result: the
+        # remaining results must agree with the nodes already pinned down,
+        # which is what ties the results into one match.
+        matched_all = True
+        for extra in returning_nodes[1:]:
+            base_mapping, base_reverse = dict(mapping), dict(reverse)
+            for other in candidates:
+                trial_mapping, trial_reverse = dict(base_mapping), dict(base_reverse)
+                if _match_value(
+                    extra,
+                    other,
+                    trial_mapping,
+                    trial_reverse,
+                    ignore_literals=ignore_literals,
+                    node_name_match=node_name_match,
+                ):
+                    mapping, reverse = trial_mapping, trial_reverse
+                    break
+            else:
+                matched_all = False
+                break
+        if not matched_all:
+            continue
         if not _is_contained(mapping, returning):
             continue
         matched_nodes = {
-            value for key, value in mapping.items() if key.op != "placeholder"
+            value
+            for key, value in mapping.items()
+            if key.op != "placeholder" and isinstance(value, Node)
         }
         if matched_nodes & occupied:
             continue
@@ -290,16 +324,43 @@ def _apply_replacement(
         )
     }
     original_nodes = set(gm.graph.nodes)
-    with gm.graph.inserting_before(match.anchor):
+    returning_nodes = [
+        match.nodes_map.get(node, node)
+        for node in _iter_nodes(pattern.output_node.args[0])
+    ]
+    # Insert ahead of the first thing that reads any result, so the copied
+    # operations are defined before every use of them.
+    position = {node: index for index, node in enumerate(gm.graph.nodes)}
+    readers = [user for node in returning_nodes for user in node.users]
+    insert_point = (
+        min(readers, key=lambda node: position.get(node, len(position)))
+        if readers
+        else match.anchor
+    )
+    with gm.graph.inserting_before(insert_point):
         result_value = gm.graph.graph_copy(replacement, value_map)
-    if isinstance(result_value, tuple) and len(result_value) == 1:
-        result_value = result_value[0]
     if isinstance(result_value, Node):
-        match.anchor.replace_all_uses_with(result_value)
-        match.anchor.erase_node()
-        changed[match.anchor] = result_value
+        result_value = (result_value,)
+    if len(returning_nodes) == 1:
+        single = result_value[0] if isinstance(result_value, tuple) and len(result_value) == 1 else result_value
+        if isinstance(single, Node):
+            returning_nodes[0].replace_all_uses_with(single)
+            returning_nodes[0].erase_node()
+            changed[returning_nodes[0]] = single
+        else:
+            _replace_with_value(returning_nodes[0], single)
     else:
-        _replace_with_value(match.anchor, result_value)
+        if not isinstance(result_value, tuple) or len(result_value) != len(returning_nodes):
+            raise AssertionError(
+                f"returned value count mismatch: {len(returning_nodes)} results "
+                f"replaced by {result_value!r}"
+            )
+        for old, new in zip(returning_nodes, result_value):
+            if not isinstance(new, Node):
+                _replace_with_value(old, new)
+                continue
+            old.replace_all_uses_with(new)
+            changed[old] = new
     removed = dead_code_elimination(gm.graph)
     del removed
     replacements = [node for node in gm.graph.nodes if node not in original_nodes]
