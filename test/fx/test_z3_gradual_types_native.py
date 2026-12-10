@@ -64,6 +64,22 @@ def _tensor_of(traced, node, model):
     return model.eval(z3.Const(str(variable.tvar), tensor_type))
 
 
+def _call_node(traced, name):
+    """The single node calling the function with this name."""
+
+    return next(
+        node
+        for node in traced.graph.nodes
+        if getattr(node.target, "__name__", str(node.target)) == name
+    )
+
+
+def _shape_of(traced, name):
+    model = _model(traced)
+    output = _tensor_of(traced, _call_node(traced, name), model)
+    return [output.arg(index).arg(1).as_long() for index in range(output.num_args())]
+
+
 def _variable_of(traced, node):
     generator = ConstraintGenerator(traced)
     generator.generate_constraints(0)
@@ -641,3 +657,129 @@ def test_consistency_offers_one_branch_per_rank_plus_dynamic():
     # Rewriting the result again must not open new branches.
     transformed, counter = transform_constraint(transformed, counter)
     assert len(transformed.disjuncts) == 5
+
+
+def test_bmm_keeps_the_batch_and_output_columns():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, 2, 3]), y: TensorType([1, 3, 2])):
+            return tp.bmm(x, y)
+
+    assert _shape_of(symbolic_trace(M()), "bmm") == [1, 2, 2]
+
+
+def test_bmm_with_an_unknown_operand_is_still_satisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn, y: TensorType([1, 3, 2])):
+            return tp.bmm(x, y)
+
+    assert _solve(symbolic_trace(M())).check() == z3.sat
+
+
+def test_bmm_with_mismatched_inner_dimensions_is_unsatisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 3, 3]), y: TensorType([1, 3, 2])):
+            return tp.bmm(x, y)
+
+    assert _solve(symbolic_trace(M())).check() == z3.unsat
+
+
+def test_transpose_keeps_the_untouched_dimensions():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([1, 2, 3, 4])):
+            return x.transpose(0, 1)
+
+    assert _shape_of(symbolic_trace(M()), "transpose")[2:] == [3, 4]
+
+
+def test_transpose_of_an_unknown_tensor_is_satisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn):
+            return x.transpose(0, 1)
+
+    assert _solve(symbolic_trace(M())).check() == z3.sat
+
+
+def test_index_select_follows_the_selected_dimension():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2050, 1024]), y: Dyn):
+            return x.index_select(0, y)
+
+    assert _shape_of(symbolic_trace(M()), "index_select")[1] == 1024
+
+
+def test_elementwise_comparison_of_two_unknown_tensors_is_satisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn, y: Dyn):
+            return tp.ne(x, y)
+
+    assert _solve(symbolic_trace(M())).check() == z3.sat
+
+
+def test_cumsum_over_an_out_of_range_axis_is_unsatisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, 4, 3])):
+            return tp.cumsum(x, dim=3)
+
+    assert _solve(symbolic_trace(M())).check() == z3.unsat
+
+
+def test_cumsum_over_the_unknown_leading_axis_is_satisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, 4, 3])):
+            return tp.cumsum(x, dim=0)
+
+    assert _shape_of(symbolic_trace(M()), "cumsum")[1:] == [4, 3]
+
+
+@pytest.mark.parametrize("leading", [True, False])
+def test_adding_one_to_a_queried_dimension(leading):
+    class Right(tp.nn.Module):
+        def forward(self, x: TensorType([2, 4])):
+            return x.to().size()[-1] + 1
+
+    class Left(tp.nn.Module):
+        def forward(self, x: TensorType([2, 4])):
+            return 1 + x.to().size()[-1]
+
+    traced = symbolic_trace((Left if leading else Right)())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+    assert _dimension_of(traced, solver) == 5
+
+
+def test_functional_embedding_appends_the_latent_dimension():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 4]), y: TensorType([Dyn, 1024])):
+            return tp.nn.functional.embedding(x, y)
+
+    assert _shape_of(symbolic_trace(M()), "embedding") == [2, 4, 1024]
+
+
+def test_size_with_an_explicit_axis_reads_the_unknown_dimension():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, 2, Dyn])):
+            return x.size(-1)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+    assert _dimension_of(traced, solver).as_long() != 0
+
+
+def test_view_then_embedding_then_scaling_keeps_the_trailing_dimensions():
+    class M(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = tp.nn.Embedding(256008, 1024, padding_idx=1)
+
+        def forward(self, x: TensorType([2, 4])):
+            size = x.size()
+            view = x.view(-1, size[-1])
+            return self.embed_tokens(view) * 32.0
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = [n for n in traced.graph.nodes if "mul" in str(n.target)][0]
+    output = _tensor_of(traced, node, model)
+    assert output.arg(1).arg(1).as_long() == 4
+    assert output.arg(2).arg(1).as_long() == 1024
