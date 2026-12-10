@@ -585,6 +585,21 @@ class _PQEntry:
     per_input_comm_bytes_gb: tuple[float, ...] = field(compare=False)
 
 
+def _placement_order(placement: Placement) -> tuple[int, int, str]:
+    """Total order over placements.
+
+    The candidates come from sets, whose iteration order is an implementation
+    detail. Sorting makes the neighbour list — and therefore the order in which
+    the search visits transitions, and which of two equally costly strategies
+    wins — reproducible from run to run.
+    """
+    if _is_sharding(placement):
+        return (0, int(placement.dim), type(placement).__name__)
+    if isinstance(placement, Partial):
+        return (1, 0, str(getattr(placement, "reduce_op", "")))
+    return (2, 0, "")
+
+
 def _get_neighbor_placements(
     allowed_sharding: set[Shard | _StridedShard],
     allowed_partial: set[Placement],
@@ -599,19 +614,34 @@ def _get_neighbor_placements(
     }
     neighbors: list[Placement] = []
     if isinstance(current, Replicate):
-        neighbors.extend(value for value in allowed_sharding if value.dim not in right_shards)
-        neighbors.extend(allowed_partial)
+        neighbors.extend(
+            sorted(
+                (value for value in allowed_sharding if value.dim not in right_shards),
+                key=_placement_order,
+            )
+        )
+        neighbors.extend(sorted(allowed_partial, key=_placement_order))
     elif _is_sharding(current):
         if current.dim not in right_shards:
             neighbors.append(Replicate())
             neighbors.extend(
-                value
-                for value in allowed_sharding
-                if value != current and value.dim not in right_shards
+                sorted(
+                    (
+                        value
+                        for value in allowed_sharding
+                        if value != current and value.dim not in right_shards
+                    ),
+                    key=_placement_order,
+                )
             )
     elif isinstance(current, Partial):
         neighbors.append(Replicate())
-        neighbors.extend(value for value in allowed_sharding if value.dim not in right_shards)
+        neighbors.extend(
+            sorted(
+                (value for value in allowed_sharding if value.dim not in right_shards),
+                key=_placement_order,
+            )
+        )
     return neighbors
 
 
