@@ -80,6 +80,12 @@ def _shape_of(traced, name):
     return [output.arg(index).arg(1).as_long() for index in range(output.num_args())]
 
 
+def _typed(traced, name):
+    """The solver constant standing for the type of the placeholder ``name``."""
+
+    return z3.Const(str(_tensor_variable(traced, name)), tensor_type)
+
+
 def _variable_of(traced, node):
     generator = ConstraintGenerator(traced)
     generator.generate_constraints(0)
@@ -783,3 +789,412 @@ def test_view_then_embedding_then_scaling_keeps_the_trailing_dimensions():
     output = _tensor_of(traced, node, model)
     assert output.arg(1).arg(1).as_long() == 4
     assert output.arg(2).arg(1).as_long() == 1024
+
+
+class _Conv(tp.nn.Module):
+    def __init__(self, in_channels, out_channels, kernel, stride, padding, groups, dilation):
+        super().__init__()
+        self.conv = tp.nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            dilation=dilation,
+            groups=groups,
+            bias=False,
+        )
+
+
+def _conv_block():
+    class M(_Conv):
+        def __init__(self):
+            super().__init__(2, 2, 2, 3, 2, 2, 2)
+
+        def forward(self, x: Dyn):
+            return self.conv(tp.reshape(x, (1, 2, 10, 20)))
+
+    return M
+
+
+def test_reshaping_to_three_dimensions_before_conv2d_is_unsatisfiable():
+    class M(_Conv):
+        def __init__(self):
+            super().__init__(2, 2, 2, 3, 2, 2, 2)
+
+        def forward(self, x: Dyn):
+            return self.conv(tp.reshape(x, (1, 2, 10)))
+
+    assert _solve(symbolic_trace(M())).check() == z3.unsat
+
+
+def test_conv2d_after_reshape_matches_eager_execution():
+    module = _conv_block()()
+    reference = module.conv(tp.reshape(tp.rand(1, 2, 10, 20), (1, 2, 10, 20)))
+
+    assert _shape_of(symbolic_trace(_conv_block()()), "conv2d") == list(reference.shape)
+
+
+def test_conv2d_after_reshape_of_a_known_tensor_is_satisfiable():
+    class M(_Conv):
+        def __init__(self):
+            super().__init__(2, 2, 2, 3, 2, 2, 2)
+
+        def forward(self, x: TensorType([20, 20])):
+            return self.conv(tp.reshape(x, (1, -1, 10, 20)))
+
+    assert _solve(symbolic_trace(M())).check() == z3.sat
+
+
+def test_conv_result_can_be_broadcast_with_a_narrower_operand():
+    class Block(_Conv):
+        def __init__(self):
+            super().__init__(2, 2, 2, 3, 2, 2, 2)
+
+        def forward(self, x: Dyn, y: TensorType([4, 1])):
+            return tp.add(self.conv(tp.reshape(x, (1, 2, 10, 20))), y)
+
+    assert _solve(symbolic_trace(Block())).check() == z3.sat
+
+
+def test_conv_result_added_to_its_input_shape_is_unsatisfiable():
+    class M(_Conv):
+        def __init__(self):
+            super().__init__(2, 2, 2, 3, 2, 2, 2)
+
+        def forward(self, x: Dyn, y: TensorType([1, 2, 10, 20])):
+            return tp.add(self.conv(tp.reshape(x, (1, 2, 10, 20))), y)
+
+    assert _solve(symbolic_trace(M())).check() == z3.unsat
+
+
+def test_conv_result_added_to_an_incompatible_operand_is_unsatisfiable():
+    class M(_Conv):
+        def __init__(self):
+            super().__init__(2, 2, 2, 3, 2, 2, 2)
+
+        def forward(self, x: Dyn, y: TensorType([11, 1])):
+            return tp.add(self.conv(tp.reshape(x, (1, 2, 10, 20))), y)
+
+    assert _solve(symbolic_trace(M())).check() == z3.unsat
+
+
+def test_two_convs_with_different_channel_counts_over_one_input():
+    class M(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv1 = tp.nn.Conv2d(2, 2, 2, 2, 2, dilation=2, groups=2, bias=False)
+            self.conv2 = tp.nn.Conv2d(4, 2, 2, 2, 2, dilation=2, groups=2, bias=False)
+            self.relu = tp.nn.ReLU(inplace=True)
+
+        def forward(self, x: Dyn):
+            self.relu(self.conv1(x))
+            return self.relu(self.conv2(x))
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    # The channel count of the source is unconstrained until it is pinned.
+    solver.add(_typed(traced, "x") == tensor_type.tensor4(D(0, 1), D(2, 9), D(0, 2), D(0, 3)))
+    assert solver.check() == z3.unsat
+
+
+@pytest.mark.parametrize("config", [(2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 3, 2, 2, 2)])
+def test_conv2d_of_a_static_tensor_reports_the_eager_spatial_shape(config):
+    in_channels, out_channels, kernel, stride, padding, groups, dilation = config
+
+    class M(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = tp.nn.Conv2d(
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                dilation=dilation,
+                groups=groups,
+                bias=False,
+            )
+
+        def forward(self, x: TensorType([1, 2, 10, 20])):
+            return self.conv(x)
+
+    reference = M().conv(tp.rand(1, 2, 10, 20))
+
+    traced = symbolic_trace(M())
+    assert _shape_of(traced, "conv2d") == [1, 2] + list(reference.shape)[2:]
+
+
+def test_conv2d_of_an_unknown_tensor_keeps_the_batch_dimension():
+    class M(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = tp.nn.Conv2d(2, 2, 2, 2, 2, dilation=2, groups=2, bias=False)
+
+        def forward(self, x: Dyn):
+            return self.conv(x)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    batch, channels, height, width = z3.Ints("b c h w")
+    solver.add(
+        _typed(traced, "x") == tensor_type.tensor4(D(1, batch), D(1, channels), D(1, height), D(1, width))
+    )
+    assert solver.check() == z3.sat
+
+    # A rank-three source cannot be consumed by a 2d convolution.
+    other = z3.Solver()
+    other.add(transform_all_constraints(traced, counter=0))
+    other.add(_typed(traced, "x") == tensor_type.tensor3(D(1, batch), D(1, channels), D(1, height)))
+    assert other.check() == z3.unsat
+
+
+def test_addition_pads_a_vector_to_a_matrix():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn]), y: TensorType([Dyn, Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    length = z3.Int("n")
+    solver.add(_typed(traced, "x") == tensor_type.tensor1(D(1, length)))
+    assert solver.check() == z3.sat
+
+
+def test_addition_pads_the_leading_operand_with_a_trailing_vector():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, Dyn]), y: TensorType([Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second, third = z3.Ints("a b c")
+    solver.add(_typed(traced, "x") == tensor_type.tensor2(D(1, first), D(1, second)))
+    solver.add(_typed(traced, "y") == tensor_type.tensor1(D(0, third)))
+    assert solver.check() == z3.sat
+
+    solver.add(second > 1)
+    assert solver.check() == z3.sat
+
+    output = _tensor_of(traced, _call_node(traced, "add"), solver.model())
+    assert output.arg(1).arg(0).as_long() != 0
+
+
+def test_addition_of_a_stretched_dimension_stays_unknown():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, 1]), y: TensorType([Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second, third = z3.Ints("a b c")
+    solver.add(second != 0)
+    solver.add(_typed(traced, "x") == tensor_type.tensor2(D(0, first), D(second, 1)))
+    solver.add(_typed(traced, "y") == tensor_type.tensor1(D(0, third)))
+    assert solver.check() == z3.sat
+
+    output = _tensor_of(traced, _call_node(traced, "add"), solver.model())
+    assert output.arg(0).arg(0).as_long() == 0
+    assert output.arg(1).arg(0).as_long() == 0
+
+
+def test_addition_broadcasts_a_stretched_column():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 1]), y: TensorType([3])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    output = _tensor_of(traced, _call_node(traced, "add"), model)
+    assert [output.arg(index).arg(1).as_long() for index in range(2)] == [2, 3]
+
+
+def test_addition_of_a_matrix_with_a_mismatched_vector_is_unsatisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 2]), y: TensorType([3])):
+            return tp.add(x, y)
+
+    assert _solve(symbolic_trace(M())).check() == z3.unsat
+
+
+def test_addition_of_rank_three_operands_ties_the_trailing_dimension():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, Dyn, Dyn]), y: TensorType([Dyn, Dyn, Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second, third, fourth, fifth = z3.Ints("a b c d e")
+    solver.add(_typed(traced, "x") == tensor_type.tensor3(D(1, first), D(1, 1), D(1, second)))
+    solver.add(_typed(traced, "y") == tensor_type.tensor3(D(1, third), D(1, fourth), D(1, fifth)))
+    assert solver.check() == z3.sat
+
+    solver.add(second == 5)
+    assert solver.check() == z3.sat
+    solver.add(fifth == 6)
+    assert solver.check() == z3.unsat
+
+
+def test_addition_of_a_vector_with_a_rank_three_tensor_pads_the_vector():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn]), y: TensorType([Dyn, Dyn, Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second, third, fourth = z3.Ints("a b c d")
+    solver.add(_typed(traced, "x") == tensor_type.tensor1(D(1, first)))
+    solver.add(_typed(traced, "y") == tensor_type.tensor3(D(1, second), D(1, third), D(1, fourth)))
+    assert solver.check() == z3.sat
+
+    solver.add(first == 4)
+    solver.add(fourth == 5)
+    assert solver.check() == z3.unsat
+
+
+def test_padding_a_vector_up_to_rank_four_rejects_a_matrix_operand():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn]), y: TensorType([Dyn, Dyn, Dyn, Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second, third = z3.Ints("a b c")
+    solver.add(_typed(traced, "x") == tensor_type.tensor2(D(first, second), D(second, third)))
+    assert solver.check() == z3.unsat
+
+
+def test_padding_a_vector_up_to_rank_four_accepts_matching_trailing_dims():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn]), y: TensorType([Dyn, Dyn, Dyn, Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    length, a, b, c, d = z3.Ints("n a b c d")
+    solver.add(_typed(traced, "x") == tensor_type.tensor1(D(length, 1)))
+    solver.add(length >= 0)
+    assert solver.check() == z3.sat
+
+    solver.add(_typed(traced, "y") == tensor_type.tensor4(D(0, a), D(0, b), D(0, c), D(0, d)))
+    assert solver.check() == z3.sat
+
+
+def test_joining_an_unknown_tensor_with_rank_four_ties_the_trailing_dim():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn, y: TensorType([Dyn, Dyn, Dyn, Dyn])):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    one, two, three, four, five, six, seven = z3.Ints("a b c d e f g")
+    solver.add(_typed(traced, "x") == tensor_type.tensor1(D(one, seven)))
+    solver.add(one == 1)
+    assert solver.check() == z3.sat
+
+    solver.add(_typed(traced, "y") == tensor_type.tensor4(D(0, two), D(0, three), D(0, four), D(six, five)))
+    assert solver.check() == z3.sat
+
+    solver.add(six == 1)
+    assert solver.check() == z3.sat
+
+    solver.add(five != 1, seven != 1)
+    assert solver.check() == z3.sat
+
+
+def test_adding_two_unknown_vectors_requires_matching_lengths():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn, y: Dyn):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second = z3.Ints("a b")
+    solver.add(_typed(traced, "x") == tensor_type.tensor1(D(1, first)))
+    solver.add(_typed(traced, "y") == tensor_type.tensor1(D(1, second)))
+    assert solver.check() == z3.sat
+
+    solver.add(first == 1, second == 2)
+    assert solver.check() == z3.sat
+
+    other = z3.Solver()
+    other.add(transform_all_constraints(traced, counter=0))
+    other.add(_typed(traced, "x") == tensor_type.tensor1(D(1, first)))
+    other.add(_typed(traced, "y") == tensor_type.tensor1(D(1, second)))
+    other.add(first == 4, second == 5)
+    assert other.check() == z3.unsat
+
+
+def test_reshape_with_an_inferred_dimension_requires_divisibility():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn):
+            return tp.reshape(x, (2, -1))
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    length = z3.Int("n")
+    solver.add(_typed(traced, "x") == tensor_type.tensor1(D(1, length)))
+    assert solver.check() == z3.sat
+
+    solver.add(z3.Or([length == 2, length == 4, length == 9]))
+    assert solver.check() == z3.sat
+
+    solver.add(length == 9)
+    assert solver.check() == z3.unsat
+
+
+def test_reshape_rejects_a_source_of_the_target_rank():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn])):
+            return tp.reshape(x, (2, -1))
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second = z3.Ints("a b")
+    solver.add(_typed(traced, "x") == tensor_type.tensor2(D(1, first), D(1, second)))
+    assert solver.check() == z3.unsat
+
+
+@pytest.mark.parametrize("target", [(2, 3), (2, 3, 1, 1)])
+def test_reshape_to_a_static_target_pins_the_element_count(target):
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn):
+            return tp.reshape(x, target)
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    length = z3.Int("n")
+    solver.add(_typed(traced, "x") == tensor_type.tensor1(D(1, length)))
+    assert solver.check() == z3.sat
+    assert solver.model()[length].as_long() == 6
+
+    solver.add(length != 6)
+    assert solver.check() == z3.unsat
