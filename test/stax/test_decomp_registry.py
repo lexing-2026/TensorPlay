@@ -942,17 +942,21 @@ def test_nll_loss_decomposition_reductions_and_ignore_index():
     scores = _t(4, 6)
     target = tp.tensor([0, 3, 5, 2])
     weight = _unit(6)
+    # An unreduced result keeps one entry per row and a reduced one is a plain
+    # number, so the whole result is compared rather than an entry of it.
     for reduction in (0, 1, 2):
         got = fn(scores, target, None, reduction, -100)
         expected = ops.nll_loss.default(scores, target, None, reduction, -100)
-        assert tp.allclose(got[0], expected[0], rtol=1e-5, atol=1e-6)
+        assert got.shape == expected.shape
+        assert tp.allclose(got, expected, rtol=1e-5, atol=1e-6)
     got = fn(scores, target, weight, 2, -100)
     expected = ops.nll_loss.default(scores, target, weight, 2, -100)
-    assert tp.allclose(got[0], expected[0], rtol=1e-5, atol=1e-6)
+    assert tp.allclose(got, expected, rtol=1e-5, atol=1e-6)
     ignored = tp.tensor([0, -100, 5, 2])
     got = fn(scores, ignored, None, 0, -100)
     expected = ops.nll_loss.default(scores, ignored, None, 0, -100)
-    assert tp.allclose(got[0], expected[0], rtol=1e-5, atol=1e-6)
+    assert tp.allclose(got, expected, rtol=1e-5, atol=1e-6)
+    assert got[1].item() == expected[1].item()
 
 
 def test_alpha_dropout_decomposition_edges():
