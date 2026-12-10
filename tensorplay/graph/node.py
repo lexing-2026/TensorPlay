@@ -215,12 +215,33 @@ def map_aggregate(value: Any, fn: Callable[[Any], Any]) -> Any:
 
 _side_effectful_targets: set[Any] = {operator.setitem, builtins.setattr, builtins.delattr}
 
+# Callables registered as effectful by a caller rather than by their own name or
+# schema, e.g. an operator whose effect is only known to the program using it.
+_side_effectful_functions: set[Any] = set()
+
+
+class _EffectfulRegistration:
+    """Handle that removes an effectful registration again."""
+
+    def __init__(self, target: Any) -> None:
+        self.target = target
+
+    def destroy(self) -> None:
+        _side_effectful_functions.discard(self.target)
+
+
+def register_effectful_op(target: Any) -> _EffectfulRegistration:
+    """Keep nodes calling ``target`` alive even when nothing reads them."""
+
+    _side_effectful_functions.add(target)
+    return _EffectfulRegistration(target)
+
 
 def has_side_effect(target: Any) -> bool:
     """Return whether a callable is marked as changing observable state."""
 
     try:
-        if target in _side_effectful_targets:
+        if target in _side_effectful_targets or target in _side_effectful_functions:
             return True
     except TypeError:
         pass

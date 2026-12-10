@@ -73,10 +73,14 @@ class FoldedGraphModule(GraphModule):
         if self.has_folding_been_run:
             raise RuntimeError("constant folding has already run")
         values = self.const_subgraph_module()
+        _record_tensor_meta(self, self.const_folded_attrs_name, values)
         if isinstance(self.root, dict):
             self.root[self.const_folded_attrs_name] = values
         else:
             setattr(self.root, self.const_folded_attrs_name, values)
+        # The placeholder copy was dropped at construction time, so the graph's
+        # attribute read is served from here once the value exists.
+        self.__dict__[self.const_folded_attrs_name] = values
         self.has_folding_been_run = True
 
 
@@ -155,6 +159,59 @@ def get_unique_attr_name_in_module(module: GraphModule, name: str) -> str:
     return candidate
 
 
+def _call_module_foldable(
+    graph_module: GraphModule,
+    node: Node,
+    skip_folding_node_fn: Callable[[Node], bool] | None,
+    is_impure_node: Callable[[Node], bool] | None,
+) -> bool:
+    """A child graph folds as a whole, so every node inside it must qualify."""
+
+    try:
+        child = graph_module.get_submodule(str(node.target))
+    except (AttributeError, KeyError):
+        try:
+            child = _get_attr(graph_module.root, str(node.target))
+        except AttributeError:
+            return False
+    graph = getattr(child, "graph", None)
+    if graph is None:
+        return True
+    for inner in graph.nodes:
+        if inner.op in {"placeholder", "output"}:
+            continue
+        if skip_folding_node_fn is not None and skip_folding_node_fn(inner):
+            return False
+        if is_impure_node is not None and is_impure_node(inner):
+            return False
+        if inner.is_impure():
+            return False
+    return True
+
+
+def _record_tensor_meta(module: GraphModule, attr_name: str, values: Any) -> None:
+    """Give the folded reads the metadata their values now justify."""
+
+    from ..passes.shape_prop import _extract_tensor_metadata
+
+    def record(node: Node, value: Any) -> None:
+        if hasattr(value, "shape") and "tensor_meta" not in node.meta:
+            node.meta["tensor_meta"] = _extract_tensor_metadata(value)
+
+    for node in module.graph.nodes:
+        if node.op != "get_attr" or str(node.target) != attr_name:
+            continue
+        record(node, values)
+        if not isinstance(values, (tuple, list)):
+            continue
+        for user in node.users:
+            if user.op != "call_function" or user.target is not operator.getitem:
+                continue
+            index = user.args[1] if len(user.args) > 1 else None
+            if isinstance(index, int) and 0 <= index < len(values):
+                record(user, values[index])
+
+
 def split_const_subgraphs(
     module: Any,
     skip_folding_node_fn: Callable[[Node], bool] | None = None,
@@ -183,6 +240,11 @@ def split_const_subgraphs(
             if callable(value) and not hasattr(value, "shape"):
                 continue
             constants.add(node)
+        elif node.op == "call_module":
+            if _call_module_foldable(
+                graph_module, node, skip_folding_node_fn, is_impure_node
+            ):
+                constants.add(node)
         elif set(node.all_input_nodes).issubset(constants):
             constants.add(node)
     folded_nodes = [node for node in graph_module.graph.nodes if node in constants and node.op != "get_attr"]
