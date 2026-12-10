@@ -116,19 +116,19 @@ def test_module_to_nested_dict_keeps_tensors_and_nested_children():
 
 def test_constant_shapes_are_reported_as_static():
     tracked = track_dynamism_across_examples([{"x": tp.ones(2, 3)}, {"x": tp.ones(2, 3)}])
-    assert tracked == {"x": {"Lx": (False, False)}}
+    assert tracked == {"x": {"L['x']": (False, False)}}
 
 
 def test_varying_dimension_is_marked():
     tracked = track_dynamism_across_examples([{"x": tp.ones(2, 3)}, {"x": tp.ones(5, 3)}])
-    assert tracked == {"x": {"Lx": (True, False)}}
+    assert tracked == {"x": {"L['x']": (True, False)}}
 
 
 def test_positional_inputs_are_keyed_by_index():
     tracked = track_dynamism_across_examples(
         [(tp.ones(2, 3), 1), (tp.ones(2, 5), 2)]
     )
-    assert tracked == {0: {"L0": (False, True)}, 1: {"L1": (True,)}}
+    assert tracked == {0: {"L[0]": (False, True)}, 1: {"L[1]": (True,)}}
 
 
 def test_scalars_count_as_a_single_dimension():
@@ -144,10 +144,10 @@ def test_state_dict_entries_are_expanded_through_the_self_key():
     entries = tracked["self"]
     # Parameter entries are reached through the described sub-dictionary, and
     # the same tensor is also visible as a plain attribute.
-    assert entries["Lself_parametersweight"] == (False, False)
-    assert entries["Lself_parametersbias"] == (False,)
-    assert entries["Lselfweight"] == (False, False)
-    assert entries["Lselfin_features"] == (False,)
+    assert entries["L['self']['_parameters']['weight']"] == (False, False)
+    assert entries["L['self']['_parameters']['bias']"] == (False,)
+    assert entries["L['self']['weight']"] == (False, False)
+    assert entries["L['self']['in_features']"] == (False,)
 
 
 # --- meta conversion ------------------------------------------------------------------------
