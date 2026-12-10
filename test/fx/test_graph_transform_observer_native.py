@@ -5,11 +5,16 @@ same observation applied through the helper wrappers.  The observer only records
 what a clean exit leaves behind, so a failing transformation reports nothing.
 """
 
+import copy
+import os
+import tempfile
+
 import pytest
 
 import tensorplay as tp
 from tensorplay.graph import subgraph_rewriter, symbolic_trace
 from tensorplay.graph.passes.graph_transform_observer import GraphTransformObserver
+from tensorplay.graph.traceback import NodeSourceAction
 
 
 class _NegateThenAdd(tp.nn.Module):
@@ -104,3 +109,109 @@ def test_successive_replacements_chain_through_the_observer():
         subgraph_rewriter.replace_pattern(traced, _relu, _cos)
     assert any(name.startswith("cos") for name in second.created_nodes)
     assert any(name.startswith("relu") for name in second.erased_nodes)
+
+
+def test_graph_round_trip_is_written_next_to_the_pass():
+    traced = symbolic_trace(_NegateThenAdd())
+    log_url = tempfile.mkdtemp()
+
+    with GraphTransformObserver(traced, "replace_neg_with_relu", log_url=log_url) as observer:
+        subgraph_rewriter.replace_pattern(traced, _negate, _relu)
+        assert "relu" in observer.created_nodes
+        assert "neg" in observer.erased_nodes
+
+    current = GraphTransformObserver.get_current_pass_count()
+    assert os.path.isfile(
+        os.path.join(log_url, f"pass_{current}_replace_neg_with_relu_input_graph.dot")
+    )
+    assert os.path.isfile(
+        os.path.join(log_url, f"pass_{current}_replace_neg_with_relu_output_graph.dot")
+    )
+
+
+def test_observer_hooks_are_released_after_the_pass():
+    traced = symbolic_trace(_NegateThenAdd())
+
+    with GraphTransformObserver(traced, "replace_neg_with_relu") as observer:
+        subgraph_rewriter.replace_pattern(traced, _negate, _relu)
+        assert "relu" in observer.created_nodes
+        assert "neg" in observer.erased_nodes
+
+    assert traced._replace_hooks == []
+    assert traced._create_node_hooks == []
+    assert traced._erase_node_hooks == []
+    assert traced._deepcopy_hooks == []
+
+
+def test_replacement_is_recorded_as_the_origin_of_the_new_node():
+    traced = symbolic_trace(_NegateThenAdd())
+
+    with GraphTransformObserver(traced, "replace_neg_with_relu"):
+        subgraph_rewriter.replace_pattern(traced, _negate, _relu)
+
+    relu = next(node for node in traced.graph.nodes if node.name == "relu")
+    origin = relu.meta["from_node"]
+    assert len(origin) == 1
+    assert origin[0].name == "neg"
+    assert origin[0].target == str(tp.neg)
+    assert origin[0].pass_name == "replace_neg_with_relu"
+    assert origin[0].graph_id == id(traced.graph)
+    assert origin[0].action == [NodeSourceAction.REPLACE, NodeSourceAction.CREATE]
+
+
+def test_successive_replacements_form_a_chain():
+    traced = symbolic_trace(_NegateThenAdd())
+
+    with GraphTransformObserver(traced, "replace_neg_with_relu"):
+        subgraph_rewriter.replace_pattern(traced, _negate, _relu)
+    with GraphTransformObserver(traced, "replace_relu_with_cos"):
+        subgraph_rewriter.replace_pattern(traced, _relu, _cos)
+
+    cos = next(node for node in traced.graph.nodes if node.name == "cos")
+    origin = cos.meta["from_node"]
+    assert len(origin) == 1
+    assert origin[0].name == "relu"
+    assert origin[0].target == str(tp.relu)
+    assert origin[0].pass_name == "replace_relu_with_cos"
+    assert origin[0].action == [NodeSourceAction.REPLACE, NodeSourceAction.CREATE]
+
+    earlier = origin[0].from_node
+    assert len(earlier) == 1
+    assert earlier[0].name == "neg"
+    assert earlier[0].target == str(tp.neg)
+    assert earlier[0].pass_name == "replace_neg_with_relu"
+
+
+def test_a_copy_taken_while_observing_starts_without_hooks():
+    traced = symbolic_trace(_NegateThenAdd())
+
+    with GraphTransformObserver(traced, "copy"):
+        copied = copy.deepcopy(traced)
+
+    assert [node.name for node in copied.graph.nodes] == [
+        node.name for node in traced.graph.nodes
+    ]
+    assert copied._replace_hooks == []
+    assert copied._create_node_hooks == []
+    assert copied._erase_node_hooks == []
+    assert copied._deepcopy_hooks == []
+
+
+def test_replacing_every_use_records_the_origin_once():
+    class M(tp.nn.Module):
+        def forward(self, x):
+            shared = tp.add(x, 1)
+            return tp.mul(shared, 2), tp.mul(shared, 3)
+
+    traced = symbolic_trace(M())
+    add = next(node for node in traced.graph.nodes if node.name == "add")
+
+    with GraphTransformObserver(traced, "rewrite_add"):
+        with traced.graph.inserting_before(add):
+            replacement = traced.graph.call_function(tp.add, add.args)
+        add.replace_all_uses_with(replacement)
+        replacement.name = "new_add"
+
+    assert len(replacement.meta["from_node"]) == 1
+    assert replacement.meta["from_node"][0].name == "add"
+    assert replacement.meta["from_node"][0].pass_name == "rewrite_add"
