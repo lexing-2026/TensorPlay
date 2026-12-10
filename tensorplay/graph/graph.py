@@ -1894,8 +1894,18 @@ class Graph:
         code = self._python_code("self" if root_module is None else root_module, **kwargs)
         return code.src if root_module is None else code
 
-    def eliminate_dead_code(self) -> int:
-        return dead_code_elimination(self)
+    def eliminate_dead_code(
+        self, is_impure_node: Callable[[Node], bool] | None = None
+    ) -> int:
+        """Drop nodes that cannot reach the output.
+
+        A node the operation metadata does not mark as effectful can still have
+        an effect the caller knows about -- writing through an ``out=`` buffer
+        the schema leaves undeclared, for instance.  ``is_impure_node`` names
+        such nodes so they are kept together with what they consume.
+        """
+
+        return dead_code_elimination(self, is_impure_node)
 
     def lint(self) -> None:
         positions = self._index
@@ -2030,10 +2040,14 @@ class Graph:
         return result
 
 
-def dead_code_elimination(graph: Graph) -> int:
+def dead_code_elimination(
+    graph: Graph, is_impure_node: Callable[[Node], bool] | None = None
+) -> int:
     live: set[Node] = set()
     worklist = list(graph.outputs)
     worklist.extend(node for node in graph.nodes if node.is_impure())
+    if is_impure_node is not None:
+        worklist.extend(node for node in graph.nodes if is_impure_node(node))
     while worklist:
         node = worklist.pop()
         if node in live:

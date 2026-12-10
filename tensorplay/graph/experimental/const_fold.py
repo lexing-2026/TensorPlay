@@ -124,7 +124,7 @@ def _inline_module(
     call_node.replace_all_uses_with(replacement)
     module.graph.erase_node(call_node)
     if run_dce:
-        module.graph.eliminate_dead_code()
+        module.graph.eliminate_dead_code(is_impure_node)
     module.delete_submodule(inline_mod_name)
     return mapping
 
@@ -214,7 +214,7 @@ def split_const_subgraphs(
     for source in folded_nodes:
         source.replace_all_uses_with(replacements[source])
         graph_module.graph.erase_node(source)
-    graph_module.graph.eliminate_dead_code()
+    graph_module.graph.eliminate_dead_code(is_impure_node)
     graph_module.graph.lint()
     graph_module.recompile()
     return FoldedGraphModule(
