@@ -714,7 +714,8 @@ class EnterDeviceContextManagerLine(WrapperLine):
                 idx = self.device_idx
             code.writeline(f"with {V.graph.device_ops.device_guard(idx)}:")
             code.do_indent()
-            code.writeline(V.graph.device_ops.set_device(idx))
+            if not V.graph.device_ops.device_guard_sets_device():
+                code.writeline(V.graph.device_ops.set_device(idx))
 
     def codegen_fx(self, converter: Any) -> FxConversionFunc:
         return converter._generate_enter_device_context_manager

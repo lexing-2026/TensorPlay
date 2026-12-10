@@ -78,6 +78,16 @@ class DeviceOpOverrides:
     def device_guard(self, device_idx) -> str:
         raise NotImplementedError
 
+    def device_guard_sets_device(self) -> bool:
+        """Whether entering the guard is already what makes its device current.
+
+        A wrapper that enters a guard and then names the device again pays for
+        a call that cannot change anything.  A device whose guard only opens a
+        scope says so here, and keeps the explicit call inside it.
+        """
+
+        return False
+
     def current_device_idx_expr(self) -> str:
         # A wrapper compiled once and run on any device has to read the device
         # it is on when it runs, not the one it was compiled for.  A device that
@@ -155,6 +165,12 @@ class CudaDeviceOpOverrides(DeviceOpOverrides):
 
     def device_guard(self, device_idx) -> str:
         return f"tp.cuda._DeviceGuard({device_idx})"
+
+    def device_guard_sets_device(self) -> bool:
+        # Entering this guard makes its device current, and leaving it puts the
+        # previous one back, so a call to name the device afterwards would find
+        # it already named.
+        return True
 
     def current_device_idx_expr(self) -> str:
         return "tp.cuda.current_device()"
