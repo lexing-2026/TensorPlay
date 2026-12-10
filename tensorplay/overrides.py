@@ -136,8 +136,18 @@ def _native_method(name: str) -> Callable[..., Any]:
     return cast(Callable[..., Any], method)
 
 
+# The dispatch entry points are resolved once.  Looking the native method up on
+# every call costs more than the call itself, and these run on every Python-level
+# operator boundary -- several times per call on the attention and normalization
+# paths that a decode loop repeats for each layer.
+_NATIVE_METHODS: dict[str, Callable[..., Any]] = {}
+
+
 def _native_call(name: str, *args: Any, **kwargs: Any) -> Any:
-    return _native_method(name)(*args, **kwargs)
+    method = _NATIVE_METHODS.get(name)
+    if method is None:
+        method = _NATIVE_METHODS[name] = _native_method(name)
+    return method(*args, **kwargs)
 
 
 def _native_state() -> int:
