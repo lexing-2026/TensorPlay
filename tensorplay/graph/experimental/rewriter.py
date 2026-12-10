@@ -5,8 +5,8 @@ import copy
 import functools
 import inspect
 import textwrap
-from types import FunctionType
-from typing import Any, cast
+from types import FunctionType, MethodType
+from typing import Any
 
 from ..annotate import annotate
 from ..graph import Graph
@@ -109,7 +109,17 @@ def _rewrite(fn: Any) -> Any:
                     pass
             for name, child in module.named_children():
                 rewritten.add_module(name, rewrite_module(child))
-            rewritten.forward = AST_Rewriter().rewrite(cast(FunctionType, module.forward))
+            # Reading ``forward`` off an instance yields a bound method, so the
+            # plain function is taken from the instance dict or the class and
+            # the rewritten one is bound back to the copied module.
+            forward = vars(module).get("forward")
+            if not isinstance(forward, FunctionType):
+                forward = getattr(type(module), "forward", None)
+            if not isinstance(forward, FunctionType):
+                raise TypeError(
+                    f"expected a Python forward, got {type(forward).__name__}"
+                )
+            rewritten.forward = MethodType(AST_Rewriter().rewrite(forward), rewritten)
             return rewritten
 
         return rewrite_module(fn)
