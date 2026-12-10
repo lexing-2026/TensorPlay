@@ -36,8 +36,11 @@ _TEMPLATES: dict[str, str] = {
     "sub": "({0} - {1})",
     "mul": "({0} * {1})",
     "truediv": "({0} / {1})",
-    "floordiv": "({0} // {1})",
-    "mod": "({0} % {1})",
+    # A quotient the region asked to round down is written as the call it is:
+    # the operator is ambiguous about which of the integer divisions it means,
+    # and the language will not pick one for us.
+    "floordiv": "T.floordiv({0}, {1})",
+    "mod": "T.floormod({0}, {1})",
     "pow": "T.pow({0}, {1})",
     "neg": "(-{0})",
     "abs": "T.abs({0})",
@@ -294,10 +297,19 @@ class TileLangOverrides(OpOverrides):
 
     @staticmethod
     def signbit(x):
-        """Whether a value's sign bit is set, which negative zero shares."""
+        """Whether a value's sign bit is set, which negative zero shares.
+
+        Only a floating point value has a second sign for zero, so only a
+        floating point value is asked which side of it a division falls on; an
+        integer has the one sign, and comparing it is asking the same question.
+        """
 
         name = tl_dtype(getattr(x, "dtype", None) or tp.float32)
-        return f"({x} == T.{name}(0) and 1 / {x} < 0) or {x} < 0"
+        if not name.startswith(("float", "bfloat")):
+            return f"({x} < T.{name}(0))"
+        return (
+            f"({x} == T.{name}(0) and T.{name}(1) / {x} < 0) or {x} < 0"
+        )
 
     @staticmethod
     def sign(x):

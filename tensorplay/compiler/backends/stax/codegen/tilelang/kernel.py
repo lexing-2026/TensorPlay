@@ -132,6 +132,52 @@ def _substituted(
     return line
 
 
+def _assigned(line: str) -> set[str]:
+    """The values one line gives a name to."""
+
+    assigned, sign, _ = line.partition("=")
+    if not sign:
+        return set()
+    return set(_TEMP.findall(assigned))
+
+
+def _needed(line: str) -> set[str]:
+    """The values one line reaches for."""
+
+    assigned, sign, rest = line.partition("=")
+    return set(_TEMP.findall(rest if sign else assigned))
+
+
+def _ordered(lines: list[str]) -> list[str]:
+    """The lines, with each value written before the line that reaches for it.
+
+    A read and the value it is taken under are written from two parts of a body,
+    and the parts are not always written in the order they depend on each other:
+    a read under a condition reaches for the condition, which is computed with
+    the value.  Writing them in the order they are ready is what keeps the body
+    a body.
+    """
+
+    defined = {name for line in lines for name in _assigned(line)}
+    written: set[str] = set()
+    out: list[str] = []
+    pending = list(lines)
+    while pending:
+        for index, line in enumerate(pending):
+            if _needed(line) & defined <= written:
+                out.append(line)
+                written |= _assigned(line)
+                pending.pop(index)
+                break
+        else:
+            # Nothing is ready, so the lines depend on each other in a circle or
+            # on a value from outside the body; either way the order they came
+            # in is the order they are written in.
+            out.extend(pending)
+            break
+    return out
+
+
 def _flatten(lines: list[str], names: dict[str, str], *, invariant: bool = False) -> list[str]:
     """A body's lines, with what an earlier body computed written into them.
 
@@ -152,7 +198,7 @@ def _flatten(lines: list[str], names: dict[str, str], *, invariant: bool = False
             written = line.split("=", 1)[1].strip()
             names[name] = written
             local[written] = name
-    return out
+    return _ordered(out)
 
 
 
@@ -965,11 +1011,13 @@ class TileLangKernel(Kernel):
         grid = (self.numel + self.block - 1) // self.block
         if self.rnumel is None:
             body = self._body_block(
-                [
-                    *(self.loads.getvalue().splitlines()),
-                    *(self.compute.getvalue().splitlines()),
-                    *(self.stores.getvalue().splitlines()),
-                ],
+                _ordered(
+                    [
+                        *(self.loads.getvalue().splitlines()),
+                        *(self.compute.getvalue().splitlines()),
+                        *(self.stores.getvalue().splitlines()),
+                    ]
+                ),
                 indent=3,
             )
             return self._programme(
