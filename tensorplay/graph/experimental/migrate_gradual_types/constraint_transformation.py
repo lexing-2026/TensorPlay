@@ -185,6 +185,20 @@ def generate_binconstraint_t(constraint: Constraint, counter: int) -> tuple[Cons
 @register_transformation_rule(BinConstraintD)
 def generate_binconstraint_d(constraint: Constraint, counter: int) -> tuple[Constraint, int]:
     assert isinstance(constraint, BinConstraintD)
+    if constraint.op == op_precision:
+        if isinstance(constraint.lhs, int):
+            return BinConstraintD(constraint.lhs, constraint.rhs, op_eq), counter
+        if constraint.lhs == Dyn:
+            return T(), counter
+        return constraint, counter
+    if constraint.op == op_consistency:
+        # Consistent dimensions are either equal or interchangeable with an
+        # unknown size.
+        return Disj([
+            BinConstraintD(constraint.lhs, constraint.rhs, op_eq),
+            BinConstraintD(constraint.rhs, Dyn, op_eq),
+            BinConstraintD(constraint.lhs, Dyn, op_eq),
+        ]), counter
     return constraint, counter
 
 
@@ -222,8 +236,22 @@ def generate_gub(constraint: Constraint, counter: int) -> tuple[Constraint, int]
 
 @register_transformation_rule(DGreatestUpperBound)
 def generate_d_gub(constraint: Constraint, counter: int) -> tuple[Constraint, int]:
+    """The bound of two dimensions is known once one of them is."""
+
     assert isinstance(constraint, DGreatestUpperBound)
-    return constraint, counter
+    left_unknown = Conj([
+        BinConstraintD(constraint.rhs1, Dyn, op_eq),
+        BinConstraintD(constraint.res, constraint.rhs2, op_eq),
+    ])
+    right_unknown = Conj([
+        BinConstraintD(constraint.rhs2, Dyn, op_eq),
+        BinConstraintD(constraint.res, constraint.rhs1, op_eq),
+    ])
+    both_known = Conj([
+        BinConstraintD(constraint.rhs2, constraint.rhs1, op_eq),
+        BinConstraintD(constraint.res, constraint.rhs1, op_eq),
+    ])
+    return Disj([left_unknown, right_unknown, both_known]), counter
 
 
 @register_transformation_rule(CalcConv)

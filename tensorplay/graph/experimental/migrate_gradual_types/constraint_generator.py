@@ -207,9 +207,18 @@ def get_attr_inference_rule(
     n: Node, symbols: _SymbolDict, constraints: list[Constraint], counter: int
 ) -> tuple[list[Constraint], int]:
     source = _require_node(n.args[0], "get_attr receiver")
+    if n.args[1] == "ndim":
+        # The rank query, written as an attribute read rather than a call.
+        return dim_inference_rule(n, symbols, constraints, counter)
     output, counter = gen_tvar(counter)
     symbols[n] = output
     if n.args[1] == "device":
+        return [BinConstraintT(symbols[source], output, op_eq)], counter
+    if n.args[1] == "shape":
+        # The shape tuple is modelled as the tensor itself; indexing it below
+        # yields one dimension.
+        return [BinConstraintT(_tensor(n.args[0], symbols), output, op_eq)], counter
+    if n.args[1] == "dtype":
         return [BinConstraintT(symbols[source], output, op_eq)], counter
     raise NotImplementedError(f"attribute inference is not implemented for {n.args[1]!r}")
 

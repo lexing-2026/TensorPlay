@@ -259,8 +259,11 @@ def transform_all_constraints_trace_time(
     if not isinstance(condition, BinConstraintD) or not isinstance(condition.lhs, BVar) or not is_bool_expr(condition.rhs):
         raise TypeError("the final graph constraint is not a boolean condition")
     condition_rhs, counter = iterate_till_fixed_point(condition.rhs, counter)
-    base, counter = transform_to_z3(reduced, counter, {})
-    positive, _ = transform_to_z3(condition_rhs, counter, {})
+    # One dimension table for both sides, so a dimension that appears in the
+    # graph constraints and in the condition denotes the same variable.
+    dimensions: dict[int, int] = {}
+    base, counter = transform_to_z3(reduced, counter, dimensions)
+    positive, _ = transform_to_z3(condition_rhs, counter, dimensions)
     return z3.And(base, positive), z3.And(base, z3.Not(positive))
 
 
