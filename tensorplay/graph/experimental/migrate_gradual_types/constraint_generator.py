@@ -324,6 +324,9 @@ def equality_inference_rule(
         return [BinConstraintT(output, TensorType(dims), op_eq)], counter
     if isinstance(first, (tuple, list)):
         return [BinConstraintT(output, TensorType([_dim(item, symbols) for item in first]), op_eq)], counter
+    if all(isinstance(item, int) and not isinstance(item, bool) for item in n.args):
+        # A freshly created tensor carries the size it was asked for.
+        return [BinConstraintT(output, TensorType([_dim(item, symbols) for item in n.args]), op_eq)], counter
     raise NotImplementedError(f"cannot infer shape-preserving target {n.target!r}")
 
 
@@ -489,6 +492,9 @@ def getitem_inference_rule(
                 Conj([Disj([GetItem(rank, index, output, source) for rank in range(1, MAX_TENSOR_RANK + 1)]), BinConstraintD(0, output, op_leq)]),
             ])
         ], counter
+    if index is None or isinstance(index, slice):
+        # A bare new axis or span is the one-element form of a tuple index.
+        index = (index,)
     if isinstance(index, tuple):
         output, counter = gen_tvar(counter)
         symbols[n] = output
@@ -514,6 +520,15 @@ def _comparison_rule(
         result, counter = gen_bvar(counter)
         symbols[n] = result
         return [BinConstraintD(result, BinConstraintD(left, right, op), op_eq)], counter
+    if isinstance(left, TVar) and isinstance(right, (int, float, bool)):
+        # Comparing against a literal keeps the shape of the tensor operand.
+        output, counter = gen_tvar(counter)
+        symbols[n] = output
+        return [BinConstraintT(left, output, op_eq)], counter
+    if isinstance(right, TVar) and isinstance(left, (int, float, bool)):
+        output, counter = gen_tvar(counter)
+        symbols[n] = output
+        return [BinConstraintT(right, output, op_eq)], counter
     raise RuntimeError("comparison operands have incompatible inferred sorts")
 
 
