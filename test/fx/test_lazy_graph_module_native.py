@@ -6,7 +6,10 @@ graph in between must still take effect, and the deferred state must survive
 pickling.
 """
 
+import importlib.util
 import pickle
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -218,3 +221,52 @@ def test_flag_is_restored_after_the_context():
     with _use_lazy_graph_module(True):
         assert _get_graph_module_cls() is _LazyGraphModule
     assert _get_graph_module_cls() is GraphModule
+
+
+def _load_folder_module(folder):
+    """Import the module that ``to_folder`` wrote and hand back the graph module."""
+
+    path = Path(folder) / "module.py"
+    spec = importlib.util.spec_from_file_location("module.FxModule", path.absolute())
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded.GraphModule
+
+
+class _FolderModule(tp.nn.Module):
+    """Holder with a nested sequential, a parameter and a numeric-named one."""
+
+    def __init__(self, features=10):
+        super().__init__()
+        self.seq = tp.nn.Sequential(tp.nn.Linear(features, features), tp.nn.ReLU())
+        self.a = tp.nn.Parameter(tp.randn(features))
+        setattr(self, "0", tp.nn.Parameter(tp.randn(features)))
+
+    def forward(self, x):
+        return self.seq.forward(x) + self.a + getattr(self, "0")
+
+
+def test_to_folder_keeps_nested_modules_and_parameters(deferred):
+    features = 10
+    module = _FolderModule(features)
+    graph_module = symbolic_trace(module)
+
+    with TemporaryDirectory() as folder:
+        graph_module.to_folder(folder)
+        loaded = _load_folder_module(folder)
+
+    sample = tp.randn(100, features)
+    assert tp.allclose(loaded(sample), graph_module(sample))
+
+
+def test_to_folder_keeps_a_sequential_module(deferred):
+    features = 10
+    module = tp.nn.Sequential(tp.nn.Linear(features, features))
+    graph_module = symbolic_trace(module)
+
+    with TemporaryDirectory() as folder:
+        graph_module.to_folder(folder)
+        loaded = _load_folder_module(folder)
+
+    sample = tp.randn(100, features)
+    assert tp.allclose(loaded(sample), graph_module(sample))
