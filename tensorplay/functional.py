@@ -4318,15 +4318,19 @@ def unfold_backward(grad_output, input_sizes, dim, size, step, *, out=None):
 def threshold(input, threshold, value, *, out=None):
     if out is not None:
         if _graph_state._TRACE_DEPTH:
-            _captured = _capture_call(threshold, (input, threshold, value), {'out': out})
+            _captured = _capture_call(_threshold_op, (input, threshold, value), {'out': out})
             if _captured is not None:
                 return _captured
         return _C.threshold(self=input, threshold=threshold, value=value, out=out)
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(threshold, (input, threshold, value), {})
+        _captured = _capture_call(_threshold_op, (input, threshold, value), {})
         if _captured is not None:
             return _captured
     return _C.threshold(self=input, threshold=threshold, value=value)
+
+# The threshold parameter shadows the module attribute of the same name, so the
+# capture target has to be named separately once the definition exists.
+_threshold_op = threshold
 
 def relu6(input, *, out=None):
     if out is not None:
@@ -15401,12 +15405,16 @@ def _pad_enum(input, pad, mode, value=None):
 
 def pad(input, pad, mode='constant', value=None):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(pad, (input, pad, mode, value), {})
+        _captured = _capture_call(_pad_op, (input, pad, mode, value), {})
         if _captured is not None:
             return _captured
     if isinstance(pad, int) and not isinstance(pad, bool):
         pad = [pad]
     return _C.pad(input, pad, mode, value)
+
+# The pad argument shadows the module attribute of the same name, so the capture
+# target has to be named separately once the definition exists.
+_pad_op = pad
 
 def _upsample_bilinear2d_aa(input, output_size, align_corners, scale_factors, *, out=None):
     if out is not None:
