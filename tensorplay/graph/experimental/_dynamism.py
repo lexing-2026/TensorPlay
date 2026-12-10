@@ -101,6 +101,18 @@ def _shape_of(value: Any) -> tuple[Any, ...] | None:
         return None
 
 
+def _render_path(path: tuple[Any, ...]) -> str:
+    """Render a leaf path the way an input spec would spell it."""
+
+    text = "L"
+    for part in path:
+        if isinstance(part, str):
+            text += f"['{part}']"
+        else:
+            text += f"[{part}]"
+    return text
+
+
 def track_dynamism_across_examples(example_inputs: list[Any]) -> dict[Any, Any]:
     tracking: dict[tuple[Any, ...], list[set[Any]]] = {}
     for example in example_inputs:
@@ -124,7 +136,7 @@ def track_dynamism_across_examples(example_inputs: list[Any]) -> dict[Any, Any]:
         if not path:
             continue
         key = path[0]
-        rendered = "L" + "".join(str(part) for part in path)
+        rendered = _render_path(path)
         result.setdefault(key, {})[rendered] = tuple(
             len(values) > 1 for values in dimensions
         )
