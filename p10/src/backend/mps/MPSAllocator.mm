@@ -120,6 +120,9 @@ class MPSAllocatorImpl final : public IMPSAllocator {
     block->requested_size = size;
     block->in_use = true;
     m_current_allocated_memory += block->size;
+    m_peak_allocated_memory = std::max(m_peak_allocated_memory, m_current_allocated_memory);
+    m_peak_total_allocated_memory =
+        std::max(m_peak_total_allocated_memory, m_total_allocated_memory);
     m_ptr_to_block[block->cpu_ptr] = block;
     return block;
   }
@@ -198,6 +201,27 @@ class MPSAllocatorImpl final : public IMPSAllocator {
     return [m_device recommendedMaxWorkingSetSize];
   }
 
+  size_t getPeakAllocatedMemory() const override {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_peak_allocated_memory;
+  }
+
+  size_t getPeakTotalAllocatedMemory() const override {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_peak_total_allocated_memory;
+  }
+
+  void resetPeakMemoryStats() override {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_peak_allocated_memory = m_current_allocated_memory;
+    m_peak_total_allocated_memory = m_total_allocated_memory;
+  }
+
+  double getMemoryFraction() const override {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_memory_fraction;
+  }
+
   // Caps the process at `fraction` times the device's recommended working set.
   // A request that would cross the cap is rejected after dropping every cached
   // buffer, so the cap reflects memory that is actually in use.
@@ -208,6 +232,7 @@ class MPSAllocatorImpl final : public IMPSAllocator {
                fraction);
     }
     std::lock_guard<std::mutex> lock(m_mutex);
+    m_memory_fraction = fraction;
     m_max_total_allowed_size =
         fraction == 0.0
             ? std::numeric_limits<size_t>::max()
@@ -309,6 +334,12 @@ class MPSAllocatorImpl final : public IMPSAllocator {
   MTLDevice_t m_device;
   const size_t m_alignment;
   size_t m_low_watermark_limit;
+  // Peak figures since resetPeakMemoryStats(), for the memory statistics the
+  // device module reports.
+  size_t m_peak_allocated_memory = 0;
+  size_t m_peak_total_allocated_memory = 0;
+  // Fraction last passed to setMemoryFraction(); 0 means no cap.
+  double m_memory_fraction = 0.0;
   // Per-process ceiling on total Metal bytes, set by setMemoryFraction().
   size_t m_max_total_allowed_size = std::numeric_limits<size_t>::max();
   mutable std::mutex m_mutex;

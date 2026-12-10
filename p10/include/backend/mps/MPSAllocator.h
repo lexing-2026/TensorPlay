@@ -48,6 +48,15 @@ class P10_API IMPSAllocator : public Allocator {
   // How far, in megabytes, the live allocations still sit below the low
   // watermark limit used to detect memory pressure. Zero is the limit itself.
   virtual ssize_t getLowWatermarkValue() const = 0;
+  // Peak bytes owned by live tensors since the last reset.
+  virtual size_t getPeakAllocatedMemory() const = 0;
+  // Peak bytes handed out to Metal since the last reset, cached buffers
+  // included.
+  virtual size_t getPeakTotalAllocatedMemory() const = 0;
+  // Drops both peaks to the current figures.
+  virtual void resetPeakMemoryStats() = 0;
+  // The fraction most recently passed to setMemoryFraction(); 0 means no cap.
+  virtual double getMemoryFraction() const = 0;
   // Returns a previously allocated block to the pool for reuse.
   virtual void freeBuffer(void* ptr) = 0;
   // Returns the MTLBuffer backing `ptr` as an opaque pointer (bit-castable
