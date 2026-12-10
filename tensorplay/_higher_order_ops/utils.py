@@ -395,7 +395,62 @@ def validate_subgraph_args_types(lifted_args: tuple[Any, ...] | list[Any]) -> No
         )
 
 
-def lift_closed_over_tensors(graphs: Sequence[Any]) -> list[Tensor]:
+def _standing_nodes(tracer: Any) -> dict[int, Any]:
+    """The nodes of a trace, keyed by the tensor each one's value is."""
+
+    samples = getattr(tracer, "_node_samples", None)
+    graph = getattr(tracer, "graph", None)
+    if not samples or graph is None:
+        return {}
+    standing: dict[int, Any] = {}
+    for node in graph.nodes:
+        sample = samples.get(node.name)
+        if isinstance(sample, Tensor):
+            standing.setdefault(id(sample), node)
+    return standing
+
+
+def enclosing_values(
+    tracer: Any, args: tuple, kwargs: dict
+) -> tuple[tuple, dict]:
+    """Spell a closed-over tensor as the value the enclosing trace gives it.
+
+    A piece traced on its own -- a branch, a loop body -- reads the tensors it
+    closes over as themselves, and the operator holding it takes them back as
+    further inputs.  The trace around the piece already stands for a tensor it
+    reads, and taking that tensor once more as a constant would leave a
+    gradient that reaches it with nothing to flow into: the operator would be
+    differentiated only with respect to constants.  So a tensor the trace
+    already stands for is recorded as that value, and one it does not is left
+    to be captured as a constant.
+    """
+
+    standing = _standing_nodes(tracer)
+    if not standing:
+        return args, kwargs
+
+    def swap(value: Any) -> Any:
+        if not isinstance(value, Tensor):
+            return value
+        node = standing.get(id(value))
+        return value if node is None else tracer.proxy(node)
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, tuple):
+            items = [walk(item) for item in value]
+            return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items()}
+        return swap(value)
+
+    return walk(args), walk(kwargs)
+
+
+def lift_closed_over_tensors(
+    graphs: Sequence[Any], tracer: Any = None
+) -> list[Any]:
     """Turn the tensors traced subgraphs close over into trailing inputs.
 
     A function handed to an operator may read a tensor it was not given -- a
@@ -407,15 +462,28 @@ def lift_closed_over_tensors(graphs: Sequence[Any]) -> list[Tensor]:
     same order for every subgraph so that one argument list fits all of them;
     a subgraph that does not read one takes it and leaves it unused.
 
-    Returns the tensors, for the caller to append to the operator's inputs.
+    What is handed over is the enclosing trace's own value of the tensor when
+    it has one: a weight the surrounding program reads is a value of that
+    program, and taking it again as a constant would cut the operator off from
+    where the weight came from -- the gradient of the weight would have nowhere
+    to flow.  A tensor the trace does not stand for stays a tensor of its own.
+
+    Returns the values, for the caller to append to the operator's inputs.
     """
 
-    lifted: list[Tensor] = []
+    lifted: list[Any] = []
     position: dict[int, int] = {}
 
     def _tensor_read(gm: Any, node: Any) -> Tensor | None:
         if node.op != "get_attr":
             return None
+        # What the node stands for, where the capture kept the value it was
+        # given beside the snapshot the body runs on: the snapshot is a copy,
+        # and handing it over would leave the tensor the program reads with no
+        # way to be reached from the operator.
+        held = node.meta.get("held_value")
+        if isinstance(held, Tensor):
+            return held
         value = functools.reduce(getattr, node.target.split("."), gm)
         return value if isinstance(value, Tensor) else None
 
@@ -450,7 +518,16 @@ def lift_closed_over_tensors(graphs: Sequence[Any]) -> list[Tensor]:
                 node.replace_all_uses_with(inputs[position[id(value)]])
                 graph.erase_node(node)
         gm.recompile()
-    return lifted
+
+    if tracer is None:
+        return lifted
+    standing = _standing_nodes(tracer)
+    if not standing:
+        return lifted
+    return [
+        tracer.proxy(standing[id(value)]) if id(value) in standing else value
+        for value in lifted
+    ]
 
 
 def has_user_subclass(args, allowed_subclasses) -> bool:

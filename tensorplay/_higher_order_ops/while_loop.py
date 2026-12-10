@@ -467,7 +467,7 @@ def trace_while_loop(
 
     # A tensor either piece closes over is handed to both as one more input,
     # read from the program on every call rather than held by the pieces.
-    closed_over = lift_closed_over_tensors([cond_graph, body_graph])
+    closed_over = lift_closed_over_tensors([cond_graph, body_graph], tracer)
     args = (cond_graph, body_graph, carried_inputs, (*additional_inputs, *closed_over))
     proxy_args = unwrap_proxy(args)
     out_proxy = tracer.create_proxy("call_function", op, proxy_args, {})

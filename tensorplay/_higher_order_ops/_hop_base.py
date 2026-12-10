@@ -184,6 +184,9 @@ class HigherOrderOperator:
             _recorded_whole.depth -= 1
         with disable_proxy_modes_tracing():
             args, kwargs = self.traced_arguments(args, kwargs)
+            from tensorplay._higher_order_ops.utils import enclosing_values
+
+            args, kwargs = enclosing_values(tracer, args, kwargs)
         tracer.record(self, args, kwargs, out)
         return out
 

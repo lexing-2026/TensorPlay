@@ -345,10 +345,15 @@ class PythonKeyTracer(Tracer):
             self.root = _ConstantHolder()
         # The value is kept as a snapshot: the body works on real values, so a
         # later in-place operation would otherwise rewrite a constant that
-        # earlier operations were recorded against.
+        # earlier operations were recorded against.  What the node stands for
+        # is still the value it was given, which is kept beside the snapshot
+        # for a reader that hands the capture back as an input of the operator
+        # holding this body.
         setattr(self.root, name, tensor.clone() if _is_tensor(tensor) else tensor)
         node = self.graph.get_attr(name)
         self.track(tensor, node)
+        if _is_tensor(tensor):
+            node.meta["held_value"] = tensor
         return node
 
     def create_arg(self, value: Any) -> Any:

@@ -264,7 +264,7 @@ def trace_map(
 
     # A tensor the body closes over is handed to it as one more input, so a
     # gradient taken through the map reaches it.
-    closed_over = lift_closed_over_tensors([body_graph])
+    closed_over = lift_closed_over_tensors([body_graph], tracer)
     args = (body_graph, tuple(xs), (*pos_args, *closed_over))
     proxy_args = unwrap_proxy(args)
     out_proxy = tracer.create_proxy("call_function", func_overload, proxy_args, {})

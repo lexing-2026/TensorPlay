@@ -364,7 +364,7 @@ def trace_scan(
 
     # A tensor the body closes over is handed to it as one more input, so a
     # gradient taken through the scan reaches it.
-    closed_over = lift_closed_over_tensors([combine_graph])
+    closed_over = lift_closed_over_tensors([combine_graph], tracer)
     args = (combine_graph, init, xs, (*additional_inputs, *closed_over))
     proxy_args = unwrap_proxy(args)
     out_proxy = tracer.create_proxy("call_function", func_overload, proxy_args, {})

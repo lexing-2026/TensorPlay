@@ -313,7 +313,7 @@ def trace_cond(
     true_graph.meta["hop_graph_name"] = true_name
     false_graph.meta["hop_graph_name"] = false_name
 
-    closed_over = lift_closed_over_tensors([true_graph, false_graph])
+    closed_over = lift_closed_over_tensors([true_graph, false_graph], tracer)
     args = (pred, true_graph, false_graph, (*operands, *closed_over))
     proxy_args = unwrap_proxy(args)
     out_proxy = tracer.create_proxy("call_function", func_overload, proxy_args, {})
