@@ -473,6 +473,12 @@ class WalkTest(unittest.TestCase):
     def test_a_walk_of_a_three_dimensional_space(self):
         self.assert_walks(lambda x: x.cumsum(1), tp.randn(8, 16, 32, device="cuda"))
 
+    def test_a_walk_whose_axis_does_not_fill_a_share_of_the_block(self):
+        # The walked axis is padded out with the identity of its combination,
+        # which for a running sum is a zero: the points it adds are not written.
+        self.assert_walks(lambda x: x.cumsum(-1), tp.randn(1, 1000, device="cuda"))
+        self.assert_walks(lambda x: x.cumsum(1), tp.randn(37, 129, device="cuda"))
+
     def test_a_walk_a_reduction_reads(self):
         # The walk leaves its answer in place, so the fold after it reads that
         # rather than a copy of it, and the two are one launch.

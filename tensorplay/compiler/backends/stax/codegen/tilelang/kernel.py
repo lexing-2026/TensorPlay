@@ -1263,6 +1263,14 @@ class TileLangKernel(Kernel):
         # fold, so it changes nothing but the shape the layout is chosen for.
         width = 4
         padded = folded if folded % width == 0 else folded + width - folded % width
+        if self._walked:
+            # A walk is dealt out over the block's threads, one share each, so
+            # the axis it walks is padded to a share of them.  The padding of a
+            # walk is the identity of its combination -- a zero for a running
+            # sum -- so the points it adds change no answer.
+            share = self._launch_threads()
+            if padded % share:
+                padded += share - padded % share
         # One tile serves every fold of the region, and it is held in the widest
         # type any of them accumulates in.
         held = (
@@ -1380,12 +1388,11 @@ class TileLangKernel(Kernel):
         # and one that answers one point per output is written out of the tile's
         # first column, where each output's own point is.
         if self._walked and self._epilogue_extents is not None:
-            # What comes after a walk is written over the points the walk named,
-            # and the part that answers every folded point names them by their
-            # point in the space instead.  Which axis of that space was walked
-            # is only visible in what the bodies read, and a walk leaves the
-            # tile it walked rather than a buffer the other body reads, so the
-            # two bodies share no read to settle it: the group is left whole.
+            # A walk leaves the tile it walked rather than a buffer, and what
+            # follows decides the axis it walked from what the bodies read: with
+            # the walk's own answer as its only read there is nothing to decide
+            # it with, so the group goes whole to the writer that names the
+            # points itself.
             raise UnsupportedTileLangKernel(
                 "a walk followed by a part that answers every folded point is "
                 "written by the other writer"
