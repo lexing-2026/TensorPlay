@@ -350,16 +350,18 @@ def test_the_working_width_is_preserved(name, dtype):
 
 @pytest.mark.parametrize("name", ALL)
 @pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
-def test_narrow_float_inputs_are_widened_to_float32(name, dtype):
-    # The recurrence accumulates in float32; a narrower input cannot hold
-    # intermediate terms of a high degree, so the answer comes back widened.
+def test_narrow_float_inputs_keep_their_width(name, dtype):
+    # The recurrence accumulates in float32, but only the arithmetic is
+    # widened: the answer narrows back to the caller's dtype, so a half input
+    # returns half.  The tolerance follows the storage width of that answer.
     points = tp.tensor(POINTS, dtype=dtype)
     got = getattr(tp, name)(points, tp.tensor(3, dtype=tp.int64))
 
-    assert got.dtype == tp.float32
+    assert got.dtype == dtype
     widened = _numpy(points)
+    tolerance = 2e-2 if dtype == tp.bfloat16 else 2e-3
     np.testing.assert_allclose(_numpy(got), _reference(name, 3, widened),
-                               rtol=1e-5, atol=1e-6)
+                               rtol=tolerance, atol=tolerance)
 
 
 @pytest.mark.parametrize("name", ALL)
