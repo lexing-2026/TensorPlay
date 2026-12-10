@@ -59,6 +59,37 @@ def _same_target(left: Any, right: Any) -> bool:
     return isinstance(result, bool) and result
 
 
+def _attribute_value(node: Node) -> Any:
+    """The value a ``get_attr`` node reads from its owning module."""
+
+    module = getattr(node.graph, "owning_module", None)
+    if module is None:
+        raise AttributeError("graph has no owning module")
+    value: Any = module
+    for part in str(node.target).split("."):
+        value = getattr(value, part)
+    return value
+
+
+def _attributes_match(pattern_node: Node, graph_node: Node) -> bool:
+    """Attribute reads match by the kind of value, not by attribute name."""
+
+    if not isinstance(pattern_node.target, str) or not isinstance(graph_node.target, str):
+        return False
+    try:
+        left = _attribute_value(pattern_node)
+        right = _attribute_value(graph_node)
+    except (AttributeError, TypeError):
+        return _same_target(pattern_node.target, graph_node.target)
+    if type(left) is not type(right):
+        return False
+    # Tensor-valued attributes (parameters and buffers) match by kind; their
+    # concrete contents are irrelevant to the shape of the subgraph.
+    if hasattr(left, "shape") and hasattr(right, "shape"):
+        return True
+    return _same_literal(left, right)
+
+
 def _same_literal(left: Any, right: Any) -> bool:
     if type(left) is not type(right):
         return False
@@ -99,9 +130,12 @@ def _match_value(
             return False
         if pattern_value in mapping:
             return mapping[pattern_value] is graph_value
-        if graph_value.op != pattern_value.op or not _same_target(
-            pattern_value.target, graph_value.target
-        ):
+        if graph_value.op != pattern_value.op:
+            return False
+        if pattern_value.op == "get_attr":
+            if not _attributes_match(pattern_value, graph_value):
+                return False
+        elif not _same_target(pattern_value.target, graph_value.target):
             return False
         if node_name_match and graph_value.name != node_name_match:
             return False
