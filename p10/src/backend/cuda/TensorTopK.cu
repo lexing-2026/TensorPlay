@@ -5,9 +5,6 @@
 #include "CUDAContext.h"
 #include "CUDARuntime.h"
 #include <cuda_runtime.h>
-#include <cub/device/device_scan.cuh>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
 #include "ScanUtils.cuh"
 #include "SortingRadixSelect.cuh"
 #include "SortUtils.cuh"
@@ -43,14 +40,6 @@ __global__ void topk_fill_segment_offsets(
   if (index <= rows) offsets[index] = index * length;
 }
 
-
-// Key equality for the segmented scan: a small functor instead of a
-// standard-library predicate so it stays callable from device code.
-struct topk_key_equal {
-  __host__ __device__ bool operator()(uint32_t lhs, uint32_t rhs) const {
-    return lhs == rhs;
-  }
-};
 
 const cudaDeviceProp& topk_device_properties() {
   static thread_local cudaDeviceProp properties{};
@@ -173,26 +162,29 @@ constexpr int topk_multiblock_radix_mask = topk_multiblock_radix_size - 1;
 constexpr int topk_multiblock_min_items_per_thread = 4;
 constexpr int topk_multiblock_max_items_per_thread = 64;
 
-template <typename T>
-__global__ void topk_multiblock_fill_kernel(
-    T* __restrict__ output, T value, uint32_t size) {
-  const uint64_t blocks = static_cast<uint64_t>(gridDim.x) * gridDim.y *
-      gridDim.z;
-  const uint64_t first = topk_linear_block_id() * blockDim.x + threadIdx.x;
-  const uint64_t stride = blocks * blockDim.x;
-  for (uint64_t i = first; i < size; i += stride) output[i] = value;
-}
+static_assert(topk_multiblock_radix_size <= topk_multiblock_threads,
+              "the row fold below gives each digit one thread");
 
+// One digit position of the selection, in two phases.  Every tile of a row
+// folds its own portion of that row into a histogram.  The tile that draws the
+// row's last ticket then folds the tiles' histograms into the running per-digit
+// total the next phase reads, and clears the ticket for the next pass.  Folding
+// there instead of in a second kernel removes one launch per digit position;
+// the fold itself is a scan of one histogram, so the tile that runs it only
+// adds a serial tail of that scan's length.
 template <typename T, typename Key, typename IndexType>
 __launch_bounds__(topk_multiblock_threads)
 __global__ void topk_multiblock_digit_counts(
-    const T* __restrict__ input, const uint32_t* __restrict__ ranks,
-    const Key* __restrict__ desired_values, Key desired_mask,
-    uint16_t* __restrict__ counts, uint32_t rows, uint32_t cols,
-    IndexType inner, uint32_t blocks_per_row, int items_per_thread,
-    int digit_pos) {
+    const T* __restrict__ input, const Key* __restrict__ desired_values,
+    Key desired_mask, uint16_t* __restrict__ counts,
+    uint32_t* __restrict__ digit_cum_sum, uint32_t* __restrict__ row_tickets,
+    uint32_t rows, uint32_t cols, IndexType inner, uint32_t blocks_per_row,
+    int items_per_thread, int digit_pos) {
   using Traits = TopKRadixTraits<T>;
+  using Scan = cub::BlockScan<uint32_t, topk_multiblock_radix_size>;
   __shared__ uint32_t digit_counts[topk_multiblock_radix_size];
+  __shared__ typename Scan::TempStorage scan_storage;
+  __shared__ uint32_t folds_row;
   const uint32_t block_index = topk_linear_block_id<uint32_t>();
   const uint32_t num_blocks = rows * blocks_per_row;
   if (block_index >= num_blocks) return;
@@ -232,21 +224,15 @@ __global__ void topk_multiblock_digit_counts(
     counts[block_index * topk_multiblock_radix_size + threadIdx.x] =
         static_cast<uint16_t>(digit_counts[threadIdx.x]);
   }
-  (void)ranks;
-}
-
-// One block per row folds that row's per-block digit histograms into a running
-// total per digit.  Every block of the following pass needs this same total,
-// so computing it once here keeps that pass from re-reading the whole
-// histogram per block.
-template <typename T>
-__launch_bounds__(topk_multiblock_radix_size)
-__global__ void topk_multiblock_digit_cumsum(
-    const uint16_t* __restrict__ counts, uint32_t* __restrict__ digit_cum_sum,
-    uint32_t blocks_per_row) {
-  using Scan = cub::BlockScan<uint32_t, topk_multiblock_radix_size>;
-  __shared__ typename Scan::TempStorage scan_storage;
-  const uint32_t row = blockIdx.x;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const uint32_t ticket = atomicAdd(row_tickets + row, 1u);
+    folds_row = ticket + 1 == blocks_per_row ? 1u : 0u;
+    if (folds_row) row_tickets[row] = 0;
+  }
+  __syncthreads();
+  if (!folds_row) return;
   uint32_t digit_count = 0;
   if (threadIdx.x < topk_multiblock_radix_size) {
     const uint16_t* cursor =
@@ -282,9 +268,9 @@ __global__ void topk_multiblock_within_k_counts(
     const uint32_t* __restrict__ digit_cum_sum,
     const Key* __restrict__ desired_in, const uint32_t* __restrict__ ranks_in,
     Key* __restrict__ desired_out, uint32_t* __restrict__ ranks_out,
-    uint32_t rows, uint32_t blocks_per_row, int digit_pos,
-    bool largest, uint32_t* __restrict__ within_k_counts,
-    T* __restrict__ kth_values) {
+    uint32_t rows, uint32_t cols, uint32_t k, uint32_t blocks_per_row,
+    int digit_pos, bool largest, bool first_pass,
+    uint32_t* __restrict__ within_k_counts, T* __restrict__ kth_values) {
   using Traits = TopKRadixTraits<T>;
   __shared__ Key desired;
   const uint32_t block_index = topk_linear_block_id<uint32_t>();
@@ -292,7 +278,12 @@ __global__ void topk_multiblock_within_k_counts(
   if (block_index >= num_blocks) return;
   const uint32_t row = static_cast<uint32_t>(block_index / blocks_per_row);
   const uint32_t block_in_row = static_cast<uint32_t>(block_index % blocks_per_row);
-  uint32_t rank = __ldg(ranks_in + row);
+  // The rank the selection is looking for, counted from the low end of the
+  // keys: once per pass it narrows to the offset inside the digit the previous
+  // pass settled on, so only the first pass starts from the whole row.
+  const uint32_t rank = first_pass
+      ? (largest ? cols - k + 1 : k)
+      : __ldg(ranks_in + row);
   if (threadIdx.x < topk_multiblock_radix_size) {
     const uint32_t inclusive = __ldg(
         digit_cum_sum + static_cast<size_t>(row) * topk_multiblock_radix_size +
@@ -344,45 +335,21 @@ __global__ void topk_multiblock_within_k_counts(
   if (threadIdx.x == 0) {
     uint32_t total = 0;
     for (int w = 0; w < warps; ++w) total += warp_counts[w];
-    within_k_counts[block_index] += total;
+    if (first_pass) {
+      within_k_counts[block_index] = total;
+    } else {
+      within_k_counts[block_index] += total;
+    }
   }
 }
-
-template <typename Key>
-__global__ void topk_multiblock_kth_counts(
-    const Key* __restrict__ desired, const uint16_t* __restrict__ counts,
-    uint32_t* __restrict__ kth_counts, uint32_t num_blocks,
-    uint32_t blocks_per_row) {
-  const uint64_t grid_blocks = static_cast<uint64_t>(gridDim.x) * gridDim.y *
-      gridDim.z;
-  const uint64_t first = static_cast<uint64_t>(topk_linear_block_id<uint32_t>()) *
-      blockDim.x + threadIdx.x;
-  const uint64_t stride = grid_blocks * blockDim.x;
-  for (uint64_t block_index = first; block_index < num_blocks;
-       block_index += stride) {
-    const uint32_t row = static_cast<uint32_t>(block_index / blocks_per_row);
-    const int digit = static_cast<int>(desired[row] &
-                                       static_cast<Key>(topk_multiblock_radix_mask));
-    kth_counts[block_index] = __ldg(
-        counts + block_index * topk_multiblock_radix_size + digit);
-  }
-}
-
-template <typename Key>
-struct topk_multiblock_block_to_row {
-  uint32_t blocks_per_row;
-  __host__ __device__ uint32_t operator()(uint32_t block) const {
-    return block / blocks_per_row;
-  }
-};
 
 template <typename T, typename Key, typename IndexType>
 __launch_bounds__(topk_multiblock_threads)
 __global__ void topk_multiblock_gather(
     const T* __restrict__ input, T* __restrict__ values,
     int64_t* __restrict__ indices, const T* __restrict__ kth_values,
-    const uint32_t* __restrict__ within_k_counts,
-    const uint32_t* __restrict__ kth_counts, uint32_t rows, uint32_t cols,
+    const Key* __restrict__ desired, const uint16_t* __restrict__ counts,
+    const uint32_t* __restrict__ within_k_counts, uint32_t rows, uint32_t cols,
     IndexType inner, uint32_t blocks_per_row, int items_per_thread,
     IndexType k, bool largest) {
   using Traits = TopKRadixTraits<T>;
@@ -409,12 +376,28 @@ __global__ void topk_multiblock_gather(
                           topk_multiblock_threads - 1) /
                          topk_multiblock_threads);
   const Key kth_key = Traits::encode(topk_load(kth_values + row));
-  uint32_t start_within = block_in_row == 0
-      ? 0 : __ldg(within_k_counts + block_index - 1);
-  const uint32_t total_within =
-      __ldg(within_k_counts + row * blocks_per_row + blocks_per_row - 1);
-  uint32_t start_kth = total_within + (block_in_row == 0
-      ? 0 : __ldg(kth_counts + block_index - 1));
+  // Each tile needs the exclusive prefix of the row's per-tile counts, both for
+  // the entries strictly above the k-th value and for the ones equal to it.
+  // Walking the row's tiles here costs one pass over a histogram already in
+  // cache, and keeps the scan out of a separate launch.
+  const uint32_t digit = static_cast<uint32_t>(__ldg(desired + row) &
+                                               static_cast<Key>(topk_multiblock_radix_mask));
+  uint32_t prefix_within = 0;
+  uint32_t prefix_kth = 0;
+  uint32_t total_within = 0;
+  for (uint32_t tile = 0; tile < blocks_per_row; ++tile) {
+    const uint32_t tile_within =
+        __ldg(within_k_counts + static_cast<size_t>(row) * blocks_per_row + tile);
+    total_within += tile_within;
+    if (tile < block_in_row) {
+      prefix_within += tile_within;
+      prefix_kth += __ldg(
+          counts + (static_cast<size_t>(row) * blocks_per_row + tile) *
+                       topk_multiblock_radix_size + digit);
+    }
+  }
+  uint32_t start_within = prefix_within;
+  uint32_t start_kth = total_within + prefix_kth;
   for (int item = 0; item < items; ++item) {
     const IndexType column = block_base +
         static_cast<IndexType>(item) * topk_multiblock_threads + threadIdx.x;
@@ -541,99 +524,56 @@ void launch_multiblock_topk_impl(const Tensor& input, Tensor& values,
       {static_cast<int64_t>(row_count)}, input.dtype(), input.device());
   Tensor within_k_counts = Tensor::empty(
       {static_cast<int64_t>(block_count)}, DType::UInt32, input.device());
-  Tensor kth_counts = Tensor::empty(
-      {static_cast<int64_t>(block_count)}, DType::UInt32, input.device());
   Tensor digit_cum_sum = Tensor::empty(
       {static_cast<int64_t>(row_count) * topk_multiblock_radix_size},
       DType::UInt32, input.device());
+  // One ticket per row decides which tile folds the row's histograms; the tile
+  // that takes the last ticket puts it back, so a single clear before the pass
+  // loop covers every position.
+  Tensor row_tickets = Tensor::empty(
+      {static_cast<int64_t>(row_count)}, DType::UInt32, input.device());
   TP_CUDA_CHECK(cudaMemsetAsync(
-      within_k_counts.data_ptr<uint32_t>(), 0,
-      static_cast<size_t>(block_count) * sizeof(uint32_t),
+      row_tickets.data_ptr<uint32_t>(), 0,
+      static_cast<size_t>(row_count) * sizeof(uint32_t),
       getCurrentCUDAStream().stream()));
-  const dim3 fill_grid = grid_for((static_cast<uint64_t>(row_count) + 511) / 512);
-  topk_multiblock_fill_kernel<uint32_t>
-      <<<fill_grid, 512, 0,
-         getCurrentCUDAStream().stream()>>>(
-          ranks.data_ptr<uint32_t>(),
-          largest ? column_count - static_cast<uint32_t>(k) + 1
-                  : static_cast<uint32_t>(k),
-          row_count);
-  TP_CUDA_CHECK(cudaGetLastError());
   Key* desired_in = desired.data_ptr<Key>();
   Key* desired_out = desired_in + row_count;
   uint32_t* ranks_in = ranks.data_ptr<uint32_t>();
   uint32_t* ranks_out = ranks_in + row_count;
   Key desired_mask = 0;
   const dim3 block_grid = grid_for(block_count);
+  bool first_pass = true;
   for (int digit_pos = Traits::bit_count - topk_multiblock_radix_bits;
        digit_pos >= 0; digit_pos -= topk_multiblock_radix_bits) {
     topk_multiblock_digit_counts<T, Key, IndexType>
         <<<block_grid, topk_multiblock_threads, 0,
            getCurrentCUDAStream().stream()>>>(
-            input.data_ptr<T>(), ranks_in, desired_in, desired_mask,
-            counts.data_ptr<uint16_t>(), row_count, column_count,
+            input.data_ptr<T>(), desired_in, desired_mask,
+            counts.data_ptr<uint16_t>(), digit_cum_sum.data_ptr<uint32_t>(),
+            row_tickets.data_ptr<uint32_t>(), row_count, column_count,
             static_cast<IndexType>(inner),
             blocks_per_row, items_per_thread, digit_pos);
-    TP_CUDA_CHECK(cudaGetLastError());
-    topk_multiblock_digit_cumsum<T>
-        <<<static_cast<unsigned>(row_count), topk_multiblock_radix_size, 0,
-           getCurrentCUDAStream().stream()>>>(
-            counts.data_ptr<uint16_t>(),
-            digit_cum_sum.data_ptr<uint32_t>(), blocks_per_row);
     TP_CUDA_CHECK(cudaGetLastError());
     topk_multiblock_within_k_counts<T, Key>
         <<<block_grid, topk_multiblock_radix_size, 0,
            getCurrentCUDAStream().stream()>>>(
             counts.data_ptr<uint16_t>(), digit_cum_sum.data_ptr<uint32_t>(),
             desired_in, ranks_in, desired_out,
-            ranks_out, row_count,
-            blocks_per_row, digit_pos, largest,
+            ranks_out, row_count, column_count, static_cast<uint32_t>(k),
+            blocks_per_row, digit_pos, largest, first_pass,
             within_k_counts.data_ptr<uint32_t>(), kth_values.data_ptr<T>());
     TP_CUDA_CHECK(cudaGetLastError());
     std::swap(desired_in, desired_out);
     std::swap(ranks_in, ranks_out);
     desired_mask |= static_cast<Key>(topk_multiblock_radix_mask) << digit_pos;
+    first_pass = false;
   }
-  const dim3 kth_grid = grid_for((static_cast<uint64_t>(row_count) + 255) / 256);
-  topk_multiblock_kth_counts<Key>
-      <<<kth_grid, topk_multiblock_threads, 0,
-         getCurrentCUDAStream().stream()>>>(
-          desired_in, counts.data_ptr<uint16_t>(), kth_counts.data_ptr<uint32_t>(),
-          block_count, blocks_per_row);
-  TP_CUDA_CHECK(cudaGetLastError());
-  TP_CHECK(block_count <= static_cast<uint32_t>(std::numeric_limits<int>::max()),
-           "topk: scan range exceeds device scan limit");
-  // CCCL 3 dropped the cub iterator/Equality shorthands; the thrust
-  // counterparts ship in the same package and carry identical semantics.
-  using Counter = thrust::counting_iterator<uint32_t>;
-  using KeyIterator = thrust::transform_iterator<
-      topk_multiblock_block_to_row<Key>, Counter>;
-  KeyIterator key_iterator(
-      Counter(0), topk_multiblock_block_to_row<Key>{blocks_per_row});
-  size_t scan_bytes = 0;
-  TP_CUDA_CHECK(cub::DeviceScan::InclusiveSumByKey(
-      nullptr, scan_bytes, key_iterator, within_k_counts.data_ptr<uint32_t>(),
-      within_k_counts.data_ptr<uint32_t>(), static_cast<int>(block_count),
-      topk_key_equal{}, getCurrentCUDAStream().stream()));
-  Tensor scan_storage = Tensor::empty(
-      {static_cast<int64_t>(std::max<size_t>(scan_bytes, 1))}, DType::UInt8,
-      input.device());
-  TP_CUDA_CHECK(cub::DeviceScan::InclusiveSumByKey(
-      scan_storage.data_ptr(), scan_bytes, key_iterator,
-      within_k_counts.data_ptr<uint32_t>(), within_k_counts.data_ptr<uint32_t>(),
-      static_cast<int>(block_count), topk_key_equal{},
-      getCurrentCUDAStream().stream()));
-  TP_CUDA_CHECK(cub::DeviceScan::InclusiveSumByKey(
-      scan_storage.data_ptr(), scan_bytes, key_iterator,
-      kth_counts.data_ptr<uint32_t>(), kth_counts.data_ptr<uint32_t>(),
-      static_cast<int>(block_count), topk_key_equal{},
-      getCurrentCUDAStream().stream()));
   topk_multiblock_gather<T, Key, IndexType>
       <<<block_grid, topk_multiblock_threads, 0,
          getCurrentCUDAStream().stream()>>>(
           input.data_ptr<T>(), values.data_ptr<T>(), indices.data_ptr<int64_t>(),
-          kth_values.data_ptr<T>(), within_k_counts.data_ptr<uint32_t>(),
-          kth_counts.data_ptr<uint32_t>(), row_count, column_count,
+          kth_values.data_ptr<T>(), desired_in, counts.data_ptr<uint16_t>(),
+          within_k_counts.data_ptr<uint32_t>(), row_count, column_count,
           static_cast<IndexType>(inner),
           blocks_per_row, items_per_thread, static_cast<IndexType>(k), largest);
   TP_CUDA_CHECK(cudaGetLastError());
