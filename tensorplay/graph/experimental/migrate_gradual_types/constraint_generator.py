@@ -802,7 +802,9 @@ def conv2d_function_inference_rule(
     weight_shape = _param_shape(n.args[1])
     if weight_shape is None or len(weight_shape) != 4:
         raise NotImplementedError("conv2d needs the weight shape")
-    out_channels, in_channels, kernel_height, kernel_width = weight_shape
+    out_channels, per_group_channels, kernel_height, kernel_width = weight_shape
+    groups = _spatial_argument(n, 6, "groups", 1)
+    in_channels = per_group_channels * groups
     source = _tensor(n.args[0], symbols)
     output, counter = gen_tvar(counter)
     symbols[n] = output
@@ -883,7 +885,25 @@ _register_function_names(get_attr_inference_rule, "getattr")
 _register_function_names(bmm_inference_rule, "bmm")
 _register_function_names(index_select_inference_rule, "index_select")
 _register_function_names(expand_inference_rule, "expand")
-_register_function_names(equality_inference_rule, "gelu", "dropout", "softmax", "detach", "to", "int", "long", "contiguous", "ones", "zeros")
+_register_function_names(
+    equality_inference_rule,
+    "gelu",
+    "dropout",
+    "softmax",
+    "detach",
+    "to",
+    "int",
+    "long",
+    "contiguous",
+    "ones",
+    "zeros",
+    "relu",
+    "relu_",
+    "silu",
+    "sigmoid",
+    "tanh",
+    "type_as",
+)
 _register_function_names(transpose_inference_rule, "transpose")
 _register_function_names(type_inference_rule, "type_as")
 _register_function_names(masked_fill_inference_rule, "masked_fill", "masked_fill_")
