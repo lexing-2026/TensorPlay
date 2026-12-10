@@ -28,7 +28,7 @@ import sympy
 
 from ...loops import V
 from ...utils import IndentedBuffer
-from ..common import Kernel
+from ..common import CSEVariable, Kernel, ValueRanges
 from . import driver
 from .overrides import TileLangOverrides, tl_dtype
 
@@ -45,14 +45,28 @@ _INDEX = "xindex"
 #: The name the reduced point is written under, for a body that folds one axis.
 _RINDEX = "rindex"
 
+#: The name the output row of a launch is written under, for an epilogue that
+#: answers every point the fold walked.
+_ROW = "rowindex"
+
 #: The reduce call the language offers for each kind of fold.
-_REDUCERS = {"sum": "T.reduce_sum", "max": "T.reduce_max", "min": "T.reduce_min"}
+_REDUCERS = {
+    "sum": "T.reduce_sum",
+    "max": "T.reduce_max",
+    "min": "T.reduce_min",
+    # A fold over true-or-false is the largest of them, and a fold over
+    # true-and-true is the smallest: one true holds either way.
+    "any": "T.reduce_max",
+    "all": "T.reduce_min",
+}
 
 #: The value a fold starts from, so that padding a tile with it changes nothing.
 _FOLD_IDENTITY = {
     "sum": "T.float32(0.0)",
     "max": "-T.infinity('float32')",
     "min": "T.infinity('float32')",
+    "any": "T.int32(0)",
+    "all": "T.int32(1)",
 }
 
 #: The tile a fold is filled into, and what is left of it once it is folded.
@@ -79,11 +93,67 @@ def _defined_names(*buffers) -> set[str]:
     return names
 
 
-def _defined_names_text(line: str) -> set[str]:
-    """The values one line reaches for."""
+#: The names a body's own point is written under.
+_LOOP_VARIABLE = re.compile(rf"\b(?:{_INDEX}|{_RINDEX}|{_ROW})\b")
 
-    assigned, _, rest = line.partition("=")
-    return set(_TEMP.findall(rest if rest else assigned))
+
+def _substituted(
+    line: str,
+    names: dict[str, str],
+    local: dict[str, str],
+    *,
+    invariant: bool = False,
+) -> str:
+    """A line with the values a body that has already been written named.
+
+    A value this body has already written here is referred to by the name it has
+    here, so a chain of them stays a chain instead of unrolling into one long
+    expression.  A value that is not here yet is written into the line -- unless
+    only values that hold everywhere may be, in which case one that is tied to a
+    point of its own body is refused.
+    """
+
+    assigned, sign, right = line.partition("=")
+    if sign and _TEMP.fullmatch(assigned.strip()):
+        return f"{assigned}{sign}{_substituted(right, names, local, invariant=invariant)}"
+    for name in sorted(names, reverse=True):
+        if name not in line:
+            continue
+        written = names[name]
+        here = local.get(written)
+        if here is None:
+            if invariant and _LOOP_VARIABLE.search(written):
+                raise UnsupportedTileLangKernel(
+                    "a body written after a fold reads a value the fold computed "
+                    f"at a point of its tile ({name}), which is not there afterwards"
+                )
+            here = f"({written})"
+        line = re.sub(rf"\b{name}\b", here, line)
+    return line
+
+
+def _flatten(lines: list[str], names: dict[str, str], *, invariant: bool = False) -> list[str]:
+    """A body's lines, with what an earlier body computed written into them.
+
+    A body is a loop of its own, so the name it wrote is gone by the time the
+    next one runs, and reading it would be reading a value from another point of
+    the space.  Writing the value into the line that reaches for it gives the
+    line the right value at the point that line is itself written at, which is
+    what a second pass over the tile means.
+    """
+
+    out: list[str] = []
+    local: dict[str, str] = {}
+    for line in lines:
+        line = _substituted(line, names, local, invariant=invariant)
+        out.append(line)
+        assigned = line.split("=", 1)[0].strip() if "=" in line else ""
+        for name in _TEMP.findall(assigned):
+            written = line.split("=", 1)[1].strip()
+            names[name] = written
+            local[written] = name
+    return out
+
 
 
 class _SymPrinter(sympy.printing.str.StrPrinter):
@@ -96,7 +166,7 @@ class _SymPrinter(sympy.printing.str.StrPrinter):
     """
 
     def _print_Symbol(self, expr):  # noqa: N802 - sympy's naming
-        if expr.name not in (_INDEX, _RINDEX):
+        if expr.name not in (_INDEX, _RINDEX, _ROW):
             raise UnsupportedTileLangKernel(
                 f"index arithmetic refers to {expr.name!r}, which is not a loop variable"
             )
@@ -262,6 +332,35 @@ class TileLangKernel(Kernel):
         self._folded_names: set[str] = set()
         #: The bodies' own reads and writes, in the order they were asked for.
         self.tiling = {"x": self.numel}
+        #: The points the body being written covers: one per output of the fold,
+        #: or one per point of the space when the epilogue answers them all.
+        self._points = self.numel
+        #: Which axis of the answered space the fold walked, once it is settled.
+        self._rows: int | None = None
+        #: Whether the body being written walks the folded axis itself.
+        self._body_folded = False
+        #: The extents the tile was filled from, which is the folded space
+        #: without the axis that was folded away, and the coordinate names the
+        #: fill body was written with.
+        self._fill_extents: list[int] | None = None
+        self._fill_names: list[sympy.Symbol] = []
+        #: The extents and coordinate names of a body that answers every folded
+        #: point, and which axis of them the fold walked.
+        self._epilogue_extents: list[int] | None = None
+        self._epilogue_names: list[sympy.Symbol] = []
+        #: The first place each body reads a buffer, by buffer name.  The two
+        #: bodies read the same elements, which is what names the folded axis.
+        self._seen: dict[str, sympy.Expr] = {}
+        self._fill_index: dict[str, sympy.Expr] = {}
+        self._epilogue_index: dict[str, sympy.Expr] = {}
+        #: The folds this region has asked for, in the order it asked for them.
+        self._folds: list[dict] = []
+        #: What an earlier fold's epilogue asked for, which is still work of
+        #: this kernel and is kept until the whole body is written.
+        self._pending: list[str] = []
+        #: A buffer one fold answered, and where its answer is held: reading it
+        #: back is reading that register.
+        self._fold_values: dict[str, tuple[int, sympy.Expr]] = {}
 
     @staticmethod
     def _padded(folded: int) -> int:
@@ -320,7 +419,21 @@ class TileLangKernel(Kernel):
         that shape rather than against the flat list.
         """
 
+        # A body starts here, so what the buffers hold belongs to the body
+        # before it: for a region with folds that is an earlier fold's epilogue,
+        # whose work is still work of this kernel and is written out with the
+        # last one.
+        if self._folds:
+            self._pending.extend(self.loads.getvalue().splitlines())
+            self._pending.extend(self.compute.getvalue().splitlines())
+            self._pending.extend(self.stores.getvalue().splitlines())
+            self.loads = IndentedBuffer()
+            self.compute = IndentedBuffer()
+            self.stores = IndentedBuffer()
+
         extents: list[list[int]] = []
+        self._seen = {}
+        self._body_folded = False
         for group in ranges:
             counted = []
             for extent in group:
@@ -342,18 +455,30 @@ class TileLangKernel(Kernel):
                 f"{[len(group) for group in extents]} of them"
             )
         if not extents[1]:
-            # The part written after the fold is one point per output: it has no
-            # folded axis of its own, and its writes are the epilogue's.  A body
-            # that still covers more points than the fold has outputs cannot be
-            # written there -- the folded points are gone, so each of them would
-            # be written once per output instead of once.
+            # The part written after the fold is the epilogue, and it is written
+            # over the points it asks for.  One point per output is the usual
+            # case: the fold's answer is the whole answer.  The other case is a
+            # body that answers every point it folded, one value per point --
+            # a row centred on its own average -- and that body is written over
+            # the tile the fold already filled, one launch per row.
             covered = math.prod(extents[0]) if extents[0] else 1
-            if covered != self.numel:
-                raise UnsupportedTileLangKernel(
-                    f"the part written after the fold covers {covered} points "
-                    f"and the fold has {self.numel} outputs"
-                )
-            return [self._split(extents[0], self.symbol, [ranges[0]])[0], []]
+            if covered == self.numel:
+                self._points = covered
+                return [self._split(extents[0], self.symbol, [ranges[0]])[0], []]
+            if covered == self.space:
+                # Which axis of this space the fold walked is answered by what
+                # the bodies read, not by their shapes, so the coordinates are
+                # named now and the axis is settled once the body has been
+                # written.
+                self._points = covered
+                self._epilogue_extents = extents[0]
+                names = self._split(extents[0], self.symbol, [ranges[0]])[0]
+                self._epilogue_names = names
+                return [names, []]
+            raise UnsupportedTileLangKernel(
+                f"the part written after the fold covers {covered} points, and "
+                f"the fold has {self.numel} outputs over {self.rnumel} points each"
+            )
         if extents[1][0] != self.rnumel:
             raise UnsupportedTileLangKernel(
                 f"the body folds {extents[1][0]} elements and the region folds "
@@ -362,8 +487,105 @@ class TileLangKernel(Kernel):
         # The outputs are the tile's first axis and the folded points its
         # second: the output coordinates come from the flat output point and the
         # folded coordinate *is* the point of the folded loop.
+        self._fill_extents = extents[0]
         outputs = self._split(extents[0], self.symbol, [ranges[0]])
+        self._fill_names = outputs[0]
+        self._body_folded = True
         return [outputs[0], [self.reduction_symbol]]
+
+    def _row_axis(self) -> int:
+        """Which axis of the answered space the fold walked.
+
+        The folded axis is the axis of the answered space that is not an axis of
+        the fold's own space, and a shape that repeats an extent leaves more than
+        one place it could have sat.  What decides between them is the bodies'
+        own reads: the same buffer read by the fill and by the epilogue is the
+        same element, so the axis is the one whose coordinate makes the two
+        reads name the same place.
+        """
+
+        extents = self._epilogue_extents
+        if self._fill_extents is None or extents is None:
+            raise UnsupportedTileLangKernel(
+                "the part written after the fold answers every folded point, and "
+                "the tile it would answer them from was never folded"
+            )
+        shared = sorted(set(self._fill_index) & set(self._epilogue_index))
+        if not shared:
+            raise UnsupportedTileLangKernel(
+                "the part written after the fold answers every folded point, and "
+                "nothing it reads was read before the fold, so which axis was "
+                "folded is not written anywhere"
+            )
+        for position in range(len(extents)):
+            if extents[position] != self.rnumel:
+                continue
+            if extents[:position] + extents[position + 1 :] != self._fill_extents:
+                continue
+            replacements = {}
+            for offset, name in enumerate(self._epilogue_names):
+                if offset < position:
+                    replacements[name] = self._fill_names[offset]
+                elif offset == position:
+                    replacements[name] = self.reduction_symbol
+                else:
+                    replacements[name] = self._fill_names[offset - 1]
+            agrees = all(
+                sympy.expand(
+                    self._epilogue_index[name].subs(replacements)
+                    - self._fill_index[name]
+                )
+                == 0
+                for name in shared
+            )
+            if agrees:
+                return position
+        raise UnsupportedTileLangKernel(
+            "the part written after the fold answers every folded point, and "
+            f"where the folded extent sat among {extents} is not one place"
+        )
+
+    def _held(self, text: str, dtype):
+        """A value that is its own text, with no line written for it.
+
+        A register the kernel allocated is named where it is declared, so a body
+        that reaches for one refers to it by spelling it out rather than by
+        naming a temporary the fold would have had to write.
+        """
+
+        return CSEVariable(text, ValueRanges.unknown(), dtype=dtype, shape=())
+
+    def _point_of_row(self) -> sympy.Expr:
+        """The point of the answered space, from the output row and the fold.
+
+        The tile is one row of outputs by the whole folded extent, and the row is
+        written with the coordinates the output has in the folded space, so the
+        point is those coordinates put back together in the order the answered
+        space keeps them.
+        """
+
+        extents = self._epilogue_extents
+        axis = self._rows
+        row = sympy.Symbol(_ROW, integer=True, nonnegative=True)
+        # The strides are those of the answered space, folded axis included.
+        strides = [1] * len(extents)
+        inner = 1
+        for position in reversed(range(len(extents))):
+            strides[position] = inner
+            inner *= extents[position]
+        # The row is the output's point in the space the fold left, so it walks
+        # that space with the folded axis taken out.
+        coordinates: list[sympy.Expr] = [sympy.S.Zero] * len(extents)
+        inner = 1
+        for position in reversed(range(len(extents))):
+            if position == axis:
+                continue
+            coordinates[position] = (row // inner) % extents[position]
+            inner *= extents[position]
+        coordinates[axis] = self.reduction_symbol
+        return sum(
+            coordinate * stride for coordinate, stride in zip(coordinates, strides)
+        )
 
     def _split(self, flat_extents, symbol, ranges) -> list[list[sympy.Symbol]]:
         """Name each extent's coordinate as arithmetic over one flat point."""
@@ -491,7 +713,7 @@ class TileLangKernel(Kernel):
             return isinstance(term, sympy.floor) or term.func == sympy.floor
 
         replacements = {}
-        for bound, name in ((self.numel, point), (self.rnumel, folded)):
+        for bound, name in ((self._points, point), (self.rnumel, folded)):
             if name is None:
                 continue
             replacements[sympy.Mod(name, bound)] = name
@@ -514,9 +736,11 @@ class TileLangKernel(Kernel):
         After the fold, a body is written once per output and the folded points
         are gone: an element named by one of them no longer exists, and a writer
         that wrote it anyway would write one element of the fold for each output.
+        A body that walks the folded axis itself is inside it again, which is how
+        a second fold of the same space reads what it folds.
         """
 
-        if self._reduction is None:
+        if not self._folds or self._body_folded:
             return False
         return any(
             self.reduction_symbol in sympy.sympify(index).free_symbols
@@ -528,6 +752,12 @@ class TileLangKernel(Kernel):
     def load(self, name: str, index: sympy.Expr):
         """One element read from a buffer, at the point being written."""
 
+        held_fold = self._fold_values.get(name)
+        if held_fold is not None:
+            fold, point = held_fold
+            here = index.subs(self._coordinates) if self._coordinates else index
+            if sympy.expand(here - point) == 0:
+                return self._held(f"{_REDUCED}{fold}[i]", V.graph.get_dtype(name))
         if self._folds_point(index):
             raise UnsupportedTileLangKernel(
                 f"the part of the body written after the fold reads {name} at a "
@@ -535,6 +765,7 @@ class TileLangKernel(Kernel):
             )
         dtype = V.graph.get_dtype(name)
         argument = self.args.input(name)
+        self._seen.setdefault(name, index)
         coordinates = self._element_indices(name, index)
         text = f"{argument}[{', '.join(coordinates)}]"
         mask = self._mask()
@@ -608,15 +839,15 @@ class TileLangKernel(Kernel):
         than once per point of the tile.  So the writes move to their own
         buffers here: everything the body asked for before is the tile's fill,
         and everything it asks for after belongs to the epilogue.
+
+        A region can fold more than one thing -- a row's average and then its
+        spread -- and each fold keeps its own answer, which the body that asked
+        for the second one reads back by name.
         """
 
         if self.rnumel is None:
             raise UnsupportedTileLangKernel(
                 "a body folds its axis, and the region it belongs to has none"
-            )
-        if self._reduction is not None:
-            raise UnsupportedTileLangKernel(
-                "a region is written with one fold; this one asks for another"
             )
         if reduction_type not in _REDUCERS:
             raise UnsupportedTileLangKernel(
@@ -631,21 +862,37 @@ class TileLangKernel(Kernel):
         # was read as: a narrow float accumulated in place loses the sum of a
         # long axis to rounding.
         held = tl_dtype(src_dtype)
-        if getattr(src_dtype, "itemsize", 4) < 4:
+        if reduction_type in ("any", "all"):
+            # A fold of a condition is a count of them that never passes one.
+            held = "int32"
+        elif getattr(src_dtype, "itemsize", 4) < 4:
             held = "float32"
 
-        self._folded_names = _defined_names(self.loads, self.compute, self.stores)
+        self._folded_names |= _defined_names(self.loads, self.compute, self.stores)
+        # What the fill read is what the epilogue's own reads are measured
+        # against, so the two lists are kept apart from here on.
+        if not self._fill_index:
+            self._fill_index = dict(self._seen)
+        self._seen = {}
+        self._folds.append(
+            {
+                "kind": str(reduction_type),
+                "dtype": dtype,
+                "held": held,
+                "value": str(value),
+                "loads": self.loads,
+                "compute": self.compute,
+            }
+        )
         self._reduction = (str(reduction_type), dtype, held, str(value))
-        self.loads_folded = self.loads
-        self.compute_folded = self.compute
         self.loads = IndentedBuffer()
         self.compute = IndentedBuffer()
         self.stores = IndentedBuffer()
 
-        folded = f"{_REDUCED}[i]"
-        if held != tl_dtype(dtype):
-            folded = f"T.Cast({tl_dtype(dtype)!r}, {folded})"
-        return self.cse.generate(self.compute, folded, dtype=dtype, shape=())
+        # The fold's answer is a register, not a name: a body that reads it reads
+        # the register, so nothing has to be written between the fold and its
+        # readers.
+        return self._held(f"{_REDUCED}{len(self._folds) - 1}[i]", dtype)
 
     def store_reduction(self, name, index, value) -> None:
         """One output written, after its axis has been folded."""
@@ -655,6 +902,14 @@ class TileLangKernel(Kernel):
                 "a fold was asked to write a result it never folded"
             )
         self.store(name, index, value)
+        # A fold's answer is held in a register for as long as the kernel runs,
+        # so a body that reads it back reads the register rather than the buffer
+        # it was also written to.  That is what lets several folds of the same
+        # row be written by one launch without a round trip through memory.
+        latest = f"{_REDUCED}{len(self._folds) - 1}[i]"
+        if str(value).strip() == latest:
+            point = index.subs(self._coordinates) if self._coordinates else index
+            self._fold_values[name] = (len(self._folds) - 1, point)
 
     # -- the programme -----------------------------------------------------
 
@@ -769,48 +1024,80 @@ class TileLangKernel(Kernel):
         the outputs that survived the fold.
         """
 
-        if self._reduction is None:
+        if not self._folds:
             raise UnsupportedTileLangKernel(
                 "a fold region was reached without a fold in it"
             )
-        _kind, _dtype, held, value = self._reduction
         block, folded = self.block, self.rnumel
         admit = self.numel % block == 0
         # A folded axis that does not fill a whole number of vectors is padded
         # rather than dealt out unevenly: the padding is the identity of the
         # fold, so it changes nothing but the shape the layout is chosen for.
-        width = 4 if held != "float32" else 4
+        width = 4
         padded = folded if folded % width == 0 else folded + width - folded % width
+        # One tile serves every fold of the region, and it is held in the widest
+        # type any of them accumulates in.
+        held = (
+            "float32"
+            if any(fold["held"] == "float32" for fold in self._folds)
+            else self._folds[0]["held"]
+        )
 
-        fill = [
-            *(self.loads_folded.getvalue().splitlines()),
-            *(self.compute_folded.getvalue().splitlines()),
-        ]
-        if held != tl_dtype(_dtype):
-            value = f"T.Cast({held!r}, {value})"
-        fill.append(f"{_TILE}[i, r] = {value}")
-        filled = [line.strip() for line in fill if line.strip()]
-        if padded != folded:
-            fill = [
-                f"if r < {folded}:",
-                *[f"    {line}" for line in filled],
-                "else:",
-                f"    {_TILE}[i, r] = {_FOLD_IDENTITY[_kind]}",
-            ]
-        else:
-            fill = filled
-        fill_text = "".join(f"                {line}\n" for line in fill if line.strip())
-        if not admit:
-            fill_text = f"                if {_INDEX} < {self.numel}:\n" + "".join(
-                f"    {line}\n" for line in fill_text.splitlines()
+        fills: list[str] = []
+        # What each body wrote, so the next one can write the same value itself
+        # instead of naming a temporary that no longer exists.
+        written: dict[str, str] = {}
+        for fold in self._folds:
+            value = str(fold["value"])
+            if held != tl_dtype(fold["dtype"]):
+                value = f"T.Cast({held!r}, {value})"
+            fill = _flatten(
+                [
+                    *(fold["loads"].getvalue().splitlines()),
+                    *(fold["compute"].getvalue().splitlines()),
+                    f"{_TILE}[i, r] = {value}",
+                ],
+                written,
             )
+            filled = [line.strip() for line in fill if line.strip()]
+            if padded != folded:
+                fill = [
+                    f"if r < {folded}:",
+                    *[f"    {line}" for line in filled],
+                    "else:",
+                    f"    {_TILE}[i, r] = {_FOLD_IDENTITY[fold['kind']]}",
+                ]
+            else:
+                fill = filled
+            text = "".join(f"                {line}\n" for line in fill if line.strip())
+            if not admit:
+                text = f"                if {_INDEX} < {self.numel}:\n" + "".join(
+                    f"    {line}\n" for line in text.splitlines()
+                )
+            fills.append(
+                f"            for i, r in T.Parallel({block}, {padded}):\n"
+                f"                {_INDEX} = bx * {block} + i\n"
+                f"                {_RINDEX} = r\n"
+                f"{text}"
+                f"            {_REDUCERS[fold['kind']]}({_TILE}, {_REDUCED}"
+                f"{len(fills)}, dim=1)\n"
+            )
+        allocations = "".join(
+            f"            {_REDUCED}{n} = T.alloc_fragment(({block},), {fold['held']!r})\n"
+            for n, fold in enumerate(self._folds)
+        )
 
         declared = {parameter.split(":", 1)[0].strip() for parameter in parameters}
-        after = [
-            *(self.loads.getvalue().splitlines()),
-            *(self.compute.getvalue().splitlines()),
-            *(self.stores.getvalue().splitlines()),
-        ]
+        after = _flatten(
+            [
+                *self._pending,
+                *(self.loads.getvalue().splitlines()),
+                *(self.compute.getvalue().splitlines()),
+                *(self.stores.getvalue().splitlines()),
+            ],
+            written,
+            invariant=True,
+        )
         # A result the epilogue reads the folded value for is never written, and
         # its buffer is not handed to the kernel: writing it would name an
         # argument the programme does not have.
@@ -822,35 +1109,44 @@ class TileLangKernel(Kernel):
                 and written.group(1) not in declared
             )
         ]
-        for line in after:
-            touched = _defined_names_text(line) & self._folded_names
-            if touched:
-                raise UnsupportedTileLangKernel(
-                    "the epilogue of a fold reads a value the fold computed inside "
-                    f"its tile ({', '.join(sorted(touched))}), which is not there "
-                    "afterwards"
-                )
         # The epilogue is written over the same tile as the fold rather than
-        # over the outputs alone: the tile is what the layout gives the threads,
-        # and one output per tile row is written out of it.
-        after_text = "".join(f"                    {line}\n" for line in after if line.strip())
-        if not admit:
-            after_text = f"                    if {_INDEX} < {self.numel}:\n" + "".join(
-                f"    {line}\n" for line in after_text.splitlines()
+        # over the outputs alone: the tile is what the layout gives the threads.
+        # A body that answers every folded point is written over the whole tile,
+        # and one that answers one point per output is written out of the tile's
+        # first column, where each output's own point is.
+        if self._epilogue_extents is not None:
+            self._epilogue_index = dict(self._seen)
+            self._rows = self._row_axis()
+            head = [f"{_ROW} = bx * {block} + i", f"{_RINDEX} = r"]
+            point = _SymPrinter().doprint(self._point_of_row())
+            head.append(f"{_INDEX} = {point}")
+            placed = [*head, *[line.strip() for line in after if line.strip()]]
+            if padded != folded:
+                placed = [f"if r < {folded}:", *[f"    {line}" for line in placed]]
+            after_text = "".join(f"                    {line}\n" for line in placed)
+            loop_head = f"            for i, r in T.Parallel({block}, {padded}):\n"
+            tail = after_text
+        else:
+            after_text = "".join(
+                f"                    {line}\n" for line in after if line.strip()
             )
+            if not admit:
+                after_text = f"                    if {_INDEX} < {self.numel}:\n" + "".join(
+                    f"    {line}\n" for line in after_text.splitlines()
+                )
+            loop_head = (
+                f"            for i, r in T.Parallel({block}, {padded}):\n"
+                f"                if r == 0:\n"
+                f"                    {_INDEX} = bx * {block} + i\n"
+            )
+            tail = after_text
 
         body = (
             f"            {_TILE} = T.alloc_fragment(({block}, {padded}), {held!r})\n"
-            f"            {_REDUCED} = T.alloc_fragment(({block},), {held!r})\n"
-            f"            for i, r in T.Parallel({block}, {padded}):\n"
-            f"                {_INDEX} = bx * {block} + i\n"
-            f"                {_RINDEX} = r\n"
-            f"{fill_text}"
-            f"            {_REDUCERS[_kind]}({_TILE}, {_REDUCED}, dim=1)\n"
-            f"            for i, r in T.Parallel({block}, {padded}):\n"
-            f"                if r == 0:\n"
-            f"                    {_INDEX} = bx * {block} + i\n"
-            f"{after_text}"
+            f"{allocations}"
+            f"{''.join(fills)}"
+            f"{loop_head}"
+            f"{tail}"
         )
         return self._programme(target, parameters, grid, body)
 

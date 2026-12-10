@@ -323,7 +323,54 @@ class NumericEquivalenceTest(unittest.TestCase):
         x = tp.randn(16, 256, device="cuda")
         # The group is a reduction, so the other writer takes it and the answer
         # is still the region's.
-        self.assert_matches(model, x, strict=False)
+        self.assert_matches(model, x, strict=True)
+
+    def test_a_fold_whose_epilogue_answers_every_point(self):
+        # The fold answers each row's average and the epilogue then answers every
+        # point of the row with it, which is one launch per row rather than two
+        # regions.
+        def model(x):
+            return x - x.mean(dim=1, keepdim=True)
+
+        x = tp.randn(64, 128, device="cuda")
+        self.assert_matches(model, x, strict=True)
+
+    def test_a_fold_of_a_row_that_is_not_the_last_axis(self):
+        # Same shape of body, with the folded axis first: the row is one column,
+        # and which axis was folded is decided by what the bodies read.
+        def model(x):
+            return x - x.mean(dim=0, keepdim=True)
+
+        x = tp.randn(96, 64, device="cuda")
+        self.assert_matches(model, x, strict=True)
+
+    def test_two_folds_of_one_row(self):
+        # A row's average and then its spread: the second fold reads the first
+        # one's answer, which is held rather than written out and read back.
+        def model(x):
+            mean = x.mean(dim=-1, keepdim=True)
+            var = ((x - mean) ** 2).mean(dim=-1, keepdim=True)
+            return (x - mean) / tp.sqrt(var + 1e-5)
+
+        x = tp.randn(128, 256, device="cuda")
+        self.assert_matches(model, x, strict=True, tolerance=1e-4)
+
+    def test_a_row_normalised_and_then_softened(self):
+        # The shape a log-softmax has: the largest of the row, then the total of
+        # the exponentials taken off it.
+        def model(x):
+            return tp.log_softmax(x, dim=-1)
+
+        x = tp.randn(128, 256, device="cuda")
+        self.assert_matches(model, x, strict=True, tolerance=1e-5)
+
+    def test_a_fold_of_conditions(self):
+        def model(x):
+            mask = x > 0
+            return mask.any(dim=1).float() + mask.all(dim=1).float()
+
+        x = tp.randn(256, 64, device="cuda")
+        self.assert_matches(model, x, strict=True)
 
     def test_a_written_group_beside_a_fallen_back_one_runs(self):
         def model(x):
@@ -337,7 +384,7 @@ class NumericEquivalenceTest(unittest.TestCase):
 
     def test_strict_compilation_refuses_that_group(self):
         def model(x):
-            return x - x.mean(dim=1, keepdim=True)
+            return x.prod(dim=1)
 
         x = tp.randn(31, 128, device="cuda")
         # Strict says the lowerer may not hand a region back: the compile fails,
