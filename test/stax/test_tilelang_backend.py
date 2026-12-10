@@ -398,6 +398,15 @@ class NumericEquivalenceTest(unittest.TestCase):
         x = tp.zeros(64, 64, device="cuda") + 3.0
         self.assert_matches(model, x, strict=True)
 
+    def test_a_fold_of_a_row_and_of_its_spread(self):
+        # The spread is measured from the mean the first fold answered, so a row
+        # that is far from zero does not lose it to the magnitude.
+        def model(x):
+            return tp.stack([x.mean(dim=1), x.var(dim=1), x.std(dim=1)], 1)
+
+        x = tp.randn(128, 256, device="cuda")
+        self.assert_matches(model, x, strict=True)
+
     def test_a_written_group_beside_a_fallen_back_one_runs(self):
         def model(x):
             centred = x - x.mean(dim=1, keepdim=True)

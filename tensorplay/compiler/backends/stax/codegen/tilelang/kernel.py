@@ -919,6 +919,12 @@ class TileLangKernel(Kernel):
                 "a body folds its axis, and the region it belongs to has none"
             )
         arg = _ARG_FOLDS.get(reduction_type, (None, None))
+        if reduction_type == "welford_reduce":
+            # The mean and the spread around it, taken as a fold of the values
+            # and then a fold of how far each of them lies from the mean: the
+            # spread is measured from the mean rather than around zero, so a row
+            # far from zero does not lose its spread to the magnitude.
+            arg = ("sum", None)
         if reduction_type not in _REDUCERS and arg[0] is None:
             raise UnsupportedTileLangKernel(
                 f"{reduction_type} has no fold in the tile language"
@@ -969,6 +975,8 @@ class TileLangKernel(Kernel):
         if held != tl_dtype(dtype):
             value_at = f"T.Cast({tl_dtype(dtype)!r}, {value_at})"
         position_at = f"T.Cast({tl_dtype(dtype)!r}, {_FOUND}{folded}[i])"
+        if reduction_type == "welford_reduce":
+            return self._spread(dtype, src_dtype, held, folded, str(value))
         if arg[1] is None:
             return self._held(value_at, dtype)
         if reduction_type.endswith("_with_value"):
@@ -976,6 +984,49 @@ class TileLangKernel(Kernel):
         if reduction_type.endswith("_value"):
             return self._held(value_at, dtype)
         return self._held(position_at, dtype)
+
+    def _spread(self, dtype, src_dtype, held, folded, value: str):
+        """The mean of a row, its spread, and how many values went into them.
+
+        One fold answers the mean and a second answers the sum of the squares of
+        what lies between each value and the mean.  The count is the length of
+        the folded axis, which the caller divides the spread by.
+        """
+
+        count = int(self.rnumel)
+        mean = f"({_REDUCED}{folded}[i] / T.{held}({float(count)}))"
+        if held != tl_dtype(dtype):
+            mean = f"T.Cast({tl_dtype(dtype)!r}, {mean})"
+        off = self.cse.generate(
+            self.compute, f"(({value}) - {mean})", dtype=dtype, shape=()
+        )
+        square = self.cse.generate(
+            self.compute, f"({off} * {off})", dtype=dtype, shape=()
+        )
+        self._folds.append(
+            {
+                "kind": "sum",
+                "found": None,
+                "dtype": dtype,
+                "held": held,
+                "value": str(square),
+                "loads": self.loads,
+                "compute": self.compute,
+            }
+        )
+        spread = len(self._folds) - 1
+        self._reduction = ("sum", dtype, held, str(square))
+        self.loads = IndentedBuffer()
+        self.compute = IndentedBuffer()
+        self.stores = IndentedBuffer()
+        spread_at = _REDUCED + f"{spread}[i]"
+        if held != tl_dtype(dtype):
+            spread_at = f"T.Cast({tl_dtype(dtype)!r}, {spread_at})"
+        return (
+            self._held(mean, dtype),
+            self._held(spread_at, dtype),
+            self._held(f"T.{tl_dtype(dtype)}({float(count)})", dtype),
+        )
 
     def store_reduction(self, name, index, value) -> None:
         """One output written, after its axis has been folded."""
