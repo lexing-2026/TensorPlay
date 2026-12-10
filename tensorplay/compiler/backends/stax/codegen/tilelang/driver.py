@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import functools
 import importlib.util
-import os
 
 __all__ = [
     "block_size",
     "debug",
+    "fold_block",
+    "fold_threads",
+    "gemm",
     "has_tilelang",
     "require_tilelang",
     "strict",
@@ -103,27 +105,34 @@ def require_tilelang() -> None:
         )
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if not raw:
-        return default
+def _positive(value, default: int) -> int:
+    """A count as a setting may state it, or the default when it states none."""
+
     try:
-        value = int(raw)
-    except ValueError:
+        number = int(value)
+    except (TypeError, ValueError):
         return default
-    return value if value > 0 else default
+    return number if number > 0 else default
+
+
+def _settings():
+    """The section these switches live in, read where they are used."""
+
+    from ... import config
+
+    return config.tilelang
 
 
 def block_size() -> int:
     """The flat block one launch covers, as this run asked for."""
 
-    return _env_int("TP_TILELANG_BLOCK", _DEFAULT_BLOCK)
+    return _positive(_settings().block, _DEFAULT_BLOCK)
 
 
 def threads() -> int:
     """The threads one launch is asked for, as this run asked for."""
 
-    return _env_int("TP_TILELANG_THREADS", _DEFAULT_THREADS)
+    return _positive(_settings().threads, _DEFAULT_THREADS)
 
 
 def strict() -> bool:
@@ -135,13 +144,38 @@ def strict() -> bool:
     asks for strict, and then a fallback is not silent but fatal.
     """
 
-    return os.environ.get("TP_TILELANG_STRICT", "0") == "1"
+    return bool(_settings().strict)
 
 
 def debug() -> bool:
     """Whether each written programme is reported as it is written."""
 
-    return os.environ.get("TP_TILELANG_DEBUG", "0") == "1"
+    return bool(_settings().debug)
+
+
+def fold_block() -> int:
+    """How many outputs one launch of a fold covers, or nothing to be told."""
+
+    return max(0, _positive(_settings().fold_block, 0)) if _settings().fold_block else 0
+
+
+def fold_threads() -> int:
+    """How many threads one launch of a fold is asked for, or nothing to be told."""
+
+    value = _settings().fold_threads
+    return _positive(value, 0) if value else 0
+
+
+def gemm() -> bool:
+    """Whether a product is written here rather than left to the library call.
+
+    A product written here is a tiled programme over shared memory, which is
+    what makes a domestic target -- whose library call this backend has no
+    binding for -- able to run one.  A run that wants the library call turns it
+    off and the product falls back with the rest.
+    """
+
+    return bool(_settings().gemm)
 
 
 def target_for_device(device) -> str | None:
@@ -152,7 +186,7 @@ def target_for_device(device) -> str | None:
     kind decides, and a kind this table does not name has no target here.
     """
 
-    override = os.environ.get("TP_TILELANG_TARGET")
+    override = _settings().target
     if override:
         return override
     kind = getattr(device, "type", device)

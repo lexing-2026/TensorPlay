@@ -42,13 +42,13 @@ def _run(model, *args, strict=True, native_strict=False):
     outside it, the lowering would read the default setting instead.
     """
 
-    environment = {"TP_TILELANG_STRICT": "1" if strict else "0"}
-    with mock.patch.dict("os.environ", environment):
-        with config.patch({"cuda_backend": "tilelang"}):
-            compiled = tp.compile(
-                model, backend="stax", dynamic=False, strict_native=native_strict
-            )
-            return compiled(*[arg.clone() for arg in args])
+    with config.patch(
+        {"cuda_backend": "tilelang", "tilelang.strict": bool(strict)}
+    ):
+        compiled = tp.compile(
+            model, backend="stax", dynamic=False, strict_native=native_strict
+        )
+        return compiled(*[arg.clone() for arg in args])
 
 
 class DriverTest(unittest.TestCase):
@@ -62,7 +62,7 @@ class DriverTest(unittest.TestCase):
         self.assertIsNone(driver.target_for_device("mps"))
 
     def test_target_can_be_named_by_the_run(self):
-        with mock.patch.dict("os.environ", {"TP_TILELANG_TARGET": "npu"}):
+        with config.patch({"tilelang.target": "npu"}):
             self.assertEqual(driver.target_for_device("cuda"), "npu")
 
     def test_missing_package_error_is_actionable(self):
@@ -76,12 +76,19 @@ class DriverTest(unittest.TestCase):
 
     def test_block_and_threads_are_settings(self):
         defaults = (driver.block_size(), driver.threads())
-        with mock.patch.dict(
-            "os.environ", {"TP_TILELANG_BLOCK": "2048", "TP_TILELANG_THREADS": "512"}
-        ):
+        with config.patch({"tilelang.block": 2048, "tilelang.threads": 512}):
             self.assertEqual((driver.block_size(), driver.threads()), (2048, 512))
-        with mock.patch.dict("os.environ", {"TP_TILELANG_BLOCK": "not a number"}):
+        with config.patch({"tilelang.block": 0}):
             self.assertEqual(driver.block_size(), defaults[0])
+
+    def test_the_settings_a_kernel_was_written_under_are_snapshotted(self):
+        # The block is written into the programme, so a cached artefact has to
+        # be keyed on it; a setting held only in the environment is not.
+        from tensorplay.compiler.backends.stax.config import save_config_portable
+
+        snapshot = save_config_portable()
+        for name in ("tilelang.block", "tilelang.threads", "tilelang.gemm"):
+            self.assertIn(name, snapshot)
 
 
 class LayoutTest(unittest.TestCase):

@@ -1251,6 +1251,52 @@ class _TritonConfig:
 triton = _TritonConfig()
 
 
+class _TileLangConfig:
+    """The switches that only mean anything to the tile-programme writer.
+
+    They are settings of this module rather than variables read where they are
+    used, because a kernel written under one of them is a different kernel: the
+    block a launch covers and the threads it is asked for are written into the
+    programme, so two runs that disagree about them must not share a compiled
+    artefact.  A setting read straight from the environment is invisible to the
+    snapshot a cached artefact is keyed on, and the second run would silently
+    get the first run's kernel.
+    """
+
+    #: Elements one launch covers.  A block that fits a few vectors per thread
+    #: keeps the arithmetic hidden behind the loads; a block much larger than
+    #: the machine's occupancy allows only costs registers.
+    block: int = int(os.environ.get("TP_TILELANG_BLOCK", "1024"))
+
+    #: Threads one launch is asked for.  The block is distributed over them, so
+    #: the two are chosen together.
+    threads: int = int(os.environ.get("TP_TILELANG_THREADS", "256"))
+
+    #: Whether a group this writer cannot write is a failed compile rather than
+    #: a hand-off to the other writer.
+    strict: bool = os.environ.get("TP_TILELANG_STRICT", "0") == "1"
+
+    #: Whether each written programme is reported as it is written.
+    debug: bool = os.environ.get("TP_TILELANG_DEBUG", "0") == "1"
+
+    #: The target to write for, instead of the one the device maps to.
+    target: str | None = os.environ.get("TP_TILELANG_TARGET") or None
+
+    #: Whether a product is written as a tile programme of its own rather than
+    #: left to the device library call the template layer makes.
+    gemm: bool = os.environ.get("TP_TILELANG_GEMM", "1") == "1"
+
+    #: How many outputs one launch of a fold covers, and how many threads that
+    #: launch is asked for.  Zero leaves both to the writer, which sizes the tile
+    #: from the folded extent; a number fixes them, for a run that has measured
+    #: what the machine wants.
+    fold_block: int = int(os.environ.get("TP_TILELANG_FOLD_BLOCK", "0"))
+    fold_threads: int = int(os.environ.get("TP_TILELANG_FOLD_THREADS", "0"))
+
+
+tilelang = _TileLangConfig()
+
+
 class _TraceConfig:
     """The switches that decide how much of a run is written down."""
 

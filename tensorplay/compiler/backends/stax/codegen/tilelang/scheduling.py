@@ -39,6 +39,8 @@ log = logging.getLogger(__name__)
 #: written: the graph's own edges, and checks that belong to the region rather
 #: than to any one kernel.  They are counted with the body and say nothing about
 #: what writing it will need.
+_FOLDS = {"reduction", "store_reduction"}
+
 _NOT_WRITTEN = frozenset({"output", "placeholder", "check_bounds"})
 
 
@@ -94,7 +96,9 @@ class TileLangScheduling(SIMDScheduling):
             if not isinstance(part, SchedulerNode):
                 return f"{type(part).__name__} is not a body this writer knows"
             if part.is_reduction():
-                return "a reduction is not written by this writer"
+                refusal = self._fold_refusal(part)
+                if refusal is not None:
+                    return refusal
             if part.is_template():
                 return "a template is a device library call, not a tile programme"
             body = getattr(part, "_body", None)
@@ -106,7 +110,11 @@ class TileLangScheduling(SIMDScheduling):
                 # known before it is walked, and walking it to find out would
                 # be the writing this is trying not to start.
                 return "the body's operations are not known before it is walked"
-            unsupported = set(counts) - supported_ops - _NOT_WRITTEN
+            # A fold is not a spelling of an element: it is a shape the kernel
+            # is written in, so the two operations that describe it are taken
+            # here rather than looked up among the spellings.
+            taking = set(counts) - _FOLDS if part.is_reduction() else set(counts)
+            unsupported = taking - supported_ops - _NOT_WRITTEN
             if unsupported:
                 return f"{', '.join(sorted(unsupported))} has no form in the tile language"
             if getattr(body, "indirect_vars", None):
@@ -116,6 +124,37 @@ class TileLangScheduling(SIMDScheduling):
             refusal = self._layout_refusal(part)
             if refusal is not None:
                 return refusal
+        return None
+
+    @staticmethod
+    def _fold_refusal(part) -> str | None:
+        """Why a fold is not written here, or nothing when it is.
+
+        A fold is written as a tile of outputs by the folded axis that is filled,
+        folded and then written out, so what has to hold is that there is one
+        folded extent, that it is known before the kernel is written, and that
+        the body is a fold and its write rather than a fold plus something that
+        only exists inside the tile.
+        """
+
+        _, (_numel, rnumel) = part.group
+        folded = V.graph.sizevars.simplify(rnumel)
+        if not TileLangScheduling._is_static(folded):
+            return f"the folded axis is not known before the kernel is written ({folded})"
+        body = getattr(part, "_body", None)
+        counts = getattr(body, "op_counts", None) or {}
+        if counts.get("store_reduction", 0) != 1 or counts.get("reduction", 0) != 1:
+            return "the body folds more than one axis at once"
+        if not TileLangScheduling._is_static(
+            V.graph.sizevars.simplify(_numel)
+        ):
+            return "the outputs of a fold are not known before the kernel is written"
+        try:
+            ranges = part.get_ranges()
+        except Exception:  # noqa: BLE001 - a body without ranges is not written
+            return "the folded body has no ranges"
+        if len(ranges) != 2 or len(ranges[1]) != 1:
+            return "the tile language writes a fold over one folded extent"
         return None
 
     @staticmethod
@@ -179,7 +218,12 @@ class TileLangScheduling(SIMDScheduling):
         """Write one group as one launch."""
 
         device = V.graph.get_current_device_or_throw()
-        kernel = TileLangKernel(self._numel_of(node), device)
+        folded = None
+        parts = node.get_nodes()
+        if any(part.is_reduction() for part in parts):
+            _, (_numel, rnumel) = node.group
+            folded = V.graph.sizevars.simplify(rnumel)
+        kernel = TileLangKernel(self._numel_of(node), device, rnumel=folded)
         with kernel:
             for part in node.get_nodes():
                 part.decide_inplace_update()
