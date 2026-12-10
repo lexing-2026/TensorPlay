@@ -3478,19 +3478,6 @@ _CUDA_FUSED_DTYPES = frozenset(
 _AUTOCAST_ELIGIBLE = frozenset((tensorplay.float32, tensorplay.float16, tensorplay.bfloat16))
 
 
-def _attention_dtype(t):
-    # The element type the kernel receives: both attention entries are cast
-    # to the autocast type under autocast, so a query left in single precision
-    # by a rotary embedding meets its half-precision value there anyway.
-    if (
-        t.dtype in _AUTOCAST_ELIGIBLE
-        and t.device.type == "cuda"
-        and tensorplay.is_autocast_enabled("cuda")
-    ):
-        return tensorplay.get_autocast_dtype("cuda")
-    return t.dtype
-
-
 def _single_precision(value: float) -> float:
     # The fused kernels compute in single precision; a double that rounds to
     # the same single-precision value names the same computation.
@@ -3513,6 +3500,37 @@ def _names_fused_scale(scale, head_dim: int) -> bool:
     return requested == _single_precision(1.0 / math.sqrt(head_dim))
 
 
+def _fused_attention_element_type(query, key, value):
+    """Return the element type the three operands meet at, or ``None``.
+
+    A call made under autocast reads every eligible operand as the autocast
+    type, so operands that arrived in different eligible types still meet
+    there; outside autocast the operands have to arrive in one type already.
+    Resolving the three together asks the autocast state once per call rather
+    than once per operand, which is the whole cost of the query when the
+    state is off.
+    """
+    query_dtype = query.dtype
+    if (
+        query_dtype in _AUTOCAST_ELIGIBLE
+        and query.device.type == "cuda"
+        and tensorplay.is_autocast_enabled("cuda")
+    ):
+        dtype = tensorplay.get_autocast_dtype("cuda")
+        if (
+            dtype in _CUDA_FUSED_DTYPES
+            and key.dtype in _AUTOCAST_ELIGIBLE
+            and value.dtype in _AUTOCAST_ELIGIBLE
+            and key.device.type == "cuda"
+            and value.device.type == "cuda"
+        ):
+            return dtype
+        return None
+    if key.dtype == query_dtype == value.dtype:
+        return query_dtype if query_dtype in _CUDA_FUSED_DTYPES else None
+    return None
+
+
 def _grouped_heads_fusable(query, key, value) -> bool:
     # The fused entry carries the key head count next to the query head count
     # and maps each query head onto the key head that serves it, so a grouped
@@ -3529,8 +3547,7 @@ def _grouped_heads_fusable(query, key, value) -> bool:
         and query.size(1) > 0
         and key.size(1) > 0
         and query.size(1) % key.size(1) == 0
-        and _attention_dtype(query) in _CUDA_FUSED_DTYPES
-        and _attention_dtype(key) == _attention_dtype(query) == _attention_dtype(value)
+        and _fused_attention_element_type(query, key, value) is not None
     )
 
 
@@ -3557,8 +3574,7 @@ def _plain_scaled_dot_product_attention(query, key, value, is_causal):
         and key.dim() == 4
         and value.dim() == 4
         and 0 < query.size(-1) <= _FUSED_MAX_HEAD_DIM
-        and _attention_dtype(query) in _CUDA_FUSED_DTYPES
-        and _attention_dtype(key) == _attention_dtype(query) == _attention_dtype(value)
+        and _fused_attention_element_type(query, key, value) is not None
         and key.size(-1) == query.size(-1) == value.size(-1)
         and key.size(0) == query.size(0) == value.size(0)
         # The schedules behind the entry read one token count for all three

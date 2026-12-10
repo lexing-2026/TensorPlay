@@ -671,6 +671,36 @@ def test_the_overrideable_entry_point_is_for_a_backend_to_fill():
 
 
 @pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
+def test_autocast_reads_the_operands_at_one_type():
+    """A half-precision call under autocast reads every eligible operand as
+    the autocast type, so a query left in single precision by an earlier
+    operation still meets its half-precision key and value.
+
+    The two calls below reach the fused entry with the same numbers, so they
+    agree exactly; the composed path would answer in single precision and
+    land further away than the tolerance.
+    """
+    import tensorplay.nn.functional as F
+
+    generator = tp.Generator()
+    generator.manual_seed(31)
+    q = tp.randn([1, 4, 16, 64], generator=generator, device="cuda")
+    k = tp.randn([1, 4, 48, 64], generator=generator, device="cuda").to(tp.bfloat16)
+    v = tp.randn([1, 4, 48, 64], generator=generator, device="cuda").to(tp.bfloat16)
+
+    with tp.autocast("cuda", dtype=tp.bfloat16):
+        mixed = F.scaled_dot_product_attention(q, k, v)
+        same = F.scaled_dot_product_attention(q.to(tp.bfloat16), k, v)
+    assert mixed.dtype == tp.bfloat16
+    assert (mixed.float() - same.float()).abs().max().item() == 0.0
+
+    # Without autocast there is no type for the operands to meet at, so the
+    # call is refused the way any mixed-precision product is.
+    with pytest.raises(RuntimeError, match="same dtype"):
+        F.scaled_dot_product_attention(q, k, v)
+
+
+@pytest.mark.skipif(not tp.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("dtype", [tp.float16, tp.bfloat16])
 @pytest.mark.parametrize("name", ["flash", "efficient", "cudnn"])
 def test_the_fused_schedule_and_the_composite_agree(dtype, name):
