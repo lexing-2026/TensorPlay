@@ -434,10 +434,14 @@ void dispatch_dtype(DType dtype, F&& callback) {
 // Vectorized floating-point casts for contiguous ranges.
 //
 // The autocast weight-cast path (fp32 <-> fp16/bf16) is memory-bound; scalar
-// static_cast loops leave 4-8x bandwidth on the table.  F16C covers half,
-// AVX512-BF16 (vcvtneps2bf16) covers bfloat16 with round-to-nearest-even --
-// bit-identical to BFloat16.h's scalar float_to_bfloat16_bits.  Per-function
-// target attributes keep the rest of the TU at baseline -march.
+// static_cast loops leave 4-8x bandwidth on the table.  F16C covers half; the
+// bfloat16 narrowing rounds the low half of each single-precision pattern into
+// the high half, the same arithmetic BFloat16.h runs lane by lane.  Both widths
+// hold the exponent in eight bits, so a single-precision denormal is a
+// bfloat16 subnormal and has to survive the narrowing; hardware that converts
+// through the bfloat16 instruction answers zero for it, which is why the
+// integer form is the one used here.  Per-function target attributes keep the
+// rest of the TU at baseline -march.
 // ---------------------------------------------------------------------------
 #if defined(__x86_64__)
 __attribute__((target("avx2,f16c")))
@@ -465,14 +469,26 @@ static void f16_to_f32_simd(const uint16_t* src, float* dst, int64_t n) {
         dst[i] = cast_value<float>(Half(src[i], Half::from_bits()));
 }
 
-__attribute__((target("avx512bf16,avx512f")))
+__attribute__((target("avx512f,avx512bw")))
 static void f32_to_bf16_avx512(const float* src, uint16_t* dst, int64_t n) {
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i bias = _mm512_set1_epi32(0x7FFF);
+    const __m512i quiet_nan = _mm512_set1_epi32(0x7FC0);
     constexpr int k = 16;
     int64_t i = 0;
     for (; i + k <= n; i += k) {
-        __m512 v = _mm512_loadu_ps(src + i);
-        __m256i bh = (__m256i)_mm512_cvtneps_pbh(v);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), bh);
+        __m512i u = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+        __m512i r = _mm512_and_si512(_mm512_srli_epi32(u, 16), one);
+        r = _mm512_add_epi32(_mm512_add_epi32(u, r), bias);
+        __m512i high = _mm512_srli_epi32(r, 16);
+        // A not-a-number keeps its standing: a payload that fills the low bits
+        // would otherwise carry into the exponent and sign and land on a
+        // number of some order.
+        const __mmask16 ordered = _mm512_cmp_ps_mask(
+            _mm512_castsi512_ps(u), _mm512_castsi512_ps(u), _CMP_ORD_Q);
+        high = _mm512_mask_mov_epi32(quiet_nan, ordered, high);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                            _mm512_cvtepi32_epi16(high));
     }
     for (; i < n; ++i)
         dst[i] = cast_value<BFloat16>(src[i]).x;
@@ -484,6 +500,7 @@ static void f32_to_bf16_avx2_rne(const float* src, uint16_t* dst, int64_t n) {
     // detail::float_to_bfloat16_bits lane-wise; shuffle-based compaction.
     const __m256i one = _mm256_set1_epi32(1);
     const __m256i bias = _mm256_set1_epi32(0x7FFF);
+    const __m256i quiet_nan = _mm256_set1_epi32(0x7FC0);
     const __m128i pick = _mm_set_epi8(
         char(-1), char(-1), char(-1), char(-1),
         char(-1), char(-1), char(-1), char(-1),
@@ -496,6 +513,11 @@ static void f32_to_bf16_avx2_rne(const float* src, uint16_t* dst, int64_t n) {
         __m256i r = _mm256_and_si256(_mm256_srli_epi32(u, 16), one);
         r = _mm256_add_epi32(_mm256_add_epi32(u, r), bias);
         __m256i out = _mm256_srli_epi32(r, 16);
+        // Same not-a-number standing as the wide form: an unordered lane keeps
+        // the quiet pattern instead of the payload's carry into the exponent.
+        const __m256 ordered = _mm256_cmp_ps(_mm256_castsi256_ps(u),
+                                             _mm256_castsi256_ps(u), _CMP_ORD_Q);
+        out = _mm256_blendv_epi8(quiet_nan, out, _mm256_castps_si256(ordered));
         __m128i lo = _mm_shuffle_epi8(_mm256_castsi256_si128(out), pick);
         __m128i hi = _mm_shuffle_epi8(_mm256_extracti128_si256(out, 1), pick);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
@@ -522,8 +544,9 @@ inline bool cpu_has_f16c() {
     static const bool ok = __builtin_cpu_supports("f16c") != 0;
     return ok;
 }
-inline bool cpu_has_bf16() {
-    static const bool ok = __builtin_cpu_supports("avx512bf16") != 0;
+inline bool cpu_has_wide_narrowing() {
+    static const bool ok = __builtin_cpu_supports("avx512f") != 0 &&
+                           __builtin_cpu_supports("avx512bw") != 0;
     return ok;
 }
 
@@ -612,7 +635,7 @@ void cast_contiguous(dst_t* dst, const src_t* src, int64_t len) {
     } else if constexpr (std::is_same_v<dst_t, float> && std::is_same_v<src_t, Half>) {
         if (cpu_has_f16c()) { f16_to_f32_simd(&src->x, dst, len); return; }
     } else if constexpr (std::is_same_v<dst_t, BFloat16> && std::is_same_v<src_t, float>) {
-        if (cpu_has_bf16()) { f32_to_bf16_avx512(src, &dst->x, len); return; }
+        if (cpu_has_wide_narrowing()) { f32_to_bf16_avx512(src, &dst->x, len); return; }
         if (cpu_has_f16c() || __builtin_cpu_supports("avx2")) {
             f32_to_bf16_avx2_rne(src, &dst->x, len); return;
         }

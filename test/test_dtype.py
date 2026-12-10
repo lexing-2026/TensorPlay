@@ -82,6 +82,26 @@ def test_real_dtype_roundtrip_and_uint64_range():
     assert tensor.numpy().dtype == np.dtype("uint64")
 
 
+def test_narrowing_keeps_a_reduced_width_subnormal_and_a_not_a_number():
+    # bfloat16 carries its exponent in the same eight bits as float32, so a
+    # single-precision denormal is a bfloat16 subnormal: the narrowing rounds
+    # the low half of the pattern and the value survives.  A conversion that
+    # treats a denormal input as zero would answer zero instead.
+    shared = np.array([2.0 ** -133, -2.0 ** -133, 2.0 ** -132, 3 * 2.0 ** -133],
+                      dtype=np.float32)
+    narrowed = tp.from_numpy(shared).to(tp.bfloat16)
+    assert narrowed.dtype == tp.bfloat16
+    np.testing.assert_array_equal(narrowed.to(tp.float32).numpy(), shared)
+
+    # A quiet pattern whose payload fills the low half must stay a
+    # not-a-number: rounding that payload up would carry into the exponent and
+    # the sign, answering a number of some order.
+    payloads = np.array([0x7FFFFFFF, 0xFFFFFFFF, 0xFF800001, 0x7F800001],
+                        dtype=np.uint32)
+    noisy = tp.from_numpy(payloads.view(np.float32)).to(tp.bfloat16)
+    assert noisy.isnan().all().item()
+
+
 def test_complex_dtype_roundtrip_numpy_and_python_scalar_inference():
     inferred = tp.tensor([1 + 2j, 3 - 4j])
     assert inferred.dtype == tp.complex64
