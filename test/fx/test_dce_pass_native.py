@@ -10,7 +10,6 @@ from typing import Any, List
 import tensorplay as tp
 from tensorplay.graph import symbolic_trace
 from tensorplay.graph.node import register_effectful_op
-from tensorplay.graph import symbolic_trace
 
 
 class _ImpureReLU(tp.nn.ReLU):
@@ -270,3 +269,91 @@ def test_a_plain_operator_is_eliminated():
     graph = symbolic_trace(M()).graph
     graph.eliminate_dead_code()
     assert not [node for node in graph.nodes if node.target is plain_op]
+
+
+def _collective_module(op):
+    """A module whose collective result nobody reads."""
+
+    class _Collectives(tp.nn.Module):
+        def forward(self, a, b, c):
+            d = a * b
+            e = a * c
+            future = op(e, "sum", "0")
+            return future * 0 + d
+
+    return _Collectives()
+
+
+def test_keep_collectives():
+    """A collective runs on every rank, so pruning its unused result would hang them."""
+
+    class _Unused(tp.nn.Module):
+        def forward(self, a, b, c):
+            d = a * b
+            e = a * c
+            tp.ops.tp_collectives.all_reduce(e, "sum", "0")
+            return d
+
+    graph = symbolic_trace(_Unused()).graph
+    collectives = [
+        node for node in graph.nodes if node.target is tp.ops.tp_collectives.all_reduce
+    ]
+    assert len(collectives) == 1
+    assert len(collectives[0].users) == 0
+
+    assert graph.eliminate_dead_code() == 0
+    assert [node for node in graph.nodes if node.target is tp.ops.tp_collectives.all_reduce]
+
+
+def test_keep_collectives_no_overload():
+    """The name is resolved per call, so the same guarantee holds for that spelling."""
+
+    class _Unused(tp.nn.Module):
+        def forward(self, a, b, c):
+            d = a * b
+            e = a * c
+            getattr(tp.ops, "tp_collectives").all_gather(e, "0")
+            return d
+
+    graph = symbolic_trace(_Unused()).graph
+    gather = tp.ops.tp_collectives.all_gather
+    assert [node for node in graph.nodes if node.target is gather]
+
+    assert graph.eliminate_dead_code() == 0
+    assert [node for node in graph.nodes if node.target is gather]
+
+
+def test_collective_result_stays_while_its_input_is_still_live():
+    """Keeping the call also keeps the value it was handed."""
+
+    graph = symbolic_trace(_collective_module(tp.ops.tp_collectives.all_reduce)).graph
+    before = len(list(graph.nodes))
+
+    assert graph.eliminate_dead_code() == 0
+    assert len(list(graph.nodes)) == before
+
+
+def test_side_effectful_packet_only_registration():
+    """A registration made on the operator object alone is enough."""
+
+    from tensorplay.graph import node as node_module
+
+    packet_op = _registered_op("packet_only_op")
+
+    class M(tp.nn.Module):
+        def forward(self, x):
+            packet_op(x)
+            return x
+
+    node_module._side_effectful_functions.add(packet_op)
+    try:
+        graph = symbolic_trace(M()).graph
+        graph.eliminate_dead_code()
+        assert [node for node in graph.nodes if node.target is packet_op]
+    finally:
+        node_module._side_effectful_functions.discard(packet_op)
+
+    graph = symbolic_trace(M()).graph
+    graph.eliminate_dead_code()
+    assert not [node for node in graph.nodes if node.target is packet_op]
+
