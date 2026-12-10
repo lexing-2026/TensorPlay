@@ -218,6 +218,30 @@ def _is_dispatch_enabled() -> bool:
     return _function_dispatch_enabled()
 
 
+_UNRESOLVED = object()
+_HOOKLESS_ABSENT = object()
+_hookless_tensor: Any = _UNRESOLVED
+
+
+def _hookless_tensor_type() -> Any:
+    """The base tensor type when it defines no hook, else a sentinel.
+
+    Resolved once: the base type is fixed for the life of the process, and the
+    answer only holds while nothing adds a hook to it -- if one is there the
+    sentinel is kept and every argument goes through the ordinary probe.
+    """
+    global _hookless_tensor
+    typ = _hookless_tensor
+    if typ is _UNRESOLVED:
+        tensor = getattr(_tensorplay(), "Tensor", None)
+        if tensor is not None and _hook_for_type(tensor, _ALL_HOOKS) is None:
+            typ = tensor
+        else:
+            typ = _HOOKLESS_ABSENT
+        _hookless_tensor = typ
+    return typ
+
+
 def _iter_dispatch_values(value: Any) -> Iterable[Any]:
     """Yield hook candidates nested in the containers accepted by operators."""
     if type(value) in (tuple, list):
@@ -242,14 +266,24 @@ def _get_overloaded_args(
         get_type_fn = type
     if consume_skip and _consume_function_skip():
         return []
-    if not _is_dispatch_enabled():
+    state = _native_state()
+    if state == _ALL_DISABLED:
         return []
+    if state == _SUBCLASSES_DISABLED:
+        hooks = tuple(name for name in hooks if name not in _DISPATCH_HOOKS)
 
-    hooks = _effective_hooks(hooks)
+    # Every operand of a plain call has the base tensor type, which defines no
+    # hook.  Recognising it by identity keeps the protocol probe off the
+    # attribute machinery and skips the container walk, which together cost
+    # more than the operator being dispatched.
+    hookless = _hookless_tensor_type() if get_type_fn is type else None
 
     overloaded_types: set[type] = set()
     overloaded_args: list[Any] = []
     for arg in relevant_args:
+        arg_type = type(arg)
+        if arg_type is hookless:
+            continue
         for arg in _iter_dispatch_values(arg):
             arg_type = get_type_fn(arg)
             if arg_type in overloaded_types or _hook_for_type(arg_type, hooks) is None:
