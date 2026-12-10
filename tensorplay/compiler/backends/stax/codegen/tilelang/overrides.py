@@ -174,6 +174,17 @@ def tl_dtype(dtype) -> str:
     return name
 
 
+#: The largest magnitude each narrow element type holds.  A literal outside it
+#: is not that type's literal at all: the language refuses to round it, and a
+#: rounded constant would be a wrong answer that compiles.
+_CEILING: dict[str, float] = {
+    "float16": 65504.0,
+    "bfloat16": 3.3895313892515355e38,
+    "float8_e4m3fn": 448.0,
+    "float8_e5m2": 57344.0,
+}
+
+
 def _literal(value, dtype) -> str:
     """One constant, written so that it has the type the region gave it."""
 
@@ -194,6 +205,15 @@ def _literal(value, dtype) -> str:
             else f"float('nan')"
         )
         return f"T.{name}({text})"
+    ceiling = _CEILING.get(name)
+    if ceiling is not None and abs(as_float) > ceiling:
+        # The region folded a count like the number of points into a constant
+        # of this type, and this type cannot hold it.  Writing it in a wider
+        # type would change the type of the expression around it, so the body
+        # is refused and goes to the other writer instead.
+        raise NotImplementedError(
+            f"the constant {as_float!r} is larger than {name} holds"
+        )
     return f"T.{name}({as_float!r})"
 
 

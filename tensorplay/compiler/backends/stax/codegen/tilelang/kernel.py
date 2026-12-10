@@ -104,23 +104,37 @@ class _SymPrinter(sympy.printing.str.StrPrinter):
 
     def _print_Mod(self, expr):  # noqa: N802
         return "({} % {})".format(
-            self._print(expr.args[0]), self._print(expr.args[1])
+            self._grouped(expr.args[0]), self._grouped(expr.args[1])
         )
 
+    def _grouped(self, expr) -> str:
+        """One operand, in parentheses when it is not a single term.
+
+        An index is mostly sums and products of the loop variables, and both the
+        division and the remainder bind tighter than an addition: written
+        without the parentheses the arithmetic means something else.
+        """
+
+        text = self._print(expr)
+        if isinstance(expr, (sympy.Add, sympy.Mul)):
+            return f"({text})"
+        return text
+
     def _print_floor(self, expr):  # noqa: N802
-        arg = expr.args[0]
-        if isinstance(arg, sympy.Mul):
-            numerator, denominator = [], []
-            for factor in arg.args:
-                if isinstance(factor, sympy.Rational):
-                    denominator.append(factor.q)
-                    numerator.append(factor.p)
-                else:
-                    numerator.append(factor)
-            num = sympy.Mul(*numerator) if len(numerator) > 1 else numerator[0]
-            den = math.prod(denominator) if denominator else 1
-            return "({} // {})".format(self._print(num), self._print(sympy.Integer(den)))
-        return "({} // 1)".format(self._print(arg))
+        """A rounded-down quotient as one integer division.
+
+        The argument arrives as whatever the index arithmetic simplified to,
+        which is often a sum of fractions of the loop variables rather than a
+        product of one of them: ``floor(x/8 + r/65536)`` and the like.  Written
+        out term by term that is Python's true division, which computes a float
+        and is not the index at all, so the argument is put over one denominator
+        and the division is written as a floor division of two integers.
+        """
+
+        numerator, denominator = sympy.fraction(sympy.together(expr.args[0]))
+        return "({} // {})".format(
+            self._grouped(numerator), self._grouped(denominator)
+        )
 
     def _print_Max(self, expr):  # noqa: N802
         return "max({})".format(", ".join(self._print(a) for a in expr.args))

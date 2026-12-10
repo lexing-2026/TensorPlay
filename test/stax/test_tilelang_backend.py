@@ -295,6 +295,27 @@ class NumericEquivalenceTest(unittest.TestCase):
         x = tp.randn(1000, device="cuda")
         self.assert_matches(model, x)
 
+    def test_a_fold_over_a_three_dimensional_space(self):
+        # The flat point is folded back into three coordinates, and the
+        # decomposition is a sum of quotients: written without the parentheses
+        # it is a different point.
+        def model(x):
+            return x.sum(dim=2, keepdim=True)
+
+        x = tp.randn(4, 8, 1000, device="cuda")
+        # A thousand terms added in tiles land in a different order, so the
+        # answer agrees with a sequential sum to float32 rounding, not exactly.
+        self.assert_matches(model, x, tolerance=1e-4)
+
+    def test_a_fold_long_enough_to_be_split(self):
+        # A fold this long is written as several launches over pieces of the
+        # axis, so the index arithmetic carries the piece as well as the row.
+        def model(x):
+            return x.sum(dim=1, keepdim=True)
+
+        x = tp.randn(8, 65536, device="cuda")
+        self.assert_matches(model, x, strict=False, tolerance=1e-3)
+
     def test_a_group_outside_the_boundary_still_answers(self):
         def model(x):
             return x - x.mean(dim=1, keepdim=True)
