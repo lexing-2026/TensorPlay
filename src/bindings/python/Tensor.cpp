@@ -2540,14 +2540,22 @@ void init_tensor(py::module_& m) {
             });
         }, "hook"_a)
         .def("_add_post_accumulate_grad_hook", [](const Tensor& self,
-                                                  std::function<void(Tensor)> hook) {
+                                                  py::function hook) {
             auto* meta = tensorplay::tpx::impl::get_or_create_autograd_meta(self);
             if (meta == nullptr) {
                 TP_THROW(RuntimeError, "cannot attach a gradient hook to this tensor");
             }
-            meta->post_acc_grad_hooks().push_back([hook](const Tensor& value) {
+            // What the hook is told about is the very tensor the caller
+            // registered on, so hand it the Python object that already stands
+            // for that tensor: attributes kept on that object (an optimizer
+            // installed for backward, a user's own bookkeeping) have to still
+            // be there when the hook runs.
+            py::object callback = hook;
+            meta->post_acc_grad_hooks().push_back([callback](const Tensor& value) {
                 py::gil_scoped_acquire gil;
-                hook(value);
+                PyObject* wrapped = tensorplay::python_c::tpx_py_wrap(value);
+                if (wrapped == nullptr) throw py::error_already_set();
+                callback(py::reinterpret_steal<py::object>(wrapped));
             });
         }, "hook"_a)
         .def("element_size", [](const Tensor& self) -> int64_t {
