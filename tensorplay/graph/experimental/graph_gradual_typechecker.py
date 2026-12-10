@@ -4,6 +4,7 @@ import itertools
 import math
 import operator
 from functools import reduce
+from types import SimpleNamespace
 from typing import Any, Callable, TypeVar
 
 import sympy
@@ -31,6 +32,8 @@ __all__ = [
     "all_eq",
     "broadcast_types",
     "calculate_out_dimension",
+    "batch_norm_function_inference_rule",
+    "conv2d_function_inference_rule",
     "conv2d_inference_rule",
     "conv_refinement_rule",
     "conv_rule",
@@ -64,6 +67,14 @@ def expand_to_tensor_dim(value: Any, rank: int) -> TensorType:
             raise TypeError(f"tensor rank {len(value.dims)} cannot be used as rank {rank}")
         return value
     raise TypeError(f"expected a tensor type, got {value!r}")
+
+
+def _refine_argument(node: Node, index: int, rank: int) -> TensorType:
+    """Expand the producer's type to ``rank`` and record the refinement."""
+
+    argument = _node_arg(node, index)
+    argument.type = expand_to_tensor_dim(argument.type, rank)
+    return argument.type
 
 
 def broadcast_types(left: Any, right: Any) -> tuple[Any, Any]:
@@ -115,11 +126,28 @@ def _node_arg(node: Node, index: int) -> Node:
     return node.args[index]
 
 
+def _arg_type(node: Node, index: int) -> Any:
+    """Type of an argument, treating a bare literal as its own kind."""
+
+    if index < len(node.args) and isinstance(node.args[index], Node):
+        return node.args[index].type
+    if index < len(node.args) and isinstance(node.args[index], (int, float)):
+        return type(node.args[index])
+    raise TypeError(f"argument {index} of {node.name} carries no type")
+
+
+def _arg_label(node: Node, index: int) -> str:
+    if index < len(node.args) and isinstance(node.args[index], Node):
+        return str(node.args[index])
+    return repr(node.args[index]) if index < len(node.args) else ""
+
+
 @register_inference_rule(tp.add)
 @register_inference_rule(operator.add)
+@register_inference_rule(operator.iadd)
 def add_inference_rule(node: Node) -> Any:
-    left = _node_arg(node, 0).type
-    right = _node_arg(node, 1).type
+    left = _arg_type(node, 0)
+    right = _arg_type(node, 1)
     if left is int and isinstance(right, TensorType):
         node.type = right
         return node.type
@@ -129,8 +157,8 @@ def add_inference_rule(node: Node) -> Any:
     new_left, new_right = broadcast_types(left, right)
     node.meta["broadcast"] = new_left != left or new_right != right
     if node.meta["broadcast"]:
-        node.meta[str(node.args[0])] = new_left
-        node.meta[str(node.args[1])] = new_right
+        node.meta[_arg_label(node, 0)] = new_left
+        node.meta[_arg_label(node, 1)] = new_right
     if not is_consistent(new_left, new_right):
         raise TypeError(f"incompatible add operands {left!r} and {right!r}")
     node.type = new_right if is_more_precise(new_left, new_right) else new_left
@@ -202,10 +230,34 @@ def _module_attr(module: Any, name: str, default: Any = None) -> Any:
 
 @register_inference_rule(nn.BatchNorm2d)
 def bn2d_inference_rule(node: Node, module: Any) -> Any:
-    input_type = expand_to_tensor_dim(_node_arg(node, 0).type, 4)
+    input_type = _refine_argument(node, 0, 4)
     output_type = expand_to_tensor_dim(node.type, 4)
     features = _module_attr(module, "num_features")
     if not is_consistent(input_type.dims[1], features) or not is_consistent(output_type.dims[1], features):
+        raise TypeError(f"batch normalization channel count is inconsistent for {node.name}")
+    if not is_consistent(input_type, output_type):
+        raise TypeError(f"batch normalization changes incompatible dimensions for {node.name}")
+    node.type = get_greatest_upper_bound(input_type, output_type)
+    return node.type
+
+
+@register_inference_rule(nn.functional.batch_norm)
+@register_inference_rule(tp.batch_norm)
+def batch_norm_function_inference_rule(node: Node) -> Any:
+    """Batch normalization written as a plain call over the running statistics."""
+
+    rank = 4 if isinstance(node.type, TensorType) else 2
+    input_type = _refine_argument(node, 0, rank)
+    output_type = expand_to_tensor_dim(node.type, rank)
+    scale = node.args[3] if len(node.args) > 3 else None
+    if isinstance(scale, Node) and isinstance(scale.type, TensorType):
+        features = scale.type.dims[0]
+    else:
+        features = Dyn
+    if (
+        not is_consistent(input_type.dims[1], features)
+        or not is_consistent(output_type.dims[1], features)
+    ):
         raise TypeError(f"batch normalization channel count is inconsistent for {node.name}")
     if not is_consistent(input_type, output_type):
         raise TypeError(f"batch normalization changes incompatible dimensions for {node.name}")
@@ -243,7 +295,7 @@ def get_greatest_upper_bound(left: Any, right: Any) -> Any:
 
 @register_inference_rule(nn.Conv2d)
 def conv2d_inference_rule(node: Node, module: Any) -> Any:
-    input_type = expand_to_tensor_dim(_node_arg(node, 0).type, 4)
+    input_type = _refine_argument(node, 0, 4)
     current_type = expand_to_tensor_dim(node.type, 4)
     if not is_consistent(input_type.dims[1], module.in_channels):
         raise TypeError(f"conv input channels do not match for {node.name}")
@@ -256,6 +308,39 @@ def conv2d_inference_rule(node: Node, module: Any) -> Any:
         )
     )
     node.type = get_greatest_upper_bound(output, current_type)
+    return node.type
+
+
+@register_inference_rule(nn.functional.conv2d)
+@register_inference_rule(tp.conv2d)
+def conv2d_function_inference_rule(node: Node) -> Any:
+    """Convolution written as a plain call, with the weight as a graph value."""
+
+    weight_type = _node_arg(node, 1).type
+    if not isinstance(weight_type, TensorType) or len(weight_type.dims) != 4:
+        raise TypeError(f"conv weight is not a rank four tensor for {node.name}")
+    out_channels, in_channels, kernel_h, kernel_w = weight_type.dims
+    padding = _pair(node.args[4] if len(node.args) > 4 else 0)
+    stride = _pair(node.args[3] if len(node.args) > 3 else 1)
+    dilation = _pair(node.args[5] if len(node.args) > 5 else 1)
+    spec = SimpleNamespace(
+        padding=padding,
+        kernel_size=(kernel_h, kernel_w),
+        stride=stride,
+        dilation=dilation,
+    )
+    input_type = _refine_argument(node, 0, 4)
+    if not is_consistent(input_type.dims[1], in_channels):
+        raise TypeError(f"conv input channels do not match for {node.name}")
+    output = TensorType(
+        (
+            input_type.dims[0],
+            out_channels,
+            calculate_out_dimension(input_type.dims[2], spec, 0),
+            calculate_out_dimension(input_type.dims[3], spec, 1),
+        )
+    )
+    node.type = get_greatest_upper_bound(output, expand_to_tensor_dim(node.type, 4))
     return node.type
 
 
@@ -414,7 +499,15 @@ class GraphTypeChecker:
             rule = _INFERENCE_RULES[node.target]
             return rule(node, self.traced) if node.target is getattr else rule(node)
         if node.op == "call_method":
-            target = {"transpose": tp.transpose, "reshape": tp.reshape, "view": tp.reshape, "flatten": tp.flatten}.get(node.target)
+            target = {
+                "transpose": tp.transpose,
+                "reshape": tp.reshape,
+                "view": tp.reshape,
+                "flatten": tp.flatten,
+                "add_": tp.add,
+                "sub_": tp.sub,
+                "mul_": tp.mul,
+            }.get(node.target)
             if target is None or target not in _INFERENCE_RULES:
                 raise RuntimeError(f"no inference rule registered for method {node.target!r}")
             return _INFERENCE_RULES[target](node)
