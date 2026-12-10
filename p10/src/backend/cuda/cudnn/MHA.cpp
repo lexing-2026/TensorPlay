@@ -946,6 +946,13 @@ bool try_cudnn_sdpa_backward(
     return false;
   }
 
+  // cuDNN 9.8 faults inside its runtime-compiled engine while it enumerates
+  // configurations for the backward graph; the crash happens below this layer,
+  // so there is nothing left to handle once it starts.  The same graph is
+  // answered by 9.10, so a library older than that leaves the backward to the
+  // composed schedule and keeps the forward, which does not fault.
+  if (cudnn_runtime_version() < 91000) return false;
+
   Tensor q = needs_materialization_for_cudnn(query) ? query.contiguous() : query;
   Tensor k = needs_materialization_for_cudnn(key) ? key.contiguous() : key;
   Tensor v = needs_materialization_for_cudnn(value) ? value.contiguous() : value;
