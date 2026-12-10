@@ -581,8 +581,8 @@ def test_keyword_arguments_take_part_in_matching():
     class Model(tp.nn.Module):
         def __init__(self):
             super().__init__()
-            self.weight = tp.nn.Parameter(tp.empty([8, 8]))
-            self.bias = tp.nn.Parameter(tp.empty([8]))
+            self.weight = tp.nn.Parameter(tp.randn(8, 8))
+            self.bias = tp.nn.Parameter(tp.randn(8))
 
         def forward(self, x):
             linear = tp.nn.functional.linear(x, self.weight, bias=self.bias)
