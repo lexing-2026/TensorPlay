@@ -16,20 +16,7 @@ import collections
 from typing import Any
 
 import tensorplay
-
-try:
-    from tensorplay._C import _vulkan as _lvulkan
-except ImportError:  # the loaded extension predates the memory bindings
-    _lvulkan = None
-
-
-def _bindings():
-    if _lvulkan is None:
-        raise RuntimeError(
-            "The loaded tensorplay._C was built without the Vulkan memory "
-            "bindings; rebuild the extension to use this module."
-        )
-    return _lvulkan
+from tensorplay._C import _vulkan as _lvulkan
 
 
 __all__ = [
@@ -74,7 +61,7 @@ def empty_cache() -> None:
     thread's Vulkan queue reaches idle, making that memory available to other
     applications.  Memory occupied by live tensors is not affected.
     """
-    _bindings().empty_cache()
+    _lvulkan.empty_cache()
 
 
 def synchronize(device: Any = None) -> None:
@@ -85,17 +72,17 @@ def synchronize(device: Any = None) -> None:
     reuse pools once the stream is idle, which is why memory freed by dropped
     tensors can still be reused right after a call.
     """
-    _bindings().synchronize(_get_device_index(device, optional=True))
+    _lvulkan.synchronize(_get_device_index(device, optional=True))
 
 
 def memory_allocated(device: Any = None) -> int:
     r"""Return the bytes of device memory currently occupied by live tensors."""
-    return _bindings().memory_allocated(_get_device_index(device, optional=True))
+    return _lvulkan.memory_allocated(_get_device_index(device, optional=True))
 
 
 def max_memory_allocated(device: Any = None) -> int:
     r"""Return the peak value of :func:`memory_allocated` since the last reset."""
-    return _bindings().max_memory_allocated(_get_device_index(device, optional=True))
+    return _lvulkan.max_memory_allocated(_get_device_index(device, optional=True))
 
 
 def memory_reserved(device: Any = None) -> int:
@@ -104,32 +91,32 @@ def memory_reserved(device: Any = None) -> int:
     This includes the slack of partially used memory blocks and the resources
     parked for reuse, so it is never smaller than :func:`memory_allocated`.
     """
-    return _bindings().memory_reserved(_get_device_index(device, optional=True))
+    return _lvulkan.memory_reserved(_get_device_index(device, optional=True))
 
 
 def max_memory_reserved(device: Any = None) -> int:
     r"""Return the peak value of :func:`memory_reserved` since the last reset."""
-    return _bindings().max_memory_reserved(_get_device_index(device, optional=True))
+    return _lvulkan.max_memory_reserved(_get_device_index(device, optional=True))
 
 
 def memory_cached(device: Any = None) -> int:
     r"""Return the bytes parked in the allocator's reuse pools."""
-    return _bindings().memory_cached(_get_device_index(device, optional=True))
+    return _lvulkan.memory_cached(_get_device_index(device, optional=True))
 
 
 def max_memory_cached(device: Any = None) -> int:
     r"""Return the peak value of :func:`memory_cached` since the last reset."""
-    return _bindings().max_memory_cached(_get_device_index(device, optional=True))
+    return _lvulkan.max_memory_cached(_get_device_index(device, optional=True))
 
 
 def reset_peak_memory_stats(device: Any = None) -> None:
     r"""Reset the peak counters tracked by the allocator."""
-    _bindings().reset_peak_memory_stats(_get_device_index(device, optional=True))
+    _lvulkan.reset_peak_memory_stats(_get_device_index(device, optional=True))
 
 
 def reset_accumulated_memory_stats(device: Any = None) -> None:
     r"""Reset the cumulative allocation and reuse counters."""
-    _bindings().reset_accumulated_memory_stats(_get_device_index(device, optional=True))
+    _lvulkan.reset_accumulated_memory_stats(_get_device_index(device, optional=True))
 
 
 def memory_stats_as_nested_dict(device: Any = None) -> dict[str, Any]:
@@ -139,7 +126,7 @@ def memory_stats_as_nested_dict(device: Any = None) -> dict[str, Any]:
     are grouped by field, and the flat scalar counters are returned under
     ``"allocator"``.
     """
-    native = dict(_bindings().memory_stats(_get_device_index(device, optional=True)))
+    native = dict(_lvulkan.memory_stats(_get_device_index(device, optional=True)))
     if not native:
         return {}
 
@@ -165,5 +152,5 @@ def memory_stats(device: Any = None) -> dict[str, Any]:
     ``"allocated_bytes.all.current"``).  Values are byte counts or
     allocation/reuse counts.
     """
-    native = dict(_bindings().memory_stats(_get_device_index(device, optional=True)))
+    native = dict(_lvulkan.memory_stats(_get_device_index(device, optional=True)))
     return collections.OrderedDict(sorted(native.items()))

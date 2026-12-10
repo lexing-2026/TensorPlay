@@ -30,9 +30,7 @@ def is_built() -> bool:
     A true answer does not mean a Metal device is usable; it only means this
     binary could drive one on a machine that has it.
     """
-    # A binary older than this flag reports nothing, and no MPS support can be
-    # claimed for it.
-    return bool(getattr(tensorplay._C, "_has_mps", False))
+    return bool(tensorplay._C._has_mps)
 
 
 @lru_cache
@@ -78,9 +76,4 @@ def get_core_count() -> int:
     One core holds 16 execution units of 8 ALUs each, so a single core can run
     3072 threads concurrently.
     """
-    # Absent from extensions older than this binding, where no core count can
-    # be reported.
-    binding = getattr(tensorplay._C._mps, "get_core_count", None)
-    if binding is None:
-        return 0
-    return int(binding())
+    return int(tensorplay._C._mps.get_core_count())

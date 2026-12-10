@@ -24,9 +24,7 @@ def is_built() -> bool:
     A true answer does not mean an adapter is usable; it only means this binary
     could drive one on a machine that has it.
     """
-    # A binary older than this flag reports nothing, and no Vulkan support can
-    # be claimed for it.
-    return bool(getattr(tensorplay._C, "_has_vulkan", False))
+    return bool(tensorplay._C._has_vulkan)
 
 
 @lru_cache
