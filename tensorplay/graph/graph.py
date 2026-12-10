@@ -775,6 +775,14 @@ class CodeGen:
     def additional_globals(self) -> list[tuple[str, Any]]:
         return []
 
+    def _meta_comment(self, node: Node, keys: list[str] | None) -> str | None:
+        """Render the requested metadata keys of a node as a trailing comment."""
+
+        if not keys:
+            return None
+        parts = [f"{key}: {node.meta[key]}" for key in keys if key in node.meta]
+        return ", ".join(parts) or None
+
     def _gen_python_code(
         self,
         nodes: Iterable[Node],
@@ -789,7 +797,7 @@ class CodeGen:
         record_func: bool = False,
         additional_meta: list[str] | None = None,
     ) -> PythonCode:
-        del include_stride, include_device, colored, record_func, additional_meta
+        del include_stride, include_device, colored, record_func
         ordered_nodes = list(nodes)
         # Which node reads a value for the last time: a value is released right
         # after its final reader, so a program does not have to hold every
@@ -943,7 +951,11 @@ class CodeGen:
                 raise GraphCaptureError(f"unsupported graph node kind: {node.op}")
             if node.op == "call_function" and target_module in {"_operator", "operator"} and target_name in _inplace_methods and not node.kwargs:
                 return [*result, rhs, f"{lhs} = {render(node.args[0])}"]
-            return [*result, f"{lhs} = {rhs}"]
+            statement = f"{lhs} = {rhs}"
+            selected = self._meta_comment(node, additional_meta)
+            if selected:
+                statement = f"{statement}  # {selected}"
+            return [*result, statement]
 
         def release_last_uses(user: Node) -> str | None:
             """One statement that drops the values ``user`` read for the last time.
@@ -1005,16 +1017,23 @@ class CodeGen:
             expanded_def=expanded_def,
             root_module=root,
         )
-        source_lines = [prologue, *(f"    {line}" for line in body)]
-        source = "\n".join(source_lines) + "\n"
+        # The node counter is only a way to relate a source line back to the
+        # node that produced it, so it is read off here instead of being left
+        # in the text a caller may print.
+        prologue_lines = prologue.count("\n") + 1
+        source_lines = [prologue]
         line_map: dict[int, int | None] = {}
-        for line_number, line in enumerate(source.splitlines(), 1):
-            line_map[line_number] = None
+        current_node: int | None = None
+        for line in body:
             if line.lstrip().startswith("# COUNTER:"):
                 try:
-                    line_map[line_number] = int(line.split(":", 1)[1].strip())
+                    current_node = int(line.split(":", 1)[1].strip())
                 except ValueError:
-                    pass
+                    current_node = None
+                continue
+            line_map[len(source_lines) + prologue_lines - 1] = current_node
+            source_lines.append(f"    {line}")
+        source = "\n".join(source_lines) + "\n"
         return PythonCode(source, globals_, line_map, prologue.count("\n") + 1)
 
 
