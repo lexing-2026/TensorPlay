@@ -69,6 +69,26 @@ def expand_to_tensor_dim(value: Any, rank: int) -> TensorType:
     raise TypeError(f"expected a tensor type, got {value!r}")
 
 
+_METHOD_TARGETS: dict[str, Any] = {
+    "transpose": tp.transpose,
+    "reshape": tp.reshape,
+    "view": tp.reshape,
+    "flatten": tp.flatten,
+    "add_": tp.add,
+    "sub_": tp.sub,
+    "mul_": tp.mul,
+}
+
+
+def _argument_rank(node: Node, default: int) -> int:
+    """Rank to normalize an operand to, taken from the annotation when known."""
+
+    for value in (node.type, node.args[0].type if node.args and isinstance(node.args[0], Node) else None):
+        if isinstance(value, TensorType):
+            return len(value.dims)
+    return default
+
+
 def _refine_argument(node: Node, index: int, rank: int) -> TensorType:
     """Expand the producer's type to ``rank`` and record the refinement."""
 
@@ -246,7 +266,7 @@ def bn2d_inference_rule(node: Node, module: Any) -> Any:
 def batch_norm_function_inference_rule(node: Node) -> Any:
     """Batch normalization written as a plain call over the running statistics."""
 
-    rank = 4 if isinstance(node.type, TensorType) else 2
+    rank = _argument_rank(node, 4)
     input_type = _refine_argument(node, 0, rank)
     output_type = expand_to_tensor_dim(node.type, rank)
     scale = node.args[3] if len(node.args) > 3 else None
@@ -319,7 +339,9 @@ def conv2d_function_inference_rule(node: Node) -> Any:
     weight_type = _node_arg(node, 1).type
     if not isinstance(weight_type, TensorType) or len(weight_type.dims) != 4:
         raise TypeError(f"conv weight is not a rank four tensor for {node.name}")
-    out_channels, in_channels, kernel_h, kernel_w = weight_type.dims
+    out_channels, per_group_channels, kernel_h, kernel_w = weight_type.dims
+    groups = node.args[6] if len(node.args) > 6 else 1
+    in_channels = per_group_channels * groups if isinstance(per_group_channels, int) else per_group_channels
     padding = _pair(node.args[4] if len(node.args) > 4 else 0)
     stride = _pair(node.args[3] if len(node.args) > 3 else 1)
     dilation = _pair(node.args[5] if len(node.args) > 5 else 1)
@@ -355,6 +377,19 @@ def relu_inference_rule(node: Node, module: Any) -> Any:
     return node.type
 
 
+@register_inference_rule(nn.functional.relu)
+@register_inference_rule(tp.relu)
+def relu_function_inference_rule(node: Node) -> Any:
+    """Rectification written as a plain call."""
+
+    value = _node_arg(node, 0).type
+    if value is Dyn and isinstance(node.type, TensorType):
+        value = expand_to_tensor_dim(value, len(node.type.dims))
+    if isinstance(value, TensorType):
+        node.type = get_greatest_upper_bound(value, node.type)
+    return node.type
+
+
 def maxpool2d_check(value: TensorType, module: Any) -> TensorType:
     if len(value.dims) not in {3, 4}:
         raise TypeError(f"pooling expects rank 3 or 4, got {value!r}")
@@ -371,6 +406,27 @@ def maxpool2d_inference_rule(node: Node, module: Any) -> Any:
         value = expand_to_tensor_dim(value, len(node.type.dims))
     if isinstance(value, TensorType):
         node.type = get_greatest_upper_bound(maxpool2d_check(value, module), node.type)
+    return node.type
+
+
+@register_inference_rule(nn.functional.max_pool2d)
+@register_inference_rule(tp.max_pool2d)
+def maxpool2d_function_inference_rule(node: Node) -> Any:
+    """Pooling written as a plain call over explicit hyper-parameters."""
+
+    kernel = node.args[1] if len(node.args) > 1 else 1
+    stride = node.args[2] if len(node.args) > 2 else None
+    spec = SimpleNamespace(
+        kernel_size=kernel,
+        stride=kernel if stride is None else stride,
+        padding=node.args[3] if len(node.args) > 3 else 0,
+        dilation=node.args[4] if len(node.args) > 4 else 1,
+    )
+    value = _node_arg(node, 0).type
+    if value is Dyn and isinstance(node.type, TensorType):
+        value = expand_to_tensor_dim(value, len(node.type.dims))
+    if isinstance(value, TensorType):
+        node.type = get_greatest_upper_bound(maxpool2d_check(value, spec), node.type)
     return node.type
 
 
@@ -394,6 +450,23 @@ def linear_inference_rule(node: Node, module: Any) -> Any:
     return node.type
 
 
+@register_inference_rule(nn.functional.linear)
+@register_inference_rule(tp.linear)
+def linear_function_inference_rule(node: Node) -> Any:
+    """Affine map written as a plain call with the weight as a graph value."""
+
+    weight = _node_arg(node, 1).type
+    if not isinstance(weight, TensorType) or len(weight.dims) != 2:
+        raise TypeError(f"linear weight is not a rank two tensor for {node.name}")
+    spec = SimpleNamespace(in_features=weight.dims[1], out_features=weight.dims[0])
+    value = _node_arg(node, 0).type
+    if value is Dyn and isinstance(node.type, TensorType):
+        value = expand_to_tensor_dim(value, len(node.type.dims))
+    if isinstance(value, TensorType):
+        node.type = get_greatest_upper_bound(linear_check(value, spec), node.type)
+    return node.type
+
+
 def adaptiveavgpool2d_check(value: TensorType, module: Any) -> TensorType:
     if len(value.dims) not in {3, 4}:
         raise TypeError(f"adaptive pooling expects rank 3 or 4, got {value!r}")
@@ -413,6 +486,23 @@ def adaptiveavgpool2d_inference_rule(node: Node, module: Any) -> Any:
         value = expand_to_tensor_dim(value, len(node.type.dims))
     if isinstance(value, TensorType):
         node.type = get_greatest_upper_bound(adaptiveavgpool2d_check(value, module), node.type)
+    return node.type
+
+
+@register_inference_rule(nn.functional.adaptive_avg_pool2d)
+@register_inference_rule(tp.adaptive_avg_pool2d)
+def adaptiveavgpool2d_function_inference_rule(node: Node) -> Any:
+    """Adaptive pooling written as a plain call with an explicit output size."""
+
+    size = node.args[1] if len(node.args) > 1 else None
+    if not isinstance(size, (int, tuple, list)):
+        return node.type
+    spec = SimpleNamespace(output_size=size)
+    value = _node_arg(node, 0).type
+    if value is Dyn and isinstance(node.type, TensorType):
+        value = expand_to_tensor_dim(value, len(node.type.dims))
+    if isinstance(value, TensorType):
+        node.type = get_greatest_upper_bound(adaptiveavgpool2d_check(value, spec), node.type)
     return node.type
 
 
@@ -499,15 +589,7 @@ class GraphTypeChecker:
             rule = _INFERENCE_RULES[node.target]
             return rule(node, self.traced) if node.target is getattr else rule(node)
         if node.op == "call_method":
-            target = {
-                "transpose": tp.transpose,
-                "reshape": tp.reshape,
-                "view": tp.reshape,
-                "flatten": tp.flatten,
-                "add_": tp.add,
-                "sub_": tp.sub,
-                "mul_": tp.mul,
-            }.get(node.target)
+            target = _METHOD_TARGETS.get(node.target)
             if target is None or target not in _INFERENCE_RULES:
                 raise RuntimeError(f"no inference rule registered for method {node.target!r}")
             return _INFERENCE_RULES[target](node)
@@ -524,6 +606,8 @@ class GraphTypeChecker:
 
 
 @register_refinement_rule(nn.Conv2d)
+@register_refinement_rule(nn.functional.conv2d)
+@register_refinement_rule(tp.conv2d)
 def conv_refinement_rule(node: Node) -> list[Any] | None:
     value = _node_arg(node, 0).type
     if isinstance(value, TensorType) and isinstance(node.type, TensorType):
@@ -532,6 +616,8 @@ def conv_refinement_rule(node: Node) -> list[Any] | None:
 
 
 @register_refinement_rule(nn.Linear)
+@register_refinement_rule(nn.functional.linear)
+@register_refinement_rule(tp.linear)
 def linear_refinement_rule(node: Node) -> list[Any]:
     value = _node_arg(node, 0).type
     if isinstance(value, TensorType) and isinstance(node.type, TensorType):
@@ -550,19 +636,30 @@ def _same_shape(node: Node, count: int | None = None) -> list[Any]:
 
 @register_refinement_rule(nn.BatchNorm2d)
 @register_refinement_rule(nn.ReLU)
+@register_refinement_rule(nn.functional.batch_norm)
+@register_refinement_rule(tp.batch_norm)
+@register_refinement_rule(nn.functional.relu)
+@register_refinement_rule(tp.relu)
 def all_eq(node: Node) -> list[Any]:
     return _same_shape(node)
 
 
 @register_refinement_rule(nn.AdaptiveAvgPool2d)
 @register_refinement_rule(nn.MaxPool2d)
+@register_refinement_rule(nn.functional.adaptive_avg_pool2d)
+@register_refinement_rule(tp.adaptive_avg_pool2d)
+@register_refinement_rule(nn.functional.max_pool2d)
+@register_refinement_rule(tp.max_pool2d)
 def first_two_eq(node: Node) -> list[Any]:
     return _same_shape(node, 2)
 
 
 @register_refinement_rule(tp.add)
 @register_refinement_rule(operator.add)
+@register_refinement_rule(operator.iadd)
 def element_wise_eq(node: Node) -> list[Any]:
+    if len(node.args) < 2 or not all(isinstance(arg, Node) for arg in node.args[:2]):
+        return []
     first = _node_arg(node, 0).type
     second = _node_arg(node, 1).type
     if not isinstance(first, TensorType) or not isinstance(second, TensorType) or not isinstance(node.type, TensorType):
@@ -596,6 +693,40 @@ def conv_rule(node: Node, module: Any) -> TensorType | None:
                 node.type.dims[1],
                 calculate_out_dimension(value.dims[2], module, 0),
                 calculate_out_dimension(value.dims[3], module, 1),
+            )
+        )
+        node.type = result
+        return result
+    return None
+
+
+@register_algebraic_expressions_inference_rule(nn.functional.conv2d)
+@register_algebraic_expressions_inference_rule(tp.conv2d)
+def conv_function_rule(node: Node) -> TensorType | None:
+    """Symbolic spatial relation for a convolution written as a plain call."""
+
+    if len(node.args) < 2 or not isinstance(node.args[1], Node):
+        return None
+    weight = node.args[1].type
+    if not isinstance(weight, TensorType) or len(weight.dims) != 4:
+        return None
+    stride = node.args[3] if len(node.args) > 3 else 1
+    padding = node.args[4] if len(node.args) > 4 else 0
+    dilation = node.args[5] if len(node.args) > 5 else 1
+    spec = SimpleNamespace(
+        kernel_size=(weight.dims[2], weight.dims[3]),
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+    )
+    value = _node_arg(node, 0).type
+    if isinstance(value, TensorType) and isinstance(node.type, TensorType):
+        result = TensorType(
+            (
+                node.type.dims[0],
+                node.type.dims[1],
+                calculate_out_dimension(value.dims[2], spec, 0),
+                calculate_out_dimension(value.dims[3], spec, 1),
             )
         )
         node.type = result
@@ -645,7 +776,14 @@ class Refine:
 
     def refine_node(self, node: Node) -> Any:
         node.type = self.replace_dyn_with_fresh_var(node.type if node.type is not None else Dyn)
-        if node.op == "call_function" and node.target in _REFINEMENT_RULES:
+        if node.op == "call_method":
+            target = _METHOD_TARGETS.get(node.target)
+            rule = _REFINEMENT_RULES.get(target)
+            if rule is not None:
+                constraints = rule(node)
+                if constraints:
+                    self.constraints.extend(constraints)
+        elif node.op == "call_function" and node.target in _REFINEMENT_RULES:
             constraints = _REFINEMENT_RULES[node.target](node)
             if constraints:
                 self.constraints.extend(constraints)
@@ -662,6 +800,10 @@ class Refine:
 
     def infer_symbolic_relations(self, node: Node) -> Any:
         node.type = self.convert_to_sympy_symbols(node.type)
+        if node.op == "call_method":
+            rule = _RULES.get(_METHOD_TARGETS.get(node.target))
+            if rule is not None:
+                return rule(node)
         if node.op == "call_function" and node.target in _RULES:
             return _RULES[node.target](node)
         if node.op == "call_module":

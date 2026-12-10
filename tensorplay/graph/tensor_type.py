@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+import sympy
+
 from ._compatibility import compatibility
 
 __all__ = ["Dyn", "TensorType", "is_consistent", "is_more_precise"]
@@ -61,6 +63,12 @@ def _is_variable(value: object) -> bool:
     return bool(getattr(value, "is_type_variable", False))
 
 
+def _is_symbolic(value: object) -> bool:
+    """A dimension that stands for an unknown size rather than a concrete one."""
+
+    return isinstance(value, sympy.Basic) and not value.is_Integer
+
+
 @compatibility(is_backward_compatible=False)
 def is_consistent(t1: object, t2: object) -> bool:
     """Return whether two gradual types can describe the same value."""
@@ -68,6 +76,8 @@ def is_consistent(t1: object, t2: object) -> bool:
     if t1 == t2 or t1 is Dyn or t2 is Dyn:
         return True
     if _is_variable(t1) or _is_variable(t2):
+        return True
+    if _is_symbolic(t1) or _is_symbolic(t2):
         return True
     if isinstance(t1, TensorType) and isinstance(t2, TensorType):
         return len(t1.dims) == len(t2.dims) and all(

@@ -46,7 +46,7 @@ class AST_Rewriter(ast.NodeTransformer):
         compiled = globals_dict[functions[0]]
         result = FunctionType(
             compiled.__code__,
-            fn.__globals__,
+            globals_dict,
             name=fn.__name__,
             argdefs=fn.__defaults__,
             closure=fn.__closure__,
