@@ -2347,6 +2347,40 @@ int tpx_tensor_guard_probe(PyObject* obj, long long* version_out) {
     }
 }
 
+int tpx_tensor_slot_meta(PyObject* obj, TensorSlotMeta* out) {
+    // Reads only what a lowering's assumptions are made of: extents, layout,
+    // element type, device and the autograd flag.  A fresh tensor carrying the
+    // same values runs the same lowering, which is what lets the steady state
+    // skip rebuilding a signature in Python for every new batch.
+    try {
+        const Tensor& t = tpx_py_tensor_cref(obj);
+        auto impl = t.unsafeGetTensorImpl();
+        if (!impl) return 0;
+        int64_t rank = impl->dim();
+        if (rank < 0 || rank > kTensorSlotMaxRank) return 0;
+        out->rank = static_cast<int>(rank);
+        auto sizes = impl->sizes();
+        auto strides = impl->strides();
+        if (static_cast<int64_t>(sizes.size()) != rank ||
+            static_cast<int64_t>(strides.size()) != rank) {
+            return 0;
+        }
+        for (int64_t i = 0; i < rank; ++i) {
+            out->sizes[i] = static_cast<long long>(sizes[i]);
+            out->strides[i] = static_cast<long long>(strides[i]);
+        }
+        out->dtype = static_cast<int>(t.dtype());
+        out->device_type = static_cast<int>(t.device().type());
+        out->device_index = static_cast<long long>(t.device().index());
+        out->storage_offset = static_cast<long long>(impl->storage_offset());
+        out->requires_grad = t.requires_grad() ? 1 : 0;
+        return 1;
+    } catch (...) {
+        PyErr_Clear();
+        return 0;
+    }
+}
+
 PythonError::PythonError() {
 #if PY_VERSION_HEX >= 0x030C0000
     value_ = PyErr_GetRaisedException();

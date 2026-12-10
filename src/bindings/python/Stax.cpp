@@ -98,6 +98,42 @@ struct StatePlan {
     std::vector<StateModule> modules;
 };
 
+// The call the steady state was last resolved for: which tensors were passed
+// (pinned by strong references), the counters they carried, and what a
+// lowering reads each of them for.  It lives on the dispatcher -- the one
+// object that outlives every trampoline bound to it -- and a bound trampoline
+// reads through it, so the C fast path and the Python memo can never disagree
+// about which call was recorded.
+struct Fingerprint {
+    std::vector<PyObject*> ids;
+    std::vector<long long> versions;  // kFpNoVersion marks an inference tensor
+    std::vector<int> rg;              // fast-path view: 0 unless a gradient plan exists
+    std::vector<int> rg_live;          // memo view: live requires_grad flag
+    std::vector<TensorSlotMeta> meta;
+    // The exact type every recorded argument had.  A trampoline carries the
+    // type of its region, but the Python entry does not, so the certificate
+    // records it: a subclass may describe itself like its base and still
+    // answer calls differently, and the recorded call says nothing about it.
+    PyObject* tensor_type;
+    // Whether a call with new objects but the same metadata may run straight
+    // from the C entry.  Set by the Python side: a region that gates on tensor
+    // data has to be re-consulted, since equal metadata says nothing about
+    // what the tensors hold.
+    bool meta_reuse;
+
+    Fingerprint() : tensor_type(nullptr), meta_reuse(false) {}
+
+    void reset() {
+        for (PyObject* id : ids) Py_XDECREF(id);
+        ids.clear();
+        versions.clear();
+        rg.clear();
+        rg_live.clear();
+        meta.clear();
+        Py_CLEAR(tensor_type);
+    }
+};
+
 struct CallTrampolineState {
     PyObject* lowering;      // borrowed: owned by the compiled wrapper
     PyObject* fallback;      // borrowed: outer optimized wrapper, if present
@@ -112,14 +148,10 @@ struct CallTrampolineState {
     // output PyObject* for a C array of data pointers.  Null keeps the
     // exec_fn path.
     PyObject* (*direct)(const void* const* ins);
-    // Fingerprint: per-arg (id, version-or-sentinel, requires_grad views).
-    // Single writer: the dispatcher-level store below, called once per fully
-    // resolved Python call.  An empty id vector means "not stored", so a
-    // fresh trampoline never fast-hits before its first resolution.
-    std::vector<PyObject*> fp_ids;      // strong refs pin the identity
-    std::vector<long long> fp_versions;  // kFpNoVersion marks an inference tensor
-    std::vector<int> fp_rg;      // fast-path view: 0 unless a gradient plan exists
-    std::vector<int> fp_rg_live;  // memo view: live requires_grad flag
+    // The recorded call, borrowed from the dispatcher that bound this entry.
+    // An empty id vector means "not stored", so a fresh trampoline never
+    // fast-hits before its first resolution.
+    Fingerprint* fp;
     // Captured-state certificate and the ambient autograd flag it was taken
     // under.  Present only where the recorded region's validity depends on
     // state the fingerprint cannot see; -1 means "not compared".
@@ -168,7 +200,6 @@ void destroy_trampoline_state(CallTrampolineState* st) {
     Py_XDECREF(st->tail);
     Py_XDECREF(st->head);
     Py_XDECREF(st->tensor_type);
-    for (PyObject* id : st->fp_ids) Py_XDECREF(id);
     destroy_state_plan(st->state_plan);
     delete st;
 }
@@ -312,75 +343,131 @@ bool fp_probe(CallTrampolineState* st, PyObject* v, bool want_rg,
     return true;
 }
 
-// True when ``args`` exactly matches the stored fingerprint: same arity,
-// every slot the same tensor object with the same (possibly absent) version
-// and an unchanged live requires_grad flag.  Read-only: this is the C
-// certificate the Python memo layer consumes instead of rebuilding an
-// (id, version) tuple per diverted call.
-bool trampoline_fingerprint_matches(const CallTrampolineState* st,
-                                    PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs != static_cast<Py_ssize_t>(st->fp_ids.size())) return false;
-    for (Py_ssize_t i = 0; i < nargs; ++i) {
-        PyObject* v = args[i];
-        if (Py_TYPE(v) != reinterpret_cast<PyTypeObject*>(st->tensor_type)) {
+// True when two slot descriptions ask the same thing of the lowering.
+bool fp_meta_equal(const TensorSlotMeta& a, const TensorSlotMeta& b) {
+    if (a.rank != b.rank || a.dtype != b.dtype ||
+        a.device_type != b.device_type || a.device_index != b.device_index ||
+        a.storage_offset != b.storage_offset ||
+        a.requires_grad != b.requires_grad) {
+        return false;
+    }
+    for (int i = 0; i < a.rank; ++i) {
+        if (a.sizes[i] != b.sizes[i] || a.strides[i] != b.strides[i]) {
             return false;
         }
-        long long vv;
-        int probe = tpx_tensor_guard_probe(v, &vv);
-        if (probe < 0) return false;
-        if (probe == 1) vv = kFpNoVersion;
-        if (st->fp_ids[i] != v || st->fp_versions[i] != vv) return false;
-        int rgi = tpx_tensor_requires_grad(v);
-        if (rgi < 0 || rgi != st->fp_rg_live[i]) return false;
     }
     return true;
 }
 
-void trampoline_fingerprint_reset(CallTrampolineState* st) {
-    for (PyObject* id : st->fp_ids) Py_XDECREF(id);
-    st->fp_ids.clear();
-    st->fp_versions.clear();
-    st->fp_rg.clear();
-    st->fp_rg_live.clear();
+// How well ``args`` matches the stored fingerprint:
+//
+//   2  the recorded call exactly -- same objects, same versions, same flags;
+//   1  a different set of tensors with the same metadata, which the lowering
+//      describes just as well (the caller decides whether that is enough);
+//   0  something else, so the call has to be resolved again.
+//
+// Read-only.  This is the certificate the steady state runs on: one C pass
+// over the arguments instead of a signature rebuilt in Python per call.
+int fingerprint_level(const Fingerprint& fp, PyObject* const* args,
+                      Py_ssize_t nargs, PyObject* tensor_type) {
+    if (nargs != static_cast<Py_ssize_t>(fp.ids.size())) return 0;
+    // A trampoline knows the exact type its region accepts; the Python entry
+    // does not, and the certificate carries the recorded one instead.
+    PyObject* expect = tensor_type != nullptr ? tensor_type : fp.tensor_type;
+    if (nargs > 0 && expect == nullptr) return 0;
+    bool identity = true;
+    for (Py_ssize_t i = 0; i < nargs; ++i) {
+        PyObject* v = args[i];
+        if (Py_TYPE(v) != reinterpret_cast<PyTypeObject*>(expect)) return 0;
+        long long vv;
+        int probe = tpx_tensor_guard_probe(v, &vv);
+        if (probe < 0) return 0;
+        if (probe == 1) vv = kFpNoVersion;
+        int rgi = tpx_tensor_requires_grad(v);
+        if (rgi < 0) return 0;
+        if (fp.ids[i] != v || fp.versions[i] != vv || fp.rg_live[i] != rgi) {
+            identity = false;
+        }
+    }
+    if (identity) return 2;
+    if (fp.meta.size() != static_cast<size_t>(nargs)) return 0;
+    for (Py_ssize_t i = 0; i < nargs; ++i) {
+        TensorSlotMeta meta;
+        if (tpx_tensor_slot_meta(args[i], &meta) == 0) return 0;
+        if (!fp_meta_equal(fp.meta[i], meta)) return 0;
+    }
+    return 1;
 }
 
-void trampoline_fingerprint_store(CallTrampolineState* st,
-                                  PyObject* const* args, Py_ssize_t nargs) {
+void fingerprint_store(Fingerprint& fp, PyObject* tensor_type,
+                       PyObject* const* args, Py_ssize_t nargs) {
     std::vector<PyObject*> ids;
     std::vector<long long> versions;
     std::vector<int> rg_fast;
     std::vector<int> rg_live;
+    std::vector<TensorSlotMeta> meta;
     ids.reserve(static_cast<size_t>(nargs));
     versions.reserve(static_cast<size_t>(nargs));
     rg_fast.reserve(static_cast<size_t>(nargs));
     rg_live.reserve(static_cast<size_t>(nargs));
+    meta.reserve(static_cast<size_t>(nargs));
     bool ok = nargs >= 0;
+    // Without a region type to check against, the recorded argument's type is
+    // what the certificate is written for: every slot then has to be exactly
+    // that type, which is the same test the level reader applies.
+    PyObject* expect = tensor_type;
+    if (expect == nullptr && nargs > 0) {
+        expect = reinterpret_cast<PyObject*>(Py_TYPE(args[0]));
+    }
     for (Py_ssize_t i = 0; ok && i < nargs; ++i) {
-        long long vv;
-        int rgf, rgl;
-        if (!fp_probe(st, args[i], true, vv, rgf, rgl)) {
+        PyObject* v = args[i];
+        if (expect == nullptr ||
+            Py_TYPE(v) != reinterpret_cast<PyTypeObject*>(expect)) {
             ok = false;
             break;
         }
-        ids.push_back(args[i]);
+        long long vv;
+        int probe = tpx_tensor_guard_probe(v, &vv);
+        if (probe < 0) {
+            ok = false;
+            break;
+        }
+        if (probe == 1) vv = kFpNoVersion;
+        int rgi = tpx_tensor_requires_grad(v);
+        if (rgi < 0) {
+            ok = false;
+            break;
+        }
+        TensorSlotMeta slot;
+        slot.rank = -1;
+        // A slot whose description does not fit is still fingerprinted by
+        // identity; it simply never matches at the metadata level.
+        if (tpx_tensor_slot_meta(v, &slot) == 0) slot.rank = -1;
+        ids.push_back(v);
         versions.push_back(vv);
-        rg_fast.push_back(rgf);
-        rg_live.push_back(rgl);
+        rg_fast.push_back(rgi);
+        rg_live.push_back(rgi);
+        meta.push_back(slot);
     }
     if (!ok) {
         // A call the fingerprint cannot describe (scalars, kwargs-only
         // positionals, exotic objects) must not leave a stale certificate
-        // behind: the Python memo would then pair old slots with new
-        // quick parts.  Clear instead.
-        trampoline_fingerprint_reset(st);
+        // behind: the Python memo would then pair old slots with the quick
+        // parts of another call.  Clear instead.
+        fp.reset();
         return;
     }
-    for (PyObject* id : st->fp_ids) Py_XDECREF(id);
-    st->fp_ids = std::move(ids);
-    st->fp_versions = std::move(versions);
-    st->fp_rg = std::move(rg_fast);
-    st->fp_rg_live = std::move(rg_live);
-    for (PyObject* id : st->fp_ids) Py_INCREF(id);
+    // Held across the reset, which drops whatever type the previous
+    // certificate carried.
+    Py_XINCREF(expect);
+    fp.reset();
+    fp.ids = std::move(ids);
+    fp.versions = std::move(versions);
+    fp.rg = std::move(rg_fast);
+    fp.rg_live = std::move(rg_live);
+    fp.meta = std::move(meta);
+    fp.tensor_type = expect;
+    for (PyObject* id : fp.ids) Py_INCREF(id);
 }
 
 PyObject* call_trampoline(PyObject* self, PyObject* const* args,
@@ -393,26 +480,29 @@ PyObject* call_trampoline(PyObject* self, PyObject* const* args,
         return PyObject_Vectorcall(fallback, args, nargs, kwnames);
     }
 
-    bool can_fast = (kwnames == nullptr && nargs == st->nargs_expected);
+    // A call the recorded lowering describes runs straight from here: the
+    // same objects unchanged, or new tensors with the same metadata when the
+    // region does not gate on the values themselves.  Leave the stored
+    // fingerprint untouched either way -- the diverted Python resolution is
+    // its single writer and re-stores it after the slow path has fully
+    // re-resolved, so slots always describe the call the quick memo was built
+    // from.
+    bool can_fast = kwnames == nullptr && nargs == st->nargs_expected &&
+                    st->fp != nullptr;
     if (can_fast) {
+        int level = fingerprint_level(*st->fp, args, nargs, st->tensor_type);
+        can_fast = level == 2 || (level == 1 && st->fp->meta_reuse);
+    }
+    if (can_fast && st->gradient_plan) {
+        // Autograd route decided by the Python lowering: any input demanding
+        // grad diverts.
         for (Py_ssize_t i = 0; i < nargs; ++i) {
-            PyObject* v = args[i];
-            long long vv;
-            int rg_fast, rg_live;
-            if (!fp_probe(st, v, st->gradient_plan, vv, rg_fast, rg_live) ||
-                static_cast<size_t>(i) >= st->fp_ids.size() ||
-                st->fp_ids[i] != v || st->fp_versions[i] != vv ||
-                st->fp_rg[i] != rg_fast) {
-                // Leave the stored fingerprint untouched: the diverted Python
-                // resolution is the single writer and re-stores it after the
-                // slow path has fully re-resolved, so slots always describe
-                // the call the quick memo was built from.
+            int rg_live = tpx_tensor_requires_grad(args[i]);
+            if (rg_live < 0) {
                 can_fast = false;
                 break;
             }
-            if (st->gradient_plan && rg_live) {
-                // Autograd route decided by the Python lowering: any input
-                // demanding grad diverts.
+            if (rg_live) {
                 can_fast = false;
                 break;
             }
@@ -694,6 +784,12 @@ struct CallDispatcher {
     PyObject* fast;           // strong: trampoline PyCFunction (or null)
     PyObject* dict;           // optional instance attributes
     Py_ssize_t nargs;
+    // The last resolved call, owned here and read by the bound trampoline
+    // through a pointer.  Owning it on the dispatcher is what keeps the
+    // certificate alive across rebinding: an entry can be replaced by a
+    // recompile while the memo the certificate describes is still the one
+    // the next call will reuse.
+    Fingerprint fp;
 };
 PyObject* call_dispatcher_call(PyObject* self, PyObject* const* args,
                                size_t nargsf, PyObject* kwnames) {
@@ -731,6 +827,7 @@ PyObject* call_dispatcher_set_fast(PyObject* self, PyObject* const* args,
     if (old_fast != nullptr) {
         if (auto* old_state = trampoline_state_from_callable(old_fast)) {
             old_state->fallback = nullptr;
+            old_state->fp = nullptr;
         }
         Py_DECREF(old_fast);
     }
@@ -744,29 +841,45 @@ PyObject* call_dispatcher_set_fast(PyObject* self, PyObject* const* args,
         }
         if (auto* state = trampoline_state_from_callable(d->fast)) {
             state->fallback = d->python_entry;
+            state->fp = &d->fp;
         }
     }
     Py_RETURN_NONE;
 }
 
-// Read-only certificate for the Python memo layer: true when the currently
-// bound trampoline's stored fingerprint describes exactly these arguments.
-// The Python wrapper consumes this instead of rebuilding an (id, version)
-// tuple per diverted call -- one C probe replaces a Python loop, and the
+// Read-only certificate for the Python memo layer: how far the currently
+// bound trampoline's stored fingerprint describes these arguments (2 exactly,
+// 1 by metadata, 0 not at all).  The Python wrapper consumes this instead of
+// rebuilding a signature per call -- one C pass replaces a Python walk over
+// every argument's shape, layout, element type and device -- and the
 // single-writer store below keeps the certificate paired with the memo it
 // validates.
-PyObject* call_dispatcher_fingerprint_matches(PyObject* self,
-                                              PyObject* const* args,
-                                              Py_ssize_t nargs) {
+PyObject* call_dispatcher_fingerprint_level(PyObject* self,
+                                            PyObject* const* args,
+                                            Py_ssize_t nargs) {
     auto* d = reinterpret_cast<CallDispatcher*>(self);
-    bool matched = false;
-    if (d->fast != nullptr) {
-        if (auto* st = trampoline_state_from_callable(d->fast)) {
-            matched = trampoline_fingerprint_matches(st, args, nargs);
-        }
+    PyObject* tensor_type = nullptr;
+    if (auto* st = trampoline_state_from_callable(d->fast)) {
+        tensor_type = st->tensor_type;
     }
-    if (matched) Py_RETURN_TRUE;
-    Py_RETURN_FALSE;
+    return PyLong_FromLong(fingerprint_level(d->fp, args, nargs, tensor_type));
+}
+
+// Whether a call with new objects but unchanged metadata may run from the
+// bound trampoline: the steady state's answer to "does this lowering depend
+// on the values, not only on what they are shaped and stored like".
+PyObject* call_dispatcher_set_fingerprint_reuse(PyObject* self,
+                                                PyObject* const* args,
+                                                Py_ssize_t nargs) {
+    auto* d = reinterpret_cast<CallDispatcher*>(self);
+    if (nargs != 1) {
+        PyErr_SetString(PyExc_TypeError, "tpx_set_fingerprint_reuse(allow)");
+        return nullptr;
+    }
+    int allow = PyObject_IsTrue(args[0]);
+    if (allow < 0) return nullptr;
+    d->fp.meta_reuse = allow != 0;
+    Py_RETURN_NONE;
 }
 
 // Single writer of the steady-state fingerprint: called once per fully
@@ -777,11 +890,11 @@ PyObject* call_dispatcher_fingerprint_store(PyObject* self,
                                             PyObject* const* args,
                                             Py_ssize_t nargs) {
     auto* d = reinterpret_cast<CallDispatcher*>(self);
-    if (d->fast != nullptr) {
-        if (auto* st = trampoline_state_from_callable(d->fast)) {
-            trampoline_fingerprint_store(st, args, nargs);
-        }
+    PyObject* tensor_type = nullptr;
+    if (auto* st = trampoline_state_from_callable(d->fast)) {
+        tensor_type = st->tensor_type;
     }
+    fingerprint_store(d->fp, tensor_type, args, nargs);
     Py_RETURN_NONE;
 }
 
@@ -792,11 +905,7 @@ PyObject* call_dispatcher_fingerprint_clear(PyObject* self,
                                             PyObject* const* /*args*/,
                                             Py_ssize_t /*nargs*/) {
     auto* d = reinterpret_cast<CallDispatcher*>(self);
-    if (d->fast != nullptr) {
-        if (auto* st = trampoline_state_from_callable(d->fast)) {
-            trampoline_fingerprint_reset(st);
-        }
-    }
+    d->fp.reset();
     Py_RETURN_NONE;
 }
 
@@ -833,6 +942,7 @@ int call_dispatcher_traverse(PyObject* self, visitproc visit, void* arg) {
     Py_VISIT(d->python_entry);
     Py_VISIT(d->fast);
     Py_VISIT(d->dict);
+    Py_VISIT(d->fp.tensor_type);
     return 0;
 }
 
@@ -841,8 +951,10 @@ int call_dispatcher_clear(PyObject* self) {
     if (d->fast != nullptr) {
         if (auto* state = trampoline_state_from_callable(d->fast)) {
             state->fallback = nullptr;
+            state->fp = nullptr;
         }
     }
+    d->fp.reset();
     Py_CLEAR(d->python_entry);
     Py_CLEAR(d->fast);
     Py_CLEAR(d->dict);
@@ -853,6 +965,7 @@ void call_dispatcher_dealloc(PyObject* self) {
     auto* d = reinterpret_cast<CallDispatcher*>(self);
     PyObject_GC_UnTrack(self);
     call_dispatcher_clear(self);
+    d->fp.~Fingerprint();
     Py_TYPE(self)->tp_free(self);
 }
 
@@ -867,8 +980,11 @@ bool capture_busy_probe() {
 PyMethodDef dispatcher_methods[] = {
     {"tpx_set_fast", (PyCFunction)(void(*)(void))call_dispatcher_set_fast,
      METH_FASTCALL, nullptr},
-    {"tpx_fingerprint_matches",
-     (PyCFunction)(void(*)(void))call_dispatcher_fingerprint_matches,
+    {"tpx_fingerprint_level",
+     (PyCFunction)(void(*)(void))call_dispatcher_fingerprint_level,
+     METH_FASTCALL, nullptr},
+    {"tpx_set_fingerprint_reuse",
+     (PyCFunction)(void(*)(void))call_dispatcher_set_fingerprint_reuse,
      METH_FASTCALL, nullptr},
     {"tpx_fingerprint_store",
      (PyCFunction)(void(*)(void))call_dispatcher_fingerprint_store,
@@ -991,6 +1107,7 @@ void init_stax(py::module_& m) {
             st->gradient_plan = gradient_plan;
             st->state_plan = nullptr;
             st->grad_enabled_expected = -1;
+            st->fp = nullptr;
             st->direct = reinterpret_cast<PyObject* (*)(const void* const*)>(
                 direct_addr);
             Py_INCREF(st->exec_fn);
@@ -1071,6 +1188,10 @@ void init_stax(py::module_& m) {
             d->fast = nullptr;
             d->dict = nullptr;
             d->nargs = 0;
+            // The GC allocator hands out raw memory: the fingerprint's own
+            // members have to be brought to life here and taken down in
+            // tp_clear, since nothing else constructs or destroys them.
+            new (&d->fp) Fingerprint();
             PyObject_GC_Track(d);
             return py::reinterpret_steal<py::object>(
                 reinterpret_cast<PyObject*>(d));

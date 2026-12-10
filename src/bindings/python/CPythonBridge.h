@@ -190,6 +190,31 @@ int tpx_tensor_requires_grad(PyObject* obj);
 // -1 when the object is not a plain tensor wrapper.  PyErr is cleared so
 // callers only test the integer.
 int tpx_tensor_guard_probe(PyObject* obj, long long* version_out);
+
+// What a lowering assumes about one argument, read in C so that a fresh
+// tensor can be told from a different one without rebuilding anything in
+// Python.  Ranks above the fixed capacity are not described (``rank`` -1),
+// which only means such an argument is compared by identity.
+constexpr int kTensorSlotMaxRank = 8;
+
+struct TensorSlotMeta {
+    int rank;
+    int dtype;
+    int device_type;
+    long long device_index;
+    // Where the tensor starts inside its storage: a kernel reads through the
+    // data pointer, so the same shape and layout at another offset is another
+    // lowering input, not the same one.
+    long long storage_offset;
+    int requires_grad;
+    long long sizes[kTensorSlotMaxRank];
+    long long strides[kTensorSlotMaxRank];
+};
+
+// Fill ``out`` from the C++ value holder.  Returns 1 on success, 0 when the
+// object is not a plain tensor wrapper or its rank does not fit.  PyErr is
+// cleared so callers only test the integer.
+int tpx_tensor_slot_meta(PyObject* obj, TensorSlotMeta* out);
 Scalar tpx_py_scalar(PyObject* obj);
 std::optional<Tensor> tpx_py_opt_tensor(PyObject* obj);
 int64_t tpx_py_int64(PyObject* obj);

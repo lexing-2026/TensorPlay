@@ -639,6 +639,21 @@ def compile(
 
         nonlocal bound_certificate
         bound_grad_state = _grad_state_component()
+
+        def _declare_metadata_reuse() -> None:
+            """Tell the bound entry what equal metadata is worth here.
+
+            A recording whose region gates on tensor values has to be
+            re-consulted whenever the tensors are new, however alike they are;
+            one that does not can answer such a call itself.  The entry reads
+            its arguments' metadata in C, so this is the only place the Python
+            side has to say which case it is in.
+            """
+
+            declare = getattr(dispatcher, "tpx_set_fingerprint_reuse", None)
+            if declare is not None:
+                declare(gate_evaluator is None)
+
         # A Python entry has no trampoline state of its own, so the plan has
         # nothing to attach to and the gate below stays in charge.
         if not hasattr(fast, "__code__"):
@@ -654,6 +669,7 @@ def compile(
             # The certificate attaches to the bound entry, so the entry is
             # bound first; a slow call re-enters here and rebinds.
             dispatcher.tpx_set_fast(fast, nargs)
+            _declare_metadata_reuse()
             grad_enabled = bound_grad_state[0]
             if (
                 bound_certificate is None
@@ -669,6 +685,7 @@ def compile(
             return
 
         dispatcher.tpx_set_fast(fast, nargs)
+        _declare_metadata_reuse()
 
         def _fast(*args: Any) -> Any:
             if (
@@ -703,55 +720,71 @@ def compile(
             last_call_fp = None
             last_quick_parts = None
             last_module_state = module_state
-        # Steady-state memo: identical objects with unchanged versions (or
-        # unchanged scalars) cannot produce different signatures or gate
-        # outcomes -- skip metadata reads and evaluator replay entirely.
-        # Tensor-positional calls ask the C dispatcher for a read-only
-        # certificate against the trampoline fingerprint (one probe loop in
-        # C replaces the Python (id, version) walk); every other call shape
-        # falls back to the Python fingerprint below.
+        # Steady-state memo.  The C dispatcher says how far the recorded call
+        # describes this one: level 2 is the call itself -- same objects,
+        # unchanged versions -- and level 1 is a different set of tensors the
+        # last specialization describes just as well, since shape, layout,
+        # element type, device and offset all agree.  Both let the key stand
+        # instead of walking every argument's metadata in Python, which is
+        # what a fresh batch of tensors would otherwise cost on every call.
+        # A region that gates on the values has to be re-asked in either case:
+        # equal metadata says nothing about what the tensors hold.
+        level = 0
         if dispatcher is not None:
-            matched = not kwargs and dispatcher.tpx_fingerprint_matches(*args)
-            if not matched:
-                # Refresh the certificate for this call up front so it stays
-                # paired with the quick memo built below even when resolution
-                # raises.  Calls the fingerprint cannot describe (scalars,
-                # kwargs) clear it instead of leaving a stale certificate.
-                if not kwargs:
+            if not kwargs:
+                level = dispatcher.tpx_fingerprint_level(*args)
+                if level == 0:
+                    # Refresh the certificate for this call up front so it
+                    # stays paired with the quick memo built below even when
+                    # resolution raises.  Calls the fingerprint cannot
+                    # describe (scalars, exotic objects) clear it instead of
+                    # leaving a stale certificate.
                     dispatcher.tpx_fingerprint_store(*args)
-                else:
-                    dispatcher.tpx_fingerprint_clear()
-        else:
-            matched = False
-        if last_quick_parts is not None and matched:
-            input_signature, shape_component, data_component = last_quick_parts
-        else:
-            call_fp = _call_fingerprint(args, kwargs)
-            if last_quick_parts is not None and call_fp == last_call_fp:
-                input_signature, shape_component, data_component = last_quick_parts
             else:
-                input_signature = _quick_input_signature(
-                    args, kwargs, dynamic=specialization_dynamic
+                dispatcher.tpx_fingerprint_clear()
+        matched = level == 2
+        parts_from_memo = False
+        if last_quick_parts is not None and (level == 2 or level == 1):
+            input_signature, shape_component, memo_data = last_quick_parts
+            if level == 1 and gate_evaluator is not None:
+                # Only what the tensors hold can differ now.
+                data_component = gate_evaluator(args, kwargs)
+                last_quick_parts = (
+                    input_signature,
+                    shape_component,
+                    data_component,
                 )
-                shape_component = _guard_component(
-                    args, kwargs, _quick_value_signature
-                )
-                data_component = gate_evaluator(args, kwargs) if gate_evaluator else ()
+                last_call_fp = None
+            else:
+                data_component = memo_data
+                parts_from_memo = True
+        elif last_quick_parts is not None and _call_fingerprint(
+            args, kwargs
+        ) == last_call_fp:
+            input_signature, shape_component, data_component = last_quick_parts
+            parts_from_memo = True
+        else:
+            input_signature = _quick_input_signature(
+                args, kwargs, dynamic=specialization_dynamic
+            )
+            shape_component = _guard_component(
+                args, kwargs, _quick_value_signature
+            )
+            data_component = gate_evaluator(args, kwargs) if gate_evaluator else ()
             last_quick_parts = (
                 input_signature,
                 shape_component,
                 data_component,
             )
-            last_call_fp = call_fp
+            last_call_fp = _call_fingerprint(args, kwargs)
         grad_state = _grad_state_component()
         # Fast path: the fingerprint matches, the module state has not
         # moved, and the grad mode is unchanged, so the compiled function
         # is the one the last call used.  Set the flag and skip the key
         # tuple; the lock still runs but the lookup answers immediately.
         fast_reuse = (
-            matched
+            parts_from_memo
             and not state_changed
-            and last_quick_parts is not None
             and last_compiled_fn is not None
             and grad_state == last_grad_state
         )
