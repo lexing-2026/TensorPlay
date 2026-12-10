@@ -365,5 +365,48 @@ void synchronizeAllMPSStreams(SyncType syncType) {
   }
 }
 
+uint32_t streamPoolSize() {
+  return static_cast<uint32_t>(kStreamsPerPool);
+}
+
+uint32_t getStreamFromPoolId() {
+  return static_cast<uint32_t>(getStreamFromPool()->unwrap().id());
+}
+
+uint32_t getCurrentStreamId() {
+  return static_cast<uint32_t>(getCurrentMPSStream()->unwrap().id());
+}
+
+bool setCurrentStreamId(uint32_t id) {
+  // The pool is created on first use, so an id inside the pool's range may
+  // name a stream that does not exist yet; resolving it through
+  // getStreamFromStream creates the pool and falls back to the default stream
+  // for ids outside the range, which is what the range check rejects here.
+  if (id > streamPoolSize()) {
+    return false;
+  }
+  setCurrentMPSStream(
+      getStreamFromStream(Stream(Stream::UNSAFE, Device(DeviceType::MPS, 0), id)));
+  return true;
+}
+
+void synchronizeStreamId(uint32_t id, SyncType syncType) {
+  MPSStream* stream = getStreamFromStream(
+      Stream(Stream::UNSAFE, Device(DeviceType::MPS, 0), id));
+  if (!stream->hasPendingWork()) {
+    return;
+  }
+  run_serialized(stream->queue(), ^() {
+    @autoreleasepool {
+      stream->synchronize(syncType);
+    }
+  });
+}
+
+bool streamHasPendingWork(uint32_t id) {
+  return getStreamFromStream(Stream(Stream::UNSAFE, Device(DeviceType::MPS, 0), id))
+      ->hasPendingWork();
+}
+
 } // namespace mps
 } // namespace tensorplay

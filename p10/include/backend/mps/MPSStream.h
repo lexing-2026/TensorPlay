@@ -195,6 +195,39 @@ P10_API MPSStream* getStreamFromStream(const Stream& stream);
  */
 P10_API void synchronizeAllMPSStreams(SyncType syncType);
 
+/**
+ * How many reusable streams the device's pool holds. Stream ids run from 1 to
+ * this value; 0 always names the device's default stream.
+ */
+P10_API uint32_t streamPoolSize();
+
+/**
+ * Id of a stream taken from the pool in round-robin order.
+ */
+P10_API uint32_t getStreamFromPoolId();
+
+/**
+ * Id of the calling thread's current stream.
+ */
+P10_API uint32_t getCurrentStreamId();
+
+/**
+ * Makes `id` the calling thread's current stream. Returns false, without
+ * changing anything, when no stream exists for that id.
+ */
+P10_API bool setCurrentStreamId(uint32_t id);
+
+/**
+ * Waits on the stream `id` names, leaving the calling thread's current stream
+ * untouched. An idle stream is not waited on.
+ */
+P10_API void synchronizeStreamId(uint32_t id, SyncType syncType);
+
+/**
+ * Whether the stream `id` names still holds work that has not been waited on.
+ */
+P10_API bool streamHasPendingWork(uint32_t id);
+
 //-----------------------------------------------------------------
 //  MPSStreamImpl
 //-----------------------------------------------------------------
