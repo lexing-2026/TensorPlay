@@ -15,7 +15,16 @@ import tensorplay._C
 from tensorplay._C import Device
 from tensorplay._C import _mps as _lmps
 
+from . import profiler as profiler
 from .event import Event
+from .streams import (
+    Stream,
+    StreamContext,
+    current_stream,
+    default_stream,
+    set_stream,
+    stream,
+)
 
 _initialized = False
 _tls = threading.local()
@@ -143,6 +152,105 @@ def recommended_max_memory() -> int:
     return _lmps.recommended_max_memory()
 
 
+def max_memory_allocated() -> int:
+    r"""Return the peak memory occupied by live tensors since the last reset, in bytes."""
+    _lazy_init()
+    return _lmps.peak_memory_allocated()
+
+
+def max_memory_reserved() -> int:
+    r"""Return the peak memory Metal has allocated for this process, cache included."""
+    _lazy_init()
+    return _lmps.peak_memory_reserved()
+
+
+def reset_peak_memory_stats() -> None:
+    r"""Reset the peaks reported by :func:`max_memory_allocated` and
+    :func:`max_memory_reserved` to their current values."""
+    _lazy_init()
+    _lmps.reset_peak_memory_stats()
+
+
+def get_per_process_memory_fraction() -> float:
+    r"""Return the fraction set by :func:`set_per_process_memory_fraction`.
+
+    ``0.0`` means no cap, which is the default.
+    """
+    _lazy_init()
+    return _lmps.get_memory_fraction()
+
+
+def memory_stats() -> dict:
+    r"""Return memory figures for the MPS device as a flat dict.
+
+    Keys follow the ``<kind>_bytes.all.<stat>`` convention: ``allocated_bytes``
+    counts live tensors, ``reserved_bytes`` what Metal holds for this process
+    including the allocator's cache, and ``driver_bytes`` what the allocator
+    has handed out in total.
+    """
+    _lazy_init()
+    return {
+        "allocated_bytes.all.current": _lmps.current_allocated_memory(),
+        "allocated_bytes.all.peak": _lmps.peak_memory_allocated(),
+        "reserved_bytes.all.current": _lmps.memory_reserved(),
+        "reserved_bytes.all.peak": _lmps.peak_memory_reserved(),
+        "driver_bytes.all.current": _lmps.driver_allocated_memory(),
+        "recommended_max_bytes": _lmps.recommended_max_memory(),
+    }
+
+
+def memory_stats_as_nested_dict() -> dict:
+    r"""Return :func:`memory_stats` with the dotted keys expanded into nested dicts."""
+    result: dict = {}
+    for key, value in memory_stats().items():
+        node = result
+        parts = key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = value
+    return result
+
+
+def get_device_properties(device: Any = None) -> dict:
+    r"""Return what the device reports about itself.
+
+    MPS exposes a single device, so there is no per-index table to index into.
+    """
+    _lazy_init()
+    return {
+        "name": _lmps.get_device_name(),
+        "core_count": _lmps.get_core_count(),
+        "recommended_max_memory": _lmps.recommended_max_memory(),
+    }
+
+
+def compile_shader(source: str) -> list:
+    r"""Compile Metal shader source and keep the library for the process.
+
+    The functions the source defines stay addressable by name through the
+    libraries this module holds, so a later compile of the same kernel is not
+    needed.
+
+    Args:
+        source (str): Metal shading language source.
+
+    Returns:
+        list[str]: names of the functions the source defines.
+    """
+    _lazy_init()
+    return _lmps.compile_shader(source)
+
+
+def load_metallib(path: str) -> list:
+    r"""Load a precompiled ``.metallib`` from ``path`` and keep it for the process.
+
+    Returns:
+        list[str]: names of the functions the library defines.
+    """
+    _lazy_init()
+    return _lmps.load_metallib(path)
+
+
 def _get_default_mps_generator():
     r"""Return the generator that MPS random kernels draw their seeds from.
 
@@ -194,6 +302,50 @@ def seed() -> int:
     return _get_default_mps_generator().seed()
 
 
+def is_initialized() -> bool:
+    r"""Whether this module has been initialized by a call that needed the device."""
+    return _initialized
+
+
+def set_device(device: Any) -> None:
+    r"""Select the MPS device for the calling thread.
+
+    MPS exposes a single device, so only index 0 is accepted; the argument is
+    validated so a typo fails here instead of silently running on device 0.
+
+    Args:
+        device (tensorplay.Device or int): the device to select.
+    """
+    index = _get_device_index(device)
+    if index not in (0, -1):
+        raise AssertionError(f"MPS device index must be 0, but got {device!r}")
+    # There is nothing to switch: the backend has one device, and selecting it
+    # is what initializing the module already did.
+    _lazy_init()
+
+
+class device:
+    r"""Context manager that selects an MPS device for its block.
+
+    Args:
+        device (tensorplay.Device or int): the device to select.
+    """
+
+    def __init__(self, device: Any) -> None:
+        self.idx = _get_device_index(device)
+        if self.idx == -1:
+            self.idx = current_device()
+
+    def __enter__(self) -> "device":
+        self.prev_idx = current_device()
+        set_device(self.idx)
+        return self
+
+    def __exit__(self, type: Any, value: Any, traceback: Any) -> None:
+        set_device(self.prev_idx)
+        self.idx = -1
+
+
 def _get_device_index(device: Any, optional: bool = False) -> int:
     """Resolve a device argument to an integer index."""
     if isinstance(device, int):
@@ -209,13 +361,23 @@ def _get_device_index(device: Any, optional: bool = False) -> int:
 
 __all__ = [
     "is_available",
+    "is_initialized",
     "device_count",
     "current_device",
+    "set_device",
+    "device",
     "synchronize",
     "memory_allocated",
     "memory_reserved",
+    "max_memory_allocated",
+    "max_memory_reserved",
+    "memory_stats",
+    "memory_stats_as_nested_dict",
+    "get_device_properties",
+    "reset_peak_memory_stats",
     "empty_cache",
     "set_per_process_memory_fraction",
+    "get_per_process_memory_fraction",
     "current_allocated_memory",
     "driver_allocated_memory",
     "recommended_max_memory",
@@ -223,5 +385,14 @@ __all__ = [
     "set_rng_state",
     "manual_seed",
     "seed",
+    "compile_shader",
+    "load_metallib",
+    "Stream",
+    "StreamContext",
+    "current_stream",
+    "default_stream",
+    "set_stream",
+    "stream",
     "Event",
+    "profiler",
 ]

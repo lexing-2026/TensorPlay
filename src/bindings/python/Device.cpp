@@ -7,8 +7,11 @@
 #include "PrivateUse1Hooks.h"
 #include "cpu/vec/intrinsics.h"
 
+#include <cstdint>
 #include <optional>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__)
@@ -104,9 +107,12 @@ static const CudaDeviceProperties& cached_device_properties(int device) {
 
 #ifdef USE_MPS
 #include "backend/mps/MPSAllocator.h"
+#include "backend/mps/MPSCapture.h"
 #include "backend/mps/MPSDevice.h"
 #include "backend/mps/MPSEvent.h"
 #include "backend/mps/MPSRuntime.h"
+#include "backend/mps/MPSShaderCompiler.h"
+#include "backend/mps/MPSStream.h"
 #endif
 
 namespace {
@@ -1040,6 +1046,86 @@ void init_device(py::module_& m) {
         return tensorplay::mps::elapsed_time_of_events(start_event_id,
                                                        end_event_id);
     }, "start_event_id"_a, "end_event_id"_a);
+
+    mps_mod.def("peak_memory_allocated", [](int device) {
+        (void)device;
+        return tensorplay::mps::getIMPSAllocator()->getPeakAllocatedMemory();
+    }, "device"_a = 0);
+
+    mps_mod.def("peak_memory_reserved", [](int device) {
+        (void)device;
+        return tensorplay::mps::getIMPSAllocator()->getPeakTotalAllocatedMemory();
+    }, "device"_a = 0);
+
+    mps_mod.def("reset_peak_memory_stats", [](int device) {
+        (void)device;
+        tensorplay::mps::getIMPSAllocator()->resetPeakMemoryStats();
+    }, "device"_a = 0);
+
+    mps_mod.def("get_memory_fraction", [](int device) {
+        (void)device;
+        return tensorplay::mps::getIMPSAllocator()->getMemoryFraction();
+    }, "device"_a = 0);
+
+    mps_mod.def("stream_pool_size", []() {
+        return tensorplay::mps::streamPoolSize();
+    });
+
+    mps_mod.def("new_stream", []() {
+        return tensorplay::mps::getStreamFromPoolId();
+    });
+
+    mps_mod.def("current_stream", []() {
+        return tensorplay::mps::getCurrentStreamId();
+    });
+
+    mps_mod.def("set_stream", [](uint32_t stream_id) {
+        if (!tensorplay::mps::setCurrentStreamId(stream_id)) {
+            throw std::invalid_argument("no MPS stream with id " +
+                                        std::to_string(stream_id));
+        }
+    }, "stream_id"_a);
+
+    mps_mod.def("synchronize_stream", [](uint32_t stream_id) {
+        tensorplay::mps::synchronizeStreamId(
+            stream_id, tensorplay::mps::SyncType::COMMIT_AND_WAIT);
+    }, "stream_id"_a);
+
+    mps_mod.def("stream_has_pending_work", [](uint32_t stream_id) {
+        return tensorplay::mps::streamHasPendingWork(stream_id);
+    }, "stream_id"_a);
+
+    mps_mod.def("compile_shader", [](const std::string& source) {
+        return tensorplay::mps::compileShaderSource(source);
+    }, "source"_a);
+
+    mps_mod.def("load_metallib", [](const std::string& path) {
+        return tensorplay::mps::loadMetallib(path);
+    }, "path"_a);
+
+    mps_mod.def("has_shader_function", [](const std::string& name) {
+        return tensorplay::mps::hasShaderFunction(name);
+    }, "name"_a);
+
+    mps_mod.def("empty_shader_cache", []() {
+        tensorplay::mps::emptyShaderCache();
+    });
+
+    mps_mod.def("is_capture_enabled", []() {
+        return tensorplay::mps::isCaptureEnabled();
+    });
+
+    mps_mod.def("is_capturing", []() {
+        return tensorplay::mps::isCapturing();
+    });
+
+    mps_mod.def("start_capture", [](const std::string& name) {
+        tensorplay::mps::startCapture(name);
+    }, "name"_a);
+
+    mps_mod.def("stop_capture", []() {
+        tensorplay::mps::stopCapture();
+    });
 #else
     mps_mod.def("is_available", []() { return false; });
     mps_mod.def("device_count", []() { return 0; });
@@ -1083,6 +1169,42 @@ void init_device(py::module_& m) {
     mps_mod.def("elapsed_time", [](uint32_t, uint32_t) -> double {
         throw std::runtime_error("MPS is not available");
     }, "start_event_id"_a, "end_event_id"_a);
+    mps_mod.def("peak_memory_allocated", [](int) { return 0; }, "device"_a = 0);
+    mps_mod.def("peak_memory_reserved", [](int) { return 0; }, "device"_a = 0);
+    mps_mod.def("reset_peak_memory_stats", [](int) {}, "device"_a = 0);
+    mps_mod.def("get_memory_fraction", [](int) { return 0.0; }, "device"_a = 0);
+    mps_mod.def("stream_pool_size", []() { return 0u; });
+    mps_mod.def("new_stream", []() -> uint32_t {
+        throw std::runtime_error("MPS is not available");
+    });
+    mps_mod.def("current_stream", []() -> uint32_t {
+        throw std::runtime_error("MPS is not available");
+    });
+    mps_mod.def("set_stream", [](uint32_t) {
+        throw std::runtime_error("MPS is not available");
+    }, "stream_id"_a);
+    mps_mod.def("synchronize_stream", [](uint32_t) {
+        throw std::runtime_error("MPS is not available");
+    }, "stream_id"_a);
+    mps_mod.def("stream_has_pending_work", [](uint32_t) -> bool {
+        throw std::runtime_error("MPS is not available");
+    }, "stream_id"_a);
+    mps_mod.def("compile_shader", [](const std::string&) -> std::vector<std::string> {
+        throw std::runtime_error("MPS is not available");
+    }, "source"_a);
+    mps_mod.def("load_metallib", [](const std::string&) -> std::vector<std::string> {
+        throw std::runtime_error("MPS is not available");
+    }, "path"_a);
+    mps_mod.def("has_shader_function", [](const std::string&) -> bool {
+        throw std::runtime_error("MPS is not available");
+    }, "name"_a);
+    mps_mod.def("empty_shader_cache", []() {});
+    mps_mod.def("is_capture_enabled", []() { return false; });
+    mps_mod.def("is_capturing", []() { return false; });
+    mps_mod.def("start_capture", [](const std::string&) {
+        throw std::runtime_error("MPS is not available");
+    }, "name"_a);
+    mps_mod.def("stop_capture", []() {});
 #endif
 
     py::module_ vulkan_mod =
