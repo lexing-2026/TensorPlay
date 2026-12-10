@@ -87,7 +87,7 @@ class DriverTest(unittest.TestCase):
         from tensorplay.compiler.backends.stax.config import save_config_portable
 
         snapshot = save_config_portable()
-        for name in ("tilelang.block", "tilelang.threads", "tilelang.gemm"):
+        for name in ("tilelang.block", "tilelang.threads", "tilelang.fold_block"):
             self.assertIn(name, snapshot)
 
 

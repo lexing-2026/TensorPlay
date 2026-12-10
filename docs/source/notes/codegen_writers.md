@@ -35,7 +35,11 @@ The two writers available out of the box:
 | Name | Writes |
 | --- | --- |
 | `triton` | thread-level kernels, plus the template layer for products, reductions, scans and sorts |
-| `tilelang` | tile-level kernels for elementwise groups, falling back to `triton` for everything else |
+| `tilelang` | tile-level kernels for elementwise and reducing groups, falling back to `triton` for everything else |
+
+A matrix product is neither writer's kernel: it stays the prepared library call
+the region asks for, on both. That is why there is no product switch here — the
+two writers reach the same call.
 
 Both publish their name on the compiled program, so a profile or a cached
 artifact says which one produced it.
@@ -70,7 +74,49 @@ Settings, all read per compile:
   maps to (`cuda`, `hip`, `npu`);
 - `TP_TILELANG_STRICT` (off) — refuse a region rather than fall back, so a
   test says which groups this writer cannot write;
-- `TP_TILELANG_DEBUG` — print each kernel as it is written.
+- `TP_TILELANG_DEBUG` — print each kernel as it is written;
+- `TP_TILELANG_FOLD_BLOCK`, `TP_TILELANG_FOLD_THREADS` (both left to the
+  writer) — how many outputs a reducing launch folds and how many threads it
+  asks for.
+
+The same names are fields of `config.tilelang`, which is what a cached
+artifact is keyed on. A block or a thread count read straight from the
+environment is invisible to that key, and the second run would silently get the
+first run's kernel.
+
+### A group that reduces
+
+A group whose body folds an axis is written as one tile of outputs by the
+folded extent, not as a loop with a scalar accumulator:
+
+```python
+with T.Kernel(4096, threads=256) as bx:
+    tile = T.alloc_fragment((1, 1024), "float32")
+    folded = T.alloc_fragment((1,), "float32")
+    for i, r in T.Parallel(1, 1024):
+        xindex = bx * 1 + i
+        rindex = r
+        tile[i, r] = in_ptr0[xindex, rindex]
+    T.reduce_sum(tile, folded, dim=1)
+    for i, r in T.Parallel(1, 1024):
+        if r == 0:
+            xindex = bx * 1 + i
+            in_out_ptr0[xindex, 0] = folded[i] / T.float32(1024.0)
+```
+
+Three things are worth knowing about that shape:
+
+- **One output per launch.** A launch per output puts the most work in flight
+  and leaves the fold a single row, so the reduction speaks across the threads
+  it has and no others. Folding several outputs per launch was measured slower
+  on every shape it was tried on.
+- **The epilogue stays on the tile.** The statements the region writes after
+  the fold are written into the same tile, guarded by `if r == 0`, so the
+  folded value stays in a register instead of going out to memory and back.
+- **The folded axis is padded to a vector.** An extent that is not a whole
+  number of vectors is padded with the fold's own unit (`0` for a sum,
+  `-inf`/`+inf` for a max/min), and the padding is dropped again by the same
+  `if r == 0` guard.
 
 ### What it refuses, and why
 
@@ -81,8 +127,17 @@ goes to the other writer. The list is short and every entry has a reason:
   argument to be packed in the order its shape declares; a transposed or
   sliced view is not, and passing one is a runtime error inside the language.
   So a region whose operands are not dense is not this writer's.
-- **Reductions, scans, sorts, bucketize, indirect indexing.** These are not
-  elementwise bodies; the template layer writes them.
+- **Scans, sorts, bucketize, indirect indexing.** These are not elementwise
+  bodies, and their order is part of their meaning; the template layer writes
+  them.
+- **A fold whose epilogue still walks the folded axis, or covers more points
+  than the fold has outputs.** Once the fold has happened those points do not
+  exist: writing them would write one element of the fold per output. A body
+  like `x - x.mean(dim=1, keepdim=True)` asks for exactly that, so it is handed
+  over rather than written wrongly.
+- **A fold with more than one folded axis, a scalar result, or a value that
+  only exists inside the tile.** `prod`, `argmax` and the Welford statistics
+  have no form here yet and are refused by name.
 - **Shapes not known at compile time.** The block decomposition needs a
   concrete element count.
 - **Operations with no form in this writer.** The set it has a form for is
@@ -94,6 +149,25 @@ Under `TP_TILELANG_STRICT=1` the refusal is reported as a failed lowering
 instead of a fallback, and the model still runs: the region goes to the graph
 executor.
 
+### Where it stands against the other writer
+
+Device time of the kernel alone, same box, same inputs, both writers given the
+same region (RTX 3090, TileLang 0.1.15):
+
+| Group | TileLang | Triton | Ratio |
+| --- | --- | --- | --- |
+| elementwise `a * b + a`, 4M float32 | 61.0 µs | 60.8 µs | 100% |
+| elementwise `tanh(a + b) * 3 - sqrt(abs(a))`, 4M | 61.0 µs | 60.9 µs | 100% |
+| row mean, 16384x4096 float32 | 303.2 µs | 301.8 µs | 99.5% |
+| row mean, 8192x8192 float16 | 153.6 µs | 151.6 µs | 98.7% |
+| row max, 4096x1024 float32 | 20.9 µs | 20.0 µs | 95.5% |
+
+The gap that is left is on groups small enough to sit in cache, where the
+whole measurement is a launch and a few microseconds of kernel: a single
+launch of this writer costs about one microsecond more than one of the other,
+and at these sizes that is a visible share. Nothing in the kernels themselves
+is behind.
+
 ## Writing for a domestic accelerator
 
 The language is the same on every target; what differs is the target and, on
@@ -103,12 +177,13 @@ some of them, how a launch is put on a stream.
   targets; anything else is refused rather than guessed, and
   `TP_TILELANG_TARGET` overrides the mapping for a device that a build needs
   to be told about.
-- **Stream.** The language reads the current stream through the tensor
-  runtime's own notion of one, which is not this compiler's, so every launch is
-  preceded by a call that makes the compiler's stream current there. The call
-  goes through that runtime's namespace for the device at hand and does
-  nothing when the runtime offers none for it, in which case the launch keeps
-  the stream the runtime starts on.
+- **Stream.** The language reads the work stream it launches on through the
+  tensor runtime's own notion of one. That is the same stream this compilation
+  launches its other work on, so a launch costs nothing extra in the ordinary
+  case; when the compilation has been put on a stream of its own, the stream is
+  handed over first, once per change and not once per launch. A device whose
+  runtime offers no way to name the stream is launched on the stream that
+  runtime starts on.
 - **Registration.** A device outside this repository publishes its code
   generator on its module (see {ref}`new-backends`). To have its work written
   by this writer, publish the writer around its own scheduling:

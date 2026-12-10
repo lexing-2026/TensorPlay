@@ -1282,10 +1282,6 @@ class _TileLangConfig:
     #: The target to write for, instead of the one the device maps to.
     target: str | None = os.environ.get("TP_TILELANG_TARGET") or None
 
-    #: Whether a product is written as a tile programme of its own rather than
-    #: left to the device library call the template layer makes.
-    gemm: bool = os.environ.get("TP_TILELANG_GEMM", "1") == "1"
-
     #: How many outputs one launch of a fold covers, and how many threads that
     #: launch is asked for.  Zero leaves both to the writer, which sizes the tile
     #: from the folded extent; a number fixes them, for a run that has measured

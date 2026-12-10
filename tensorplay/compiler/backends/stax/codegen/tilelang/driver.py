@@ -30,7 +30,6 @@ __all__ = [
     "debug",
     "fold_block",
     "fold_threads",
-    "gemm",
     "has_tilelang",
     "require_tilelang",
     "strict",
@@ -164,18 +163,6 @@ def fold_threads() -> int:
 
     value = _settings().fold_threads
     return _positive(value, 0) if value else 0
-
-
-def gemm() -> bool:
-    """Whether a product is written here rather than left to the library call.
-
-    A product written here is a tiled programme over shared memory, which is
-    what makes a domestic target -- whose library call this backend has no
-    binding for -- able to run one.  A run that wants the library call turns it
-    off and the product falls back with the rest.
-    """
-
-    return bool(_settings().gemm)
 
 
 def target_for_device(device) -> str | None:
