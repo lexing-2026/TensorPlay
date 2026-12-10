@@ -690,6 +690,45 @@ def aot_function(
         guard = getattr(compiled_fw, "_tensorplay_guard", None)
         if guard is not None:
             run_inference._tensorplay_guard = guard
+
+        if not input_updates:
+
+            def _replay_entry(*, head: Sequence[Any], nargs: int) -> Any:
+                """A native steady-state entry over this recording, or None.
+
+                The dispatcher has already certified the caller's arguments,
+                and the state list is the one the recording was taken under,
+                so the call needs no specialization lookup, no binding and no
+                layout check: the entry rebuilds the argument vector in C and
+                hands it to the compiled forward.
+                """
+
+                try:
+                    from tensorplay._C import _stax as _stax_native
+
+                    installer = _stax_native.install_call_trampoline
+                except Exception:  # noqa: BLE001 - the entry is an accelerator
+                    return None
+
+                def replay(inputs: list[Any]) -> Any:
+                    return run_inference(*inputs)
+
+                try:
+                    return installer(
+                        replay,
+                        replay,
+                        [],
+                        tensorplay.Tensor,
+                        nargs,
+                        2,
+                        True,
+                        0,
+                        list(head),
+                    )
+                except Exception:  # noqa: BLE001 - the entry is an accelerator
+                    return None
+
+            run_inference._replay_entry = _replay_entry  # type: ignore[attr-defined]
         return run_inference
 
     (
@@ -1084,10 +1123,16 @@ def aot_module_simplified(
             walking the module tree on every call.
             """
 
-            region = self._region
-            if region is None:
-                return None
-            make = getattr(region, "_replay_entry", None)
+            #: A recorded region answers for itself; a recording whose entry
+            #: replays the forward program publishes it on the compiled
+            #: forward, which the wrapper holds as its inner callable.
+            make = None
+            for holder in (self._region, self._compiled):
+                if holder is None:
+                    continue
+                make = getattr(holder, "_replay_entry", None)
+                if make is not None:
+                    break
             if make is None:
                 return None
             state = self._read_state()
