@@ -15,7 +15,7 @@ from typing import Any
 
 from tensorplay._C import DType as _DType
 
-from ._utils import GraphCaptureError, _capture_disabled, capturing
+from ._utils import GraphCaptureError, _capture_disabled, arguments_as_named, capturing
 from .node import Node
 
 
@@ -886,7 +886,9 @@ class Proxy:
         method_name = getattr(function, "__name__", None)
         if getattr(function, "__tensorplay_method__", False) and method_name:
             return tracer.create_proxy("call_method", method_name, args, kwargs)
-        return tracer.create_proxy("call_function", function, args, kwargs)
+        return tracer.create_proxy(
+            "call_function", function, args, arguments_as_named(function, kwargs)
+        )
 
     # -- state predicates (single read path over tracer tables) --------------
     # The side tables below are keyed by NODE NAME by design (they must

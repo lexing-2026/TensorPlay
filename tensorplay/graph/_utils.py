@@ -261,6 +261,36 @@ def capturing() -> bool:
     return _TRACE_DEPTH > 0
 
 
+def arguments_as_named(
+    target: Callable[..., Any], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """Spell a call's keyword arguments the way the recorded callable names them.
+
+    A native entry point takes its arguments under the names its schema gives
+    them, and the Python function that stands in for it names the first of
+    them for what it is -- the operand rather than ``self``.  Recording the
+    call as it was made would write out a call the function cannot read back,
+    so a call spelled one way is recorded in the way the function that runs it
+    reads it.  The rest of the names are the ones both sides share, which is
+    also what says the two are describing the same arguments.
+    """
+
+    if "self" not in kwargs:
+        return kwargs
+    try:
+        parameters = list(inspect.signature(target).parameters)
+    except (TypeError, ValueError):
+        return kwargs
+    if not parameters or "self" in parameters:
+        return kwargs
+    if not set(kwargs) - {"self"} <= set(parameters):
+        return kwargs
+    renamed: dict[str, Any] = {}
+    for key, value in kwargs.items():
+        renamed[parameters[0] if key == "self" else key] = value
+    return renamed
+
+
 def capture_call(
     target: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Optional["Proxy"]:
