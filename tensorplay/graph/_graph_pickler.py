@@ -17,6 +17,11 @@ from .graph import Graph
 from .graph_module import GraphModule
 from .node import Node, map_arg
 
+try:  # pragma: no cover - the fallback is the stdlib behaviour
+    import dill as _pickle_backend
+except ImportError:  # pragma: no cover - exercised only without dill
+    _pickle_backend = pickle
+
 
 def _ops_filter_safe(name: str) -> bool:
     """Return whether a qualified target belongs to the portable target set."""
@@ -39,7 +44,6 @@ def _node_metadata_key_filter_safe(key: str) -> bool:
         "source_fn_stack",
         "nn_module_stack",
         "fwd_source_fn_stack",
-        "stack_trace",
     }
 
 
@@ -97,7 +101,7 @@ class _UnpickleState:
         self.value = value
 
 
-class _GraphUnpickler(pickle.Unpickler):
+class _GraphUnpickler(_pickle_backend.Unpickler):
     """Unpickler carrying the state object referenced by graph reducers."""
 
     def __init__(
@@ -356,8 +360,13 @@ def _rebuild_graph_module(
     return module
 
 
-class GraphPickler(pickle.Pickler):
-    """Pickler that serializes graph topology without graph back-reference cycles."""
+class _GraphPicklerCore:
+    """Pickler logic that serializes graph topology without back-reference cycles.
+
+    The class carries no pickler base of its own so the same logic can run on the
+    rich backend and on the standard library one; the latter defines what a
+    plain reader is able to restore.
+    """
 
     _PASSTHROUGH_TYPES = frozenset({int, float, str, bytes, bool, type(None)})
 
@@ -389,7 +398,9 @@ class GraphPickler(pickle.Pickler):
         if isinstance(obj, Node):
             if self.options.ignore_raw_node:
                 return _unpickle_as_none, ()
-            raise AssertionError("unexpected raw graph node during serialization")
+            raise AssertionError(
+                "cannot serialize a raw Node reachable from graph metadata"
+            )
         if isinstance(obj, weakref.ReferenceType):
             referent = obj()
             if referent is None:
@@ -427,7 +438,7 @@ class GraphPickler(pickle.Pickler):
         """Return the path to the first value that cannot be serialized."""
 
         options = options or Options()
-        pickler = cls(io.BytesIO(), options)
+        pickler = _PortableGraphPickler(io.BytesIO(), options)
         visited: set[int] = set()
 
         def log(message: str) -> None:
@@ -436,7 +447,7 @@ class GraphPickler(pickle.Pickler):
 
         def failure(value: Any) -> BaseException | None:
             try:
-                cls.dumps(value, options)
+                _PortableGraphPickler.dumps(value, options)
             except BaseException as exc:
                 return exc
             return None
@@ -452,7 +463,7 @@ class GraphPickler(pickle.Pickler):
             visited.add(identity)
 
             indent = "  " * depth
-            log(f"{indent}walking: {path} ({type(value)})")
+            log(f"{indent}Walking: {path} ({type(value)})")
             exc = failure(value)
             if exc is None:
                 log(f"{indent}serializes successfully in isolation")
@@ -570,6 +581,14 @@ class GraphPickler(pickle.Pickler):
             return path
 
         return walk(obj, "root", 0)
+
+
+class GraphPickler(_GraphPicklerCore, _pickle_backend.Pickler):
+    """Pickler that serializes graph topology without graph back-reference cycles."""
+
+
+class _PortableGraphPickler(_GraphPicklerCore, pickle.Pickler):
+    """Same format, but judged by what the standard library alone can restore."""
 
 
 def _rebuild_graph(
