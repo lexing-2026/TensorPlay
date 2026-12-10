@@ -219,7 +219,7 @@ def transform_algebraic_expression(
         if expr.op == op_div:
             return lhs / rhs, counter
         if expr.op == op_mod:
-            return z3.Mod(lhs, rhs), counter
+            return lhs % rhs, counter
         raise NotImplementedError(f"algebraic operation {expr.op!r} is not supported")
     if isinstance(expr, (BinConstraintD, Conj, Disj, T, F, BVar)):
         value, counter = transform_to_z3(expr, counter, dimension_dict)
