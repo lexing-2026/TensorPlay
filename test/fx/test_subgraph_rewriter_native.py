@@ -470,3 +470,202 @@ def test_replacement_injects_referenced_attributes():
     replace_pattern(traced, lambda x: tp.relu(x), replacement)
     # The rewritten module can execute the newly referenced attribute.
     assert tp.allclose(traced(tp.tensor([-1.0, 2.0])), tp.tensor([-2.0, 4.0]))
+
+
+# ---------------------------------------------------------------------------
+# reporting, overlapping matches and shape of the rewrite
+# ---------------------------------------------------------------------------
+
+
+def test_trivial_replacement_reports_no_new_nodes():
+    class Model(tp.nn.Module):
+        def forward(self, x):
+            value = tp.neg(x)
+            value = tp.add(value, value)
+            return tp.add(value, value)
+
+    def pattern(x):
+        return tp.add(x, x)
+
+    traced = trace(Model())
+    matches = replace_pattern_with_filters(traced, pattern, lambda x: x, [])
+    traced.graph.lint()
+
+    sample = tp.randn(1, 5)
+    assert tp.allclose(traced(sample), tp.neg(sample))
+    assert len(matches) == 2
+    # The second match rewires an inner add straight to its input, so it
+    # introduces nothing.
+    assert len(matches[1].replacements) == 0
+
+
+def test_consecutive_submodules_are_all_replaced():
+    def model(x):
+        x = tp.sigmoid(x)
+        x = tp.sigmoid(x)
+        return tp.sigmoid(x)
+
+    def reference(x):
+        x = tp.exp(x)
+        x = tp.exp(x)
+        return tp.exp(x)
+
+    traced = trace(model)
+    replace_pattern(traced, lambda x: tp.sigmoid(x), lambda x: tp.exp(x))
+    run_and_compare(traced, trace(reference), tp.randn(3, 4))
+
+
+def test_overlapping_matches_chain_through_replacements():
+    def model(x):
+        x = tp.sigmoid(x)
+        x = tp.sigmoid(x)
+        x = tp.sigmoid(x)
+        return tp.sigmoid(x)
+
+    def pattern(x):
+        x = tp.sigmoid(x)
+        return tp.sigmoid(x)
+
+    def reference(x):
+        x = tp.neg(x)
+        return tp.neg(x)
+
+    traced = trace(model)
+    matches = replace_pattern(traced, pattern, lambda x: tp.neg(x))
+    run_and_compare(traced, trace(reference), tp.randn(3, 4))
+    assert len(matches) == 2
+
+
+def test_duplicated_outputs_are_wired_separately():
+    def model(x1, x2):
+        difference = x1 - x2
+        return tp.sigmoid(difference) + tp.relu(difference)
+
+    def pattern(a1, a2):
+        difference = a1 - a2
+        return tp.sigmoid(difference), tp.relu(difference), difference
+
+    def replacement(x1, x2):
+        first = tp.exp(x1)
+        second = tp.abs(x2)
+        return second, second, first
+
+    def reference(x1, x2):
+        second = tp.abs(x2)
+        return second + second
+
+    traced = trace(model)
+    matches = replace_pattern(traced, pattern, replacement)
+    x1, x2 = tp.randn(3, 4), tp.randn(3, 4)
+    run_and_compare(traced, trace(reference), x1, x2)
+    assert len(matches) == 1
+
+
+def test_unused_arguments_keep_their_placeholders():
+    class Model(tp.nn.Module):
+        def forward(self, x, y, z):
+            return x + y
+
+    def reference(x1, x2, x3):
+        return x1 - x2
+
+    traced = trace(Model())
+    replace_pattern(traced, lambda x, y: x + y, lambda x, y: x - y)
+    placeholders = [node for node in traced.graph.nodes if node.op == "placeholder"]
+    assert len(placeholders) == 3
+    x1, x2, x3 = tp.randn(3, 4), tp.randn(3, 4), tp.randn(3, 4)
+    run_and_compare(traced, trace(reference), x1, x2, x3)
+
+
+def test_keyword_arguments_take_part_in_matching():
+    class Model(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = tp.nn.Parameter(tp.empty([8, 8]))
+            self.bias = tp.nn.Parameter(tp.empty([8]))
+
+        def forward(self, x):
+            linear = tp.nn.functional.linear(x, self.weight, bias=self.bias)
+            return x * linear + x
+
+    def pattern(a, b, bias):
+        linear = tp.nn.functional.linear(a, b, bias=bias)
+        return linear, a * linear
+
+    def helper(a, b, bias):
+        return tp.nn.functional.linear(a, b, bias=bias)
+
+    def replacement(a, b, bias):
+        return helper(a, b, bias), a * helper(a, b, bias)
+
+    traced = trace(Model())
+    matches = replace_pattern(traced, pattern, replacement)
+
+    assert len(matches) == 1
+    # The bias is read through the keyword the pattern used, and the substituted
+    # call answers for the same weight and bias.
+    sample = tp.randn(2, 8)
+    linear = tp.nn.functional.linear(
+        sample, traced.weight, bias=traced.bias
+    )
+    assert tp.allclose(traced(sample), sample * linear + sample)
+
+
+def test_reported_replacements_are_the_created_nodes():
+    class Model(tp.nn.Module):
+        def forward(self, x, y):
+            return tp.add(x, y)
+
+    def replacement(x, y):
+        return tp.sub(tp.mul(x, y), y)
+
+    traced = trace(Model())
+    matches = replace_pattern_with_filters(
+        traced, lambda x, y: tp.add(x, y), replacement
+    )
+    in_graph = [
+        node for node in traced.graph.nodes if node.target in {tp.sub, tp.mul}
+    ]
+    reported = [node for match in matches for node in match.replacements]
+    assert len(in_graph) == len(reported) == 2
+    assert in_graph == reported
+
+
+def test_a_placeholder_can_match_a_literal():
+    """The pattern's input may stand for a constant in the graph."""
+
+    class Model(tp.nn.Module):
+        def forward(self, x):
+            return tp.relu(tp.add(x, 2))
+
+    def pattern(x, amount):
+        return tp.relu(tp.add(x, amount))
+
+    traced = trace(Model())
+    matches = replace_pattern(traced, pattern, lambda x, amount: tp.mul(x, amount))
+    sample = tp.randn(3)
+    assert len(matches) == 1
+    assert tp.allclose(traced(sample), sample * 2)
+
+
+def test_a_pattern_whose_input_is_a_literal_only_matches_that_literal():
+    class Model(tp.nn.Module):
+        def forward(self, x, y):
+            return tp.add(x, 2) + tp.add(x, y)
+
+    def pattern(x, amount):
+        return tp.add(x, amount)
+
+    traced = trace(Model())
+    matches = replace_pattern_with_filters(
+        traced,
+        pattern,
+        lambda x, amount: tp.mul(x, amount),
+        [lambda match, original_graph, pattern_graph: isinstance(
+            match.nodes_map[
+                [node for node in pattern_graph.nodes if node.op == "placeholder"][1]
+            ],
+            (int, float),
+        )],
+    )
+    assert len(matches) == 1
