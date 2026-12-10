@@ -18,6 +18,7 @@ Data crosses through DLPack without copies: TensorPlay tensors implement
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 from collections.abc import Mapping
 from typing import Any
@@ -26,7 +27,7 @@ from ...graph import GraphModule, Node
 from ...graph._utils import _iter_nodes
 from .stax.backend import _is_scalar
 
-__all__ = ["tvm", "has_tvm"]
+__all__ = ["tvm", "has_tvm", "tvm_loads"]
 
 
 def has_tvm() -> bool:
@@ -41,12 +42,31 @@ def _require_tvm():
         from tvm import topi
 
         return tvm, topi
-    except ImportError as exc:
+    except (ImportError, OSError) as exc:
+        # A package can be installed and still not load: its shared libraries
+        # were built against another version of the runtime it needs.  That is
+        # as unusable as a package that is not there, and saying so here keeps
+        # the failure at the choice of backend rather than in the middle of a
+        # compile.
         raise RuntimeError(
             "Please install apache-tvm to use the tvm backend. "
             "See https://tvm.apache.org/docs/install/index.html for "
-            "installation instructions."
+            "installation instructions. Loading it failed with: "
+            f"{exc}"
         ) from exc
+
+
+@functools.lru_cache(maxsize=1)
+def tvm_loads() -> bool:
+    """Return whether the installed Apache-TVM can be loaded here."""
+
+    if not has_tvm():
+        return False
+    try:
+        _require_tvm()
+    except RuntimeError:
+        return False
+    return True
 
 
 _DTYPE_TO_TVM = {

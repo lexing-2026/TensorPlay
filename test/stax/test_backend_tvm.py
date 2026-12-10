@@ -3,12 +3,12 @@
 import unittest
 
 import tensorplay as tp
-from tensorplay._stax.tvm import has_tvm
+from tensorplay._stax.tvm import has_tvm, tvm_loads
 
 
 def _require_tvm_or_skip():
-    if not has_tvm():
-        raise unittest.SkipTest("apache-tvm is not installed")
+    if not tvm_loads():
+        raise unittest.SkipTest("apache-tvm is not installed or cannot be loaded")
 
 
 def _shape(t):
@@ -32,11 +32,22 @@ class TvmAvailabilityTest(unittest.TestCase):
         self.assertIn("apache-tvm", message)
         self.assertIn("install", message.lower())
 
+    def test_unloadable_package_error_is_actionable(self):
+        if not (has_tvm() and not tvm_loads()):
+            self.skipTest("apache-tvm loads; unloadable path unexercised")
+        model = lambda a: tp.relu(a)  # noqa: E731
+
+        with self.assertRaises(RuntimeError) as ctx:
+            tp.compile(model, backend="tvm")(tp.tensor([1.0]))
+        message = str(ctx.exception)
+        self.assertIn("apache-tvm", message)
+        self.assertIn("Loading it failed", message)
+
     def test_backend_registered(self):
         self.assertIn("tvm", tp._stax.list_backends())
 
 
-@unittest.skipUnless(has_tvm(), "apache-tvm is not installed")
+@unittest.skipUnless(tvm_loads(), "apache-tvm is not installed or cannot be loaded")
 class TvmNumericEquivalenceTest(unittest.TestCase):
     def test_pointwise_chain_matches_eager(self):
         def model(a, b):
