@@ -1,6 +1,12 @@
 import math
 import unittest
+
+import numpy as np
+
 import tensorplay as tp
+from tensorplay.testing._internal.common_utils import TestCase
+from tensorplay.testing._internal.common_device_type import instantiate_device_type_tests
+from tensorplay.autograd.gradcheck import gradcheck
 
 class TestOps(unittest.TestCase):
     def test_transpose(self):
@@ -323,5 +329,75 @@ class TestOpPackets(unittest.TestCase):
         self.assertEqual(tuple(loss.shape), ())
         self.assertAlmostEqual(loss.item(), 0.0, places=6)
         self.assertIsInstance(tp.nll_loss(logits, target), tp.Tensor)
+
+
+# ---------------------------------------------------------------------------
+# Op-parametrized suites: every operator in op_db is tested once per device
+# and per supported dtype, the way an op suite covers the elementwise surface.
+# The reference is the operator's numpy definition -- no external framework.
+# ---------------------------------------------------------------------------
+from tensorplay.testing._internal.common_methods_invocations import op_db
+from tensorplay.testing._internal.common_device_type import ops, OpDTypes
+
+
+def _to_np(t):
+    return t.detach().cpu().numpy()
+
+
+def _dtype_suffix(dtype):
+    return str(dtype).split(".")[-1]
+
+
+def _tol(dtype):
+    name = _dtype_suffix(dtype)
+    if name == "float64":
+        return {"rtol": 1e-6, "atol": 1e-6}
+    if name == "float16":
+        return {"rtol": 1e-2, "atol": 1e-2}
+    return {"rtol": 1e-4, "atol": 1e-4}
+
+
+class TestCommon(TestCase):
+    @ops(op_db, dtypes=OpDTypes.supported)
+    def test_reference_testing(self, device, dtype, op):
+        for sample in op.sample_inputs(device, dtype, requires_grad=False):
+            got = op.get_op()(sample.input, *sample.args, **sample.kwargs)
+            ref_args = tuple(_to_np(a) if isinstance(a, tp.Tensor) else a
+                             for a in sample.args)
+            expected = np.asarray(
+                op.ref(_to_np(sample.input), *ref_args, **sample.kwargs))
+            msg = f"{op.name} on {device}/{_dtype_suffix(dtype)}"
+            if expected.dtype == np.bool_:
+                np.testing.assert_array_equal(_to_np(got), expected, err_msg=msg)
+            else:
+                np.testing.assert_allclose(_to_np(got), expected, **_tol(dtype),
+                                           err_msg=msg)
+
+    @ops(op_db, dtypes=OpDTypes.supported)
+    def test_dtypes(self, device, dtype, op):
+        if not op.check_output_dtype:
+            return
+        for sample in op.sample_inputs(device, dtype, requires_grad=False):
+            out = op.get_op()(sample.input, *sample.args, **sample.kwargs)
+            self.assertEqual(_dtype_suffix(out.dtype), _dtype_suffix(dtype),
+                             msg=f"{op.name} dtype on {device}")
+
+
+instantiate_device_type_tests(TestCommon, globals())
+
+
+class TestGradients(TestCase):
+    @ops([o for o in op_db if o.supports_gradcheck], dtypes=OpDTypes.any_one)
+    def test_gradcheck(self, device, dtype, op):
+        # gradcheck uses finite differences, which need double precision.
+        for sample in op.sample_inputs(device, tp.float64, requires_grad=True):
+            self.assertTrue(
+                gradcheck(lambda t: op.get_op()(t, *sample.args, **sample.kwargs),
+                          sample.input),
+                msg=f"gradcheck failed for {op.name} on {device}")
+
+
+instantiate_device_type_tests(TestGradients, globals())
+
 if __name__ == '__main__':
     unittest.main()

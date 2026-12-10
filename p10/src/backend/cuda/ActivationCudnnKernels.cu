@@ -102,40 +102,12 @@ Tensor silu_kernel_cuda_native(const Tensor& self) {
     return result;
 }
 
-Tensor relu_kernel_cudnn(const Tensor& self) {
-    if (isQuantizedType(self.dtype())) return quantized::activation(self, 10);
-
-    Tensor result = empty_like_preserving_format(self);
-    if (self.numel() == 0) return result;
-    TensorIterator iter = TensorIteratorConfig()
-        .check_all_same_dtype(true)
-        .add_output(result)
-        .add_input(self)
-        .build();
-#define TP_RELU_CASE(ctype, name_) \
-    case DType::name_: \
-        gpu_kernel(iter, [] __host__ __device__ (ctype value) -> ctype { \
-            return value > ctype(0) ? value : ctype(0); \
-        }); \
-        break;
-    switch (self.dtype()) {
-        TP_RELU_CASE(float, Float32)
-        TP_RELU_CASE(double, Float64)
-        TP_RELU_CASE(Half, Float16)
-        TP_RELU_CASE(BFloat16, BFloat16)
-        TP_RELU_CASE(int32_t, Int32)
-        TP_RELU_CASE(int64_t, Int64)
-        default:
-            TP_THROW(NotImplementedError, "relu: unsupported dtype");
-    }
-#undef TP_RELU_CASE
-    return result;
-}
-
 Tensor& cudnn_activation_inplace(Tensor& self_in, cudnnActivationMode_t mode, double coef = 0.0) {
-    Tensor self = (self_in.is_contiguous() || is_channel_last_4d(self_in))
-                      ? self_in
-                      : self_in.contiguous();
+    // The primitive only writes dense storage.  A non-contiguous operand is
+    // activated through a dense temporary that must be copied back.
+    const bool needs_copy_back =
+        !(self_in.is_contiguous() || is_channel_last_4d(self_in));
+    Tensor self = needs_copy_back ? self_in.contiguous() : self_in;
     if (self.numel() == 0) return self_in;
     
     cudnnHandle_t handle = CUDAContext::getCudnnHandle();
@@ -162,13 +134,23 @@ Tensor& cudnn_activation_inplace(Tensor& self_in, cudnnActivationMode_t mode, do
     CUDNN_CHECK(cudnnDestroyTensorDescriptor(xDesc));
     CUDNN_CHECK(cudnnDestroyActivationDescriptor(actDesc));
     
-    // The activation ran on the operand's own storage, so the caller's tensor
-    // carries the result.
+    if (needs_copy_back) self_in.copy_(self);
     return self_in;
 }
 
+// Registered by the pointwise translation unit; used as the fallback for
+// dtypes the DNN activation primitive does not accept (bfloat16 and the
+// integral types).
+Tensor relu_kernel_cuda(const Tensor& self);
+
 Tensor& relu_inplace_kernel_cudnn(Tensor& self) {
     if (isQuantizedType(self.dtype())) return quantized::relu_inplace(self);
+    if (self.dtype() == DType::BFloat16 || isIntegralType(self.dtype()) ||
+        isComplexType(self.dtype())) {
+        // The primitive rejects these; the pointwise kernel covers them.
+        self.copy_(relu_kernel_cuda(self));
+        return self;
+    }
 
     cudnn_activation_inplace(self, CUDNN_ACTIVATION_RELU);
     return self;
@@ -384,7 +366,10 @@ Tensor elu_kernel_cudnn(const Tensor& self, Scalar alpha) {
 
 TENSORPLAY_LIBRARY_IMPL(CUDA, ActivationKernels) {
 #if defined(USE_CUDNN) && !defined(USE_ROCM)
-    m.impl("relu", relu_kernel_cudnn);
+    // The elementwise relu is owned by the pointwise kernel: it is a
+    // memory-bound map, and the DNN library offers no dedicated primitive
+    // for it (only convolution+relu fusion).  Registering it here would
+    // shadow the pointwise kernel and add a second implementation.
     m.impl("relu_", relu_inplace_kernel_cudnn);
     m.impl("sigmoid", sigmoid_kernel_cudnn);
     m.impl("tanh", tanh_kernel_cudnn);

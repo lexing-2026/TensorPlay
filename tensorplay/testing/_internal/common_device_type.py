@@ -16,6 +16,7 @@ pick them up:
     instantiate_device_type_tests(TestFoo, globals())
 """
 
+import enum
 import inspect
 import os
 import unittest
@@ -24,6 +25,8 @@ from functools import wraps
 import tensorplay as tp
 
 __all__ = [
+    "OpDTypes",
+    "ops",
     "deviceCountAtLeast",
     "onlyCUDA",
     "onlyCPU",
@@ -54,6 +57,40 @@ __all__ = [
 def dtype_name(dtype) -> str:
     """Returns the pretty name of the dtype (e.g. ``int64``)."""
     return str(dtype).split(".")[-1]
+
+
+class OpDTypes(enum.Enum):
+    """How ``@ops`` chooses the dtypes a test runs at."""
+
+    supported = "supported"   # every dtype the op declares support for
+    any_one = "any_one"        # a single supported dtype (the first)
+    none = "none"              # no dtype argument; the op picks its own
+
+
+def ops(op_list, *, dtypes: "OpDTypes" = OpDTypes.supported):
+    """Parametrize a device test over ``op_list`` (an ``op_db`` collection).
+
+    The decorated method is called once per operator, per device, and (unless
+    ``dtypes=OpDTypes.none``) per supported dtype.  Method signature is
+    ``def test_x(self, device, dtype, op)``; with ``OpDTypes.none`` the
+    ``dtype`` keyword is omitted.
+    """
+    def decorator(fn):
+        fn._ops = (tuple(op_list), dtypes)
+        return fn
+
+    return decorator
+
+
+def _resolve_op_dtypes(op, dtype_spec, device_type):
+    if dtype_spec == OpDTypes.none:
+        return (None,)
+    supported = tuple(op.supported_dtypes(device_type))
+    if dtype_spec == OpDTypes.supported:
+        return supported
+    if dtype_spec == OpDTypes.any_one:
+        return supported[:1]
+    raise RuntimeError(f"Unknown OpDTypes: {dtype_spec}")
 
 
 def get_all_device_types() -> list[str]:
@@ -314,6 +351,34 @@ def _make_device_test_wrapper(cls, fn, device_type, dtype):
     return wrapper
 
 
+def _make_op_test_wrapper(fn, device_type, dtype, op):
+    """A concrete test bound to one op, one device, and one dtype."""
+    suffix = f"{op.name}_{device_type}"
+    kwargs = {"device": device_type, "op": op}
+    if dtype is not None:
+        suffix += f"_{_format_dtype_suffix(dtype)}"
+        kwargs["dtype"] = dtype
+
+    @wraps(fn)
+    def wrapper(self):
+        for check_device, condition, reason in getattr(fn, "_skip_checks", []):
+            if (check_device is None or check_device == device_type
+                    or (check_device == "gpu" and device_type != "cpu")) and condition:
+                raise unittest.SkipTest(reason)
+        return fn(self, **kwargs)
+
+    expected = getattr(fn, "_expected_failures", {})
+    if None in expected or device_type in expected:
+        wrapper = unittest.expectedFailure(wrapper)
+
+    wrapper.__name__ = f"{fn.__name__}_{suffix}"
+    wrapper.__doc__ = f"{fn.__name__}: {op.name} on {device_type}" + (
+        f" dtype {dtype}" if dtype is not None else ""
+    )
+    wrapper._original_test = fn
+    return wrapper
+
+
 def instantiate_device_type_tests(cls, globals_dict, except_for=(), only_for=None):
     """Generates per-device (and per-dtype) test methods for ``cls``.
 
@@ -355,12 +420,20 @@ def instantiate_device_type_tests(cls, globals_dict, except_for=(), only_for=Non
 
         delattr(cls, name)
         allowed = getattr(fn, "_device_types", None)
+        op_spec = getattr(fn, "_ops", None)
         for device_type in device_types:
             if allowed is not None and device_type not in allowed:
                 continue
-            for dtype in _resolve_dtypes(fn, device_type):
-                wrapper = _make_device_test_wrapper(cls, fn, device_type, dtype)
-                setattr(cls, wrapper.__name__, wrapper)
+            if op_spec is not None:
+                op_list, dtype_spec = op_spec
+                for op in op_list:
+                    for dtype in _resolve_op_dtypes(op, dtype_spec, device_type):
+                        wrapper = _make_op_test_wrapper(fn, device_type, dtype, op)
+                        setattr(cls, wrapper.__name__, wrapper)
+            else:
+                for dtype in _resolve_dtypes(fn, device_type):
+                    wrapper = _make_device_test_wrapper(cls, fn, device_type, dtype)
+                    setattr(cls, wrapper.__name__, wrapper)
 
     globals_dict[cls.__name__] = cls
     return cls

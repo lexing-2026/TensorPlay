@@ -1,0 +1,15 @@
+# 幻灯片源码不作为课程交付物；仓库只保留编译好的 PDF
+course/slides/beamer/**/*.tex
+
+course/slides/beamer/*.pdf
+course/slides/beamer/*.aux
+course/slides/beamer/*.log
+course/slides/beamer/*.xdv
+course/slides/beamer/*.fls
+course/slides/beamer/*.fdb_latexmk
+course/slides/beamer/*.nav
+course/slides/beamer/*.out
+course/slides/beamer/*.snm
+course/slides/beamer/*.toc
+course/slides/beamer/*.vrb
+course/slides/beamer/*.synctex.gz

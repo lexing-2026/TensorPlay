@@ -103,3 +103,6 @@ docs/source/generated/
 docs/ebook/
 
 .cache/
+
+# Ad-hoc probes kept out of the published benchmark set.
+benchmark/_probe_*.py

@@ -28,6 +28,11 @@ def _traced_values():
     from tensorplay.graph.experimental.proxy_tensor import get_proxy_mode
     return get_proxy_mode() is not None
 
+def _is_scalar_tensor(value):
+    # A one-element tensor standing where a scalar argument may also be passed.
+    return (isinstance(value, tensorplay.Tensor) and value.dim() == 0
+            and value.numel() == 1 and value.device.type != 'cpu')
+
 def _as_left_operand(value, other):
     # A plain-number left operand joins the right operand's device when one
     # is given, so reflected calls stay on the tensor's device.
@@ -910,11 +915,43 @@ def _fused_adafactor_factored_(input, grads, row_vars, col_vars, state_steps, lr
             return _captured
     return _C._fused_adafactor_factored_(input, grads, row_vars, col_vars, state_steps, lr=lr, beta2_decay=beta2_decay, eps1=eps1, eps2=eps2, d=d, weight_decay=weight_decay, maximize=maximize)
 
+# The exported entry points try their overloads in a fixed order and report a
+# miss by throwing: for the foreach family the constant-list form is tried
+# before the single constant, so a lone number pays two exceptions and the
+# name lookup again.  Naming the form outright skips that probing.
+_FOREACH_NUMBERS = (int, float)
+
+
+def _foreach_numbers(value):
+    """True when ``value`` is a plain Python number, not a container or flag."""
+    return isinstance(value, _FOREACH_NUMBERS) and not isinstance(value, bool)
+
+
+def _foreach_number_list(value):
+    """True when ``value`` is a non-empty list/tuple of plain numbers."""
+    # ``all`` is one of this module's own operator names, so the test walks the
+    # entries instead of calling it here.
+    if not isinstance(value, (list, tuple)) or len(value) == 0:
+        return False
+    for item in value:
+        if not _foreach_numbers(item):
+            return False
+    return True
+
+
 def _foreach_add(input, *args, **kwargs):
     if _graph_state._TRACE_DEPTH:
         _captured = _capture_call(_foreach_add, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if (len(args) == 1 and "alpha" not in kwargs
+            and _is_scalar_tensor(args[0])):
+        kwargs["alpha"] = 1
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_add(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_add(input, scalars=list(args[0]))
     return _C._foreach_add(input, *args, **kwargs)
 
 def _foreach_add_(input, *args, **kwargs):
@@ -922,6 +959,14 @@ def _foreach_add_(input, *args, **kwargs):
         _captured = _capture_call(_foreach_add_, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if (len(args) == 1 and "alpha" not in kwargs
+            and _is_scalar_tensor(args[0])):
+        kwargs["alpha"] = 1
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_add_(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_add_(input, scalars=list(args[0]))
     return _C._foreach_add_(input, *args, **kwargs)
 
 def _foreach_sub(input, *args, **kwargs):
@@ -929,6 +974,14 @@ def _foreach_sub(input, *args, **kwargs):
         _captured = _capture_call(_foreach_sub, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if (len(args) == 1 and "alpha" not in kwargs
+            and _is_scalar_tensor(args[0])):
+        kwargs["alpha"] = 1
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_sub(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_sub(input, scalars=list(args[0]))
     return _C._foreach_sub(input, *args, **kwargs)
 
 def _foreach_sub_(input, *args, **kwargs):
@@ -936,6 +989,14 @@ def _foreach_sub_(input, *args, **kwargs):
         _captured = _capture_call(_foreach_sub_, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if (len(args) == 1 and "alpha" not in kwargs
+            and _is_scalar_tensor(args[0])):
+        kwargs["alpha"] = 1
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_sub_(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_sub_(input, scalars=list(args[0]))
     return _C._foreach_sub_(input, *args, **kwargs)
 
 def _foreach_mul(input, *args, **kwargs):
@@ -943,6 +1004,11 @@ def _foreach_mul(input, *args, **kwargs):
         _captured = _capture_call(_foreach_mul, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_mul(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_mul(input, scalars=list(args[0]))
     return _C._foreach_mul(input, *args, **kwargs)
 
 def _foreach_mul_(input, *args, **kwargs):
@@ -950,6 +1016,11 @@ def _foreach_mul_(input, *args, **kwargs):
         _captured = _capture_call(_foreach_mul_, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_mul_(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_mul_(input, scalars=list(args[0]))
     return _C._foreach_mul_(input, *args, **kwargs)
 
 def _foreach_div(input, *args, **kwargs):
@@ -957,6 +1028,11 @@ def _foreach_div(input, *args, **kwargs):
         _captured = _capture_call(_foreach_div, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_div(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_div(input, scalars=list(args[0]))
     return _C._foreach_div(input, *args, **kwargs)
 
 def _foreach_div_(input, *args, **kwargs):
@@ -964,6 +1040,11 @@ def _foreach_div_(input, *args, **kwargs):
         _captured = _capture_call(_foreach_div_, (input, *args), kwargs)
         if _captured is not None:
             return _captured
+    if len(args) == 1 and not kwargs:
+        if _foreach_numbers(args[0]):
+            return _C._foreach_div_(input, scalar=args[0])
+        if _foreach_number_list(args[0]):
+            return _C._foreach_div_(input, scalars=list(args[0]))
     return _C._foreach_div_(input, *args, **kwargs)
 
 def _foreach_addcmul(input, *args, **kwargs):
@@ -1133,6 +1214,33 @@ def _foreach_clamp_max_(input, *args, **kwargs):
         if _captured is not None:
             return _captured
     return _C._foreach_clamp_max_(input, *args, **kwargs)
+
+def _foreach_steer(name):
+    """Wrap an exported foreach entry so it names its form outright.
+
+    The exported entry tries its overloads in a fixed order and reports a miss
+    by throwing, which costs two exceptions (about 15us) whenever the shape of
+    the argument does not match the form tried first -- a lone constant where
+    the constant-list form is tried first, or the reverse.  Both forms are
+    reachable by name, so the one the arguments actually ask for is chosen
+    here and the probing never runs.
+    """
+    plain = globals()[name]
+    target = getattr(_C, name)
+
+    def steered(input, *args, **kwargs):
+        if len(args) == 1 and not kwargs:
+            if _foreach_numbers(args[0]):
+                return target(input, scalar=args[0])
+            if _foreach_number_list(args[0]):
+                return target(input, scalars=list(args[0]))
+        return plain(input, *args, **kwargs)
+
+    steered.__name__ = name
+    steered.__qualname__ = name
+    steered.__doc__ = plain.__doc__
+    return steered
+
 
 def _foreach_maximum(input, *args, **kwargs):
     if _graph_state._TRACE_DEPTH:
@@ -17703,3 +17811,14 @@ try:
 except (AttributeError, TypeError):
     pass
 
+# The bounds operators carry both rails; the arithmetic ones were steered in
+# place above because their ``alpha`` handling sits in the same entry.  The
+# calls come last so every name they wrap already exists.
+_foreach_steer("_foreach_maximum")
+_foreach_steer("_foreach_minimum")
+_foreach_steer("_foreach_maximum_")
+_foreach_steer("_foreach_minimum_")
+_foreach_steer("_foreach_clamp_min")
+_foreach_steer("_foreach_clamp_max")
+_foreach_steer("_foreach_clamp_min_")
+_foreach_steer("_foreach_clamp_max_")

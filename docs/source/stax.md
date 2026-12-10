@@ -9,6 +9,29 @@ a static graph, applies compiler passes (constant folding, dead code
 elimination, operator decomposition), and lowers the result to the available
 backends.
 
+`stax` is device-agnostic during lowering — the loop IR, scheduler and fusion
+decisions run on a device-free graph. The device is read from the first sample
+input at lowering time, and code generation picks a route by device type:
+
+- **CPU** — kernels print through the `p10/include/cpu/vec/vec.h` SIMD
+  abstraction (`stax-cpu-native`) or the host ISA specialization
+  (`stax-cpu-isa`).
+- **CUDA-family GPU** (NVIDIA CUDA, AMD ROCm/HIP, Iluvatar CoreX, MetaX MACA)
+  — `stax.cuda_codegen=True` routes through `CppWrapperCode`: kernels compile
+  as CUDA translation units by the build's device compiler (`nvcc` on NVIDIA,
+  HIP on AMD, `clang++ -x ivcore` on CoreX, `mxcc` on MACA). `stax.triton`
+  (default on) writes Triton programs instead; MACA ships a Triton fork for
+  its SDK, so MACA graph compilation runs through that stack. All four share
+  the CUDA-shaped surface — device kernels are spelled `"cuda"` and reached
+  through `tensorplay.cuda`.
+- **Vulkan / MPS** — stax lowers through the Triton route where the device
+  carries a Triton backend; otherwise the captured graph falls back to the
+  framework interpreter.
+- **Out-of-tree accelerators** (Cambricon MLU, Huawei Ascend NPU, Moore
+  Threads MUSA, Enflame GCU) — stax lowers to whatever the plugin's device
+  compiler accepts; operators without a generated kernel fall back to the
+  framework.
+
 This module is TensorPlay-specific.
 
 ## Dynamic shapes

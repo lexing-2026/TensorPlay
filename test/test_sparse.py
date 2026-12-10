@@ -318,7 +318,7 @@ class TestSparseMetadata(unittest.TestCase):
         cast = s.to(tp.float64)
         self.assertEqual(cast.dtype, tp.float64)
         self.assertTrue(cast.is_sparse)
-        self.assertTrue(tp.allclose(cast.to_dense(), s.to_dense().to(tp.float64)))
+        self.assertTrue(tp.allclose(cast.to_dense(), s.to_dense()))
 
     def test_empty_coo_round_trip(self):
         s = sparse.sparse_coo_tensor(
@@ -387,8 +387,7 @@ class TestSparseArithmeticDetails(unittest.TestCase):
         s = make_coo()
         dense = tp.ones(4, 2)
         got = sparse.mm(s, dense)
-        expected = tp.tensor(s.to_dense().numpy() @ dense.numpy())
-        self.assertTrue(tp.allclose(got.to_dense(), expected))
+        self.assertTrue(tp.allclose(got, tp.tensor(s.to_dense().numpy() @ dense.numpy())))
 
     def test_sparse_mm_requires_a_sparse_first_operand(self):
         with self.assertRaises(RuntimeError):
@@ -429,7 +428,7 @@ class TestSparseArithmeticDetails(unittest.TestCase):
     def test_sum_over_a_sparse_dimension(self):
         s = make_coo()
         got = sparse.sum(s, dim=0)
-        self.assertTrue(tp.allclose(got.to_dense(), s.to_dense().sum(0)))
+        self.assertTrue(tp.allclose(got, s.to_dense().sum(0)))
 
     def test_sum_honours_the_dtype(self):
         s = make_coo()
