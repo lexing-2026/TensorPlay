@@ -456,9 +456,14 @@ class TileLangKernel(Kernel):
         _arg_defs, call_args, _precompile_args, _arg_types = self.args.python_argdefs()
         # The language reads the stream to launch on through the tensor
         # runtime's own notion of one, while this compilation keeps its own;
-        # the two are brought together before every launch.
+        # the two are brought together before every launch.  The stream is read
+        # here rather than through the wrapper's shared variable: that variable
+        # is written by whichever call reaches for the stream first, and a call
+        # written here can be placed before a call that reaches for it later.
         device_index = self.device.index or 0
-        stream = wrapper.write_get_raw_stream(device_index, V.graph.name)
+        wrapper.write_get_raw_stream_header()
+        stream = f"{name}_stream"
+        wrapper.writeline(f"{stream} = get_raw_stream({device_index})")
         bridge = (
             "from tensorplay.compiler.backends.stax.runtime.tilelang_launch "
             "import enter_stream as _tp_tilelang_stream"

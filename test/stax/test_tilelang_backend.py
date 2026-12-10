@@ -297,6 +297,16 @@ class NumericEquivalenceTest(unittest.TestCase):
         # is still the region's.
         self.assert_matches(model, x, strict=False)
 
+    def test_a_written_group_beside_a_fallen_back_one_runs(self):
+        def model(x):
+            centred = x - x.mean(dim=1, keepdim=True)
+            return tp.tanh(centred) * 3.0
+
+        x = tp.randn(64, 128, device="cuda")
+        # Both writers write into one call here; the call passes a stream to
+        # each of them, and each has to name a stream it has read itself.
+        self.assert_matches(model, x, strict=False)
+
     def test_strict_compilation_refuses_that_group(self):
         def model(x):
             return x - x.mean(dim=1, keepdim=True)
