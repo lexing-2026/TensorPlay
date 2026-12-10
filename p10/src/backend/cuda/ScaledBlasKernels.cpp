@@ -11,6 +11,7 @@
 #include "Dispatcher.h"
 #include "DType.h"
 #include "Exception.h"
+#include "Fp8GemmKernels.h"
 #include "Tensor.h"
 
 #include <cuda.h>
@@ -704,6 +705,13 @@ Tensor& _scaled_mm_out_cuda(
         if (K == 0 && out.numel() > 0) {
             out.zero_();
         }
+        return out;
+    }
+
+    // A batch of a few rows over eight-bit weights is far below the tile the
+    // general kernels target, so it takes a pass built around the weight bytes.
+    if (try_fp8_weight_gemv(self, mat2, scale_a, scale_b, bias, scale_result,
+                            out)) {
         return out;
     }
 

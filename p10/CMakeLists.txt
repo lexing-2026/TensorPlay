@@ -277,6 +277,7 @@ if(USE_CUDA OR USE_ROCM OR USE_METAX OR USE_COREX)
         src/backend/cuda/QuantIntComputeKernels.cu
         src/backend/cuda/QuantGemmKernels.cu
         src/backend/cuda/NvFp4Kernels.cu
+        src/backend/cuda/Fp8GemmKernels.cu
         src/backend/cuda/LowBitGemmKernels.cu
         src/backend/cuda/QuantPacked.cu
         src/backend/cuda/QuantNative.cu
