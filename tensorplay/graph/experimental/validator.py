@@ -56,6 +56,22 @@ def _as_expr(value: Any) -> Any:
     return value
 
 
+def _is_boolean_expr(value: Any) -> bool:
+    """Whether a symbolic value denotes a truth value rather than a number.
+
+    Comparisons and the connectives report themselves inconsistently, so the
+    check looks at the node type as well as the declared assumptions. A symbol
+    only counts when it was declared boolean, since every symbol is also a
+    boolean-algebra node by inheritance.
+    """
+
+    if isinstance(value, sympy.Rel):
+        return True
+    if isinstance(value, sympy.Symbol):
+        return getattr(value, "assumptions0", {}).get("boolean") is True
+    return isinstance(value, sympy.logic.boolalg.Boolean)
+
+
 def _apply_operator(op: Callable[..., Any], args: tuple[Any, ...]) -> Any:
     if op in {operator.and_, operator.or_}:
         fn = sympy.And if op is operator.and_ else sympy.Or
@@ -239,7 +255,7 @@ class TranslationValidator:
 
     def to_z3_boolean_expr(self, expr: Any) -> Any:
         result = SympyToZ3(self).run(sympy.sympify(expr))
-        if result in (sympy.true, sympy.false) or getattr(result, "is_Boolean", False):
+        if _is_boolean_expr(result):
             return result
         raise TypeError(f"expected boolean expression, got {result!r}")
 
