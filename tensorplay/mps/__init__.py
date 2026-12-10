@@ -15,6 +15,8 @@ import tensorplay._C
 from tensorplay._C import Device
 from tensorplay._C import _mps as _lmps
 
+from .event import Event
+
 _initialized = False
 _tls = threading.local()
 _initialization_lock = threading.Lock()
@@ -94,6 +96,104 @@ def empty_cache() -> None:
     return _lmps.empty_cache()
 
 
+def set_per_process_memory_fraction(fraction) -> None:
+    r"""Cap how much device memory this process may allocate through the MPS allocator.
+
+    The allowed size is ``fraction`` multiplied by the device's recommended
+    maximum working set (``recommended_max_memory()``). An allocation that
+    would cross the cap raises an out-of-memory error, after the allocator has
+    first released every cached buffer it can.
+
+    Args:
+        fraction (float): Range ``0`` to ``2``. Passing ``0`` means unlimited,
+            and values above ``1.0`` allow going past the device's recommended
+            working set.
+    """
+    if not isinstance(fraction, float):
+        raise TypeError("Invalid type for fraction argument, must be `float`")
+    if fraction < 0 or fraction > 2:
+        raise ValueError(f"Invalid fraction value: {fraction}. Allowed range: 0~2")
+    _lazy_init()
+    _lmps.set_memory_fraction(fraction)
+
+
+def current_allocated_memory() -> int:
+    r"""Return the memory occupied by live tensors, in bytes.
+
+    Cached buffers held by the allocator are not counted; use
+    :func:`driver_allocated_memory` for the figure that includes them.
+    """
+    _lazy_init()
+    return _lmps.current_allocated_memory()
+
+
+def driver_allocated_memory() -> int:
+    r"""Return the total memory Metal has allocated for this process, in bytes.
+
+    This includes the allocator's cached buffers as well as allocations made
+    by Metal frameworks outside it.
+    """
+    _lazy_init()
+    return _lmps.driver_allocated_memory()
+
+
+def recommended_max_memory() -> int:
+    r"""Return the device's recommended maximum working set, in bytes."""
+    _lazy_init()
+    return _lmps.recommended_max_memory()
+
+
+def _get_default_mps_generator():
+    r"""Return the generator that MPS random kernels draw their seeds from.
+
+    MPS kernels share the process-wide generator, which is also the one used
+    by the host backend, so seeding through here affects both.
+    """
+    return tensorplay._C.default_generator()
+
+
+def get_rng_state(device: Any = "mps"):
+    r"""Return the random number generator state as a ByteTensor.
+
+    Args:
+        device (tensorplay.Device or int, optional): accepted for API
+            compatibility; MPS has a single generator.
+    """
+    _lazy_init()
+    return _get_default_mps_generator().get_state()
+
+
+def set_rng_state(new_state, device: Any = "mps") -> None:
+    r"""Set the random number generator state.
+
+    Args:
+        new_state (tensorplay.ByteTensor): the desired state.
+        device (tensorplay.Device or int, optional): accepted for API
+            compatibility; MPS has a single generator.
+    """
+    _lazy_init()
+    _get_default_mps_generator().set_state(new_state)
+
+
+def manual_seed(seed: int) -> None:
+    r"""Set the seed for generating random numbers.
+
+    Safe to call when MPS is unavailable: the call is then ignored.
+    """
+    # Global seeding reaches here on every device, including builds without
+    # Metal, so an unavailable backend must not raise.
+    if not tensorplay._C._has_mps:
+        return
+    _lazy_init()
+    _get_default_mps_generator().manual_seed(int(seed))
+
+
+def seed() -> int:
+    r"""Set the seed for generating random numbers to a random number."""
+    _lazy_init()
+    return _get_default_mps_generator().seed()
+
+
 def _get_device_index(device: Any, optional: bool = False) -> int:
     """Resolve a device argument to an integer index."""
     if isinstance(device, int):
@@ -115,4 +215,13 @@ __all__ = [
     "memory_allocated",
     "memory_reserved",
     "empty_cache",
+    "set_per_process_memory_fraction",
+    "current_allocated_memory",
+    "driver_allocated_memory",
+    "recommended_max_memory",
+    "get_rng_state",
+    "set_rng_state",
+    "manual_seed",
+    "seed",
+    "Event",
 ]

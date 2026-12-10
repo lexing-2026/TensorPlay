@@ -105,6 +105,7 @@ static const CudaDeviceProperties& cached_device_properties(int device) {
 #ifdef USE_MPS
 #include "backend/mps/MPSAllocator.h"
 #include "backend/mps/MPSDevice.h"
+#include "backend/mps/MPSEvent.h"
 #include "backend/mps/MPSRuntime.h"
 #endif
 
@@ -989,6 +990,56 @@ void init_device(py::module_& m) {
     mps_mod.def("empty_cache", []() {
         tensorplay::mps::getIMPSAllocator()->emptyCache();
     });
+
+    mps_mod.def("current_allocated_memory", [](int device) {
+        (void)device;
+        return tensorplay::mps::getIMPSAllocator()->getCurrentAllocatedMemory();
+    }, "device"_a = 0);
+
+    mps_mod.def("driver_allocated_memory", [](int device) {
+        (void)device;
+        return tensorplay::mps::getIMPSAllocator()->getDriverAllocatedMemory();
+    }, "device"_a = 0);
+
+    mps_mod.def("recommended_max_memory", [](int device) {
+        (void)device;
+        return tensorplay::mps::getIMPSAllocator()->getRecommendedMaxMemory();
+    }, "device"_a = 0);
+
+    mps_mod.def("set_memory_fraction", [](double fraction, int device) {
+        (void)device;
+        tensorplay::mps::getIMPSAllocator()->setMemoryFraction(fraction);
+    }, "fraction"_a, "device"_a = 0);
+
+    mps_mod.def("acquire_event", [](bool enable_timing) {
+        return tensorplay::mps::acquire_event(enable_timing);
+    }, "enable_timing"_a = false);
+
+    mps_mod.def("release_event", [](uint32_t event_id) {
+        tensorplay::mps::release_event(event_id);
+    }, "event_id"_a);
+
+    mps_mod.def("record_event", [](uint32_t event_id, bool sync_event) {
+        tensorplay::mps::record_event(event_id, sync_event);
+    }, "event_id"_a, "sync_event"_a = false);
+
+    mps_mod.def("wait_for_event", [](uint32_t event_id, bool sync_event) {
+        tensorplay::mps::wait_for_event(event_id, sync_event);
+    }, "event_id"_a, "sync_event"_a = false);
+
+    mps_mod.def("synchronize_event", [](uint32_t event_id) {
+        tensorplay::mps::synchronize_event(event_id);
+    }, "event_id"_a);
+
+    mps_mod.def("query_event", [](uint32_t event_id) {
+        return tensorplay::mps::query_event(event_id);
+    }, "event_id"_a);
+
+    mps_mod.def("elapsed_time", [](uint32_t start_event_id,
+                                   uint32_t end_event_id) {
+        return tensorplay::mps::elapsed_time_of_events(start_event_id,
+                                                       end_event_id);
+    }, "start_event_id"_a, "end_event_id"_a);
 #else
     mps_mod.def("is_available", []() { return false; });
     mps_mod.def("device_count", []() { return 0; });
@@ -1005,6 +1056,33 @@ void init_device(py::module_& m) {
     mps_mod.def("memory_allocated", [](int) { return 0; }, "device"_a = 0);
     mps_mod.def("memory_reserved", [](int) { return 0; }, "device"_a = 0);
     mps_mod.def("empty_cache", []() {});
+    mps_mod.def("current_allocated_memory", [](int) { return 0; }, "device"_a = 0);
+    mps_mod.def("driver_allocated_memory", [](int) { return 0; }, "device"_a = 0);
+    mps_mod.def("recommended_max_memory", [](int) { return 0; }, "device"_a = 0);
+    mps_mod.def("set_memory_fraction", [](double, int) {
+        throw std::runtime_error("MPS is not available");
+    }, "fraction"_a, "device"_a = 0);
+    mps_mod.def("acquire_event", [](bool) -> uint32_t {
+        throw std::runtime_error("MPS is not available");
+    }, "enable_timing"_a = false);
+    mps_mod.def("release_event", [](uint32_t) {
+        throw std::runtime_error("MPS is not available");
+    }, "event_id"_a);
+    mps_mod.def("record_event", [](uint32_t, bool) {
+        throw std::runtime_error("MPS is not available");
+    }, "event_id"_a, "sync_event"_a = false);
+    mps_mod.def("wait_for_event", [](uint32_t, bool) {
+        throw std::runtime_error("MPS is not available");
+    }, "event_id"_a, "sync_event"_a = false);
+    mps_mod.def("synchronize_event", [](uint32_t) {
+        throw std::runtime_error("MPS is not available");
+    }, "event_id"_a);
+    mps_mod.def("query_event", [](uint32_t) -> bool {
+        throw std::runtime_error("MPS is not available");
+    }, "event_id"_a);
+    mps_mod.def("elapsed_time", [](uint32_t, uint32_t) -> double {
+        throw std::runtime_error("MPS is not available");
+    }, "start_event_id"_a, "end_event_id"_a);
 #endif
 
     py::module_ vulkan_mod =
