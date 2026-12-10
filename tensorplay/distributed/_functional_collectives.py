@@ -1361,3 +1361,20 @@ def _reduce_scatter_backward(ctx, grad):
 
 
 _reduce_scatter_op.register_autograd(_reduce_scatter_backward, setup_context=_group_setup)
+
+
+def _keep_in_graph(op) -> None:
+    """Tell graph passes the operator must run even when nobody reads its result.
+
+    A collective is a rendezvous: every rank has to call it, in the same order,
+    whether or not this rank uses the value.  A pass that prunes unused results
+    would otherwise delete the call and leave the other ranks waiting.
+    """
+
+    from tensorplay.graph.node import register_effectful_op
+
+    register_effectful_op(op)
+
+
+for _collective_op in (_all_reduce_op, _all_gather_op, _reduce_scatter_op):
+    _keep_in_graph(_collective_op)
