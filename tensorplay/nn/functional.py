@@ -3513,11 +3513,12 @@ def _names_fused_scale(scale, head_dim: int) -> bool:
     return requested == _single_precision(1.0 / math.sqrt(head_dim))
 
 
-def _grouped_heads_expandable(query, key, value) -> bool:
-    # The fused entry reads one head count for all three operands, so grouped
-    # heads reach it once the key/value heads are expanded to the query's
-    # count.  The expansion needs a shape it can express: one batch, one head
-    # width, and a query head count the key head count divides.
+def _grouped_heads_fusable(query, key, value) -> bool:
+    # The fused entry carries the key head count next to the query head count
+    # and maps each query head onto the key head that serves it, so a grouped
+    # call is handed over as it stands.  The shape has to be one it can
+    # express: one batch, one head width, and a query head count the key head
+    # count divides.
     return (
         query.dim() == 4
         and key.dim() == 4
@@ -3534,21 +3535,13 @@ def _grouped_heads_expandable(query, key, value) -> bool:
 
 
 def _grouped_scaled_dot_product_attention(query, key, value, is_causal):
-    # Each key head serves a contiguous block of query heads, which is the
-    # mapping the composed path makes; the expansion reproduces it, so the
-    # two routes answer the same question with the same numbers.  The
-    # repeated axis gains a companion axis and the block above and below it
-    # fold into a pair of counts, so the copy happens once.
-    groups = query.size(1) // key.size(1)
-    shape = list(key.shape)
-    key = key.unsqueeze(2).expand(
-        shape[0], shape[1], groups, *shape[2:]).reshape(
-            shape[0], shape[1] * groups, *shape[2:])
-    shape = list(value.shape)
-    value = value.unsqueeze(2).expand(
-        shape[0], shape[1], groups, *shape[2:]).reshape(
-            shape[0], shape[1] * groups, *shape[2:])
-    return _plain_scaled_dot_product_attention(query, key, value, is_causal)
+    # Each key head serves a contiguous block of query heads.  The fused
+    # entry indexes the key head from the query head, so the call reaches the
+    # kernel without first repeating the key and value up to the query head
+    # count -- that repetition is two full copies of the context between the
+    # caller and the kernel, and the kernel does not need them.
+    return _C.scaled_dot_product_attention(
+        query, key, value, None, 0.0, is_causal, scale=None, enable_gqa=True)
 
 
 def _plain_scaled_dot_product_attention(query, key, value, is_causal):
@@ -3702,7 +3695,7 @@ def scaled_dot_product_attention(
             if enable_gqa:
                 if (
                     query.device.type == "cuda"
-                    and _grouped_heads_expandable(query, key, value)
+                    and _grouped_heads_fusable(query, key, value)
                 ):
                     return _grouped_scaled_dot_product_attention(
                         query, key, value, is_causal)
