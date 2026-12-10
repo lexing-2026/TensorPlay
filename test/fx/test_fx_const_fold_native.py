@@ -10,6 +10,9 @@ import operator
 from typing import Any, List
 
 import tensorplay as tp
+from tensorplay.graph import Graph, symbolic_trace
+from tensorplay.graph.graph_module import GraphModule
+from tensorplay.graph.passes.shape_prop import ShapeProp, _extract_tensor_metadata
 from tensorplay.graph.experimental.const_fold import (
     get_unique_attr_name_in_module,
     split_const_subgraphs,
@@ -452,3 +455,140 @@ def test_get_unique_attr_name_in_module():
     assert get_unique_attr_name_in_module(module, "a b.c") == "a_b_c"
     assert get_unique_attr_name_in_module(module, "123") == "_123"
     assert get_unique_attr_name_in_module(module, "") == "constant"
+
+
+def test_non_const_inline_with_multiple_outputs():
+    """A constant region feeding several outputs is still inlined."""
+
+    class _Module(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attr = tp.nn.Parameter(tp.randn(2, 3))
+
+        def forward(self, x):
+            a = self.attr + self.attr
+            return x - a, x / 2
+
+    module = _Module()
+    folded = split_const_subgraphs(symbolic_trace(module))
+    assert folded.const_subgraph_module is not None
+    assert not any(node.op == "call_module" for node in folded.graph.nodes)
+
+    sample = tp.randn(2, 3)
+    expected = module(sample)
+    actual = folded(sample)
+    assert tp.allclose(actual[0], expected[0])
+    assert tp.allclose(actual[1], expected[1])
+
+
+def test_skipping_the_quantize_dequantize_pattern_folds_nothing():
+    """A skip that matches the quantize/dequantize pair leaves the graph alone."""
+
+    class _Module(tp.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = tp.nn.Parameter(tp.randn(4, 4))
+            self.bias = tp.nn.Parameter(tp.randn(4))
+            self.relu = tp.nn.ReLU()
+
+        def forward(self, x):
+            quantized = tp.quantize_per_tensor(self.weight, 0.5, 3, tp.quint8)
+            dequantized = tp.dequantize(quantized)
+            out = tp.nn.functional.linear(x, dequantized, self.bias)
+            return self.relu(out)
+
+    def _skip(node) -> bool:
+        if node.target is not tp.quantize_per_tensor:
+            return False
+        return any(user.target is tp.dequantize for user in node.users)
+
+    module = _Module()
+    folded = split_const_subgraphs(symbolic_trace(module), skip_folding_node_fn=_skip)
+    assert folded.const_subgraph_module is None
+
+    sample = tp.randn(2, 4)
+    assert tp.allclose(folded(sample), module(sample))
+
+
+def test_folded_reads_carry_tensor_metadata():
+    class _Module(tp.nn.Module):
+        def __init__(self, requires_grad):
+            super().__init__()
+            self.attr_1 = tp.nn.Parameter(tp.tensor([[-0.9]]), requires_grad)
+            self.attr_2 = tp.nn.Parameter(tp.tensor([[17.1]]), requires_grad)
+
+        def forward(self, x, y):
+            a = self.attr_1 + self.attr_1
+            x = x - a
+            return x * y + self.attr_2
+
+    for requires_grad in (True, False):
+        module = _Module(requires_grad)
+        traced = symbolic_trace(module)
+        ShapeProp(traced).propagate(tp.tensor([[-0.45]]), tp.tensor([0.9]))
+        folded = split_const_subgraphs(traced, device_for_folded_attrs="cpu")
+        folded.run_folding()
+
+        for node in folded.graph.nodes:
+            if node.op != "get_attr":
+                continue
+            value = getattr(folded, str(node.target))
+            assert node.meta["tensor_meta"] == _extract_tensor_metadata(value)
+
+        sample = (tp.tensor([[-0.45]]), tp.tensor([0.9]))
+        assert tp.allclose(folded(*sample), module(*sample))
+
+
+def _parent_with_child(impure: bool):
+    child_graph = Graph()
+    if impure:
+        value = child_graph.call_function(tp.randn, args=((5, 10),))
+    else:
+        value = child_graph.call_function(tp.full, args=((5, 10), 2.0))
+    grown = child_graph.call_function(operator.add, args=(value, 1))
+    child_graph.output(grown)
+    child = GraphModule(tp.nn.Module(), child_graph)
+
+    parent_graph = Graph()
+    call = parent_graph.call_module("sub", args=())
+    item = parent_graph.call_function(operator.getitem, args=(call, slice(None)))
+    parent_graph.output((item,))
+    return GraphModule({"sub": child}, parent_graph)
+
+
+def test_a_pure_call_module_is_folded_as_a_whole():
+    folded = split_const_subgraphs(
+        _parent_with_child(impure=False), device_for_folded_attrs="cpu"
+    )
+    assert folded.const_subgraph_module is not None
+    assert folded.const_folded_attrs_name is not None
+    assert not any(node.op == "call_module" for node in folded.graph.nodes)
+
+    result = folded()
+    assert tp.allclose(result[0], tp.full((5, 10), 3.0))
+
+
+def test_an_impure_call_module_is_not_folded():
+    folded = split_const_subgraphs(
+        _parent_with_child(impure=True), device_for_folded_attrs="cpu"
+    )
+    assert folded.const_subgraph_module is None
+
+
+def test_a_skip_inside_a_child_graph_blocks_the_whole_call():
+    def _skip_full(node) -> bool:
+        return node.target is tp.full
+
+    folded = split_const_subgraphs(
+        _parent_with_child(impure=False),
+        skip_folding_node_fn=_skip_full,
+        device_for_folded_attrs="cpu",
+    )
+    assert folded.const_subgraph_module is None
+
+    folded = split_const_subgraphs(
+        _parent_with_child(impure=False),
+        skip_folding_node_fn=lambda node: False,
+        device_for_folded_attrs="cpu",
+    )
+    assert folded.const_subgraph_module is not None

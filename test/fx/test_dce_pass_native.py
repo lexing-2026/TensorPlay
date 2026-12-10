@@ -9,6 +9,8 @@ from typing import Any, List
 
 import tensorplay as tp
 from tensorplay.graph import symbolic_trace
+from tensorplay.graph.node import register_effectful_op
+from tensorplay.graph import symbolic_trace
 
 
 class _ImpureReLU(tp.nn.ReLU):
@@ -218,3 +220,53 @@ def test_impure_custom():
             return a
 
     _run_dce_and_test(_Module(), expect_dce_changes=False, custom=True)
+
+
+def _registered_op(name):
+    @tp.library.custom_op(f"dce_{name}::{name}", mutates_args=())
+    def op(x: tp.Tensor) -> tp.Tensor:
+        return x.clone()
+
+    @op.register_fake
+    def _(x):
+        return x.clone()
+
+    return op
+
+
+def test_an_effectful_operator_survives_elimination():
+    """An operator registered as effectful keeps its node even with no users."""
+
+    check_op = _registered_op("check_op")
+
+    class M(tp.nn.Module):
+        def forward(self, x):
+            check_op(x)
+            return x
+
+    handle = register_effectful_op(check_op)
+    try:
+        graph = symbolic_trace(M()).graph
+        calls = [node for node in graph.nodes if node.target is check_op]
+        assert len(calls) == 1
+        assert len(calls[0].users) == 0
+
+        graph.eliminate_dead_code()
+        assert len([node for node in graph.nodes if node.target is check_op]) == 1
+    finally:
+        handle.destroy()
+
+
+def test_a_plain_operator_is_eliminated():
+    """Without the registration the same userless call is dead code."""
+
+    plain_op = _registered_op("plain_op")
+
+    class M(tp.nn.Module):
+        def forward(self, x):
+            plain_op(x)
+            return x
+
+    graph = symbolic_trace(M()).graph
+    graph.eliminate_dead_code()
+    assert not [node for node in graph.nodes if node.target is plain_op]
