@@ -11,8 +11,12 @@
 #include "CUDAGenerator.h"
 #include "CUDARuntime.h"
 #endif
+#include "NodeWrapperCache.h"
+
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -1344,6 +1348,14 @@ public:
         py_node_decref(ctx_ref_);
     }
 
+    // Borrowed pointer to the adopted context, or null.  Traversal uses it
+    // to report the strong edge this node holds after the context's finalizer
+    // handed it over; resolving the weak reference there would run Python
+    // code while the collector walks the object graph.
+    PyObject* adopted_pyobject() const {
+        return adopted_.is_none() ? nullptr : adopted_.ptr();
+    }
+
     // The wrapped context, honoring an adoption.  Raises when neither the
     // adoption slot nor the weak reference resolves, so a caller surfaces
     // a clear error instead of silently running against a dead context.
@@ -1418,7 +1430,15 @@ public:
         try {
             backward_fn = ctx.attr("backward");
         } catch (const py::error_already_set&) {
-            throw std::runtime_error("PyNode context object has no 'backward' method");
+            // Fast paths leave the dispatcher unset; the class entry is a
+            // plain function, so resolving it here binds a temporary method
+            // instead of parking one on the context.
+            try {
+                backward_fn = ctx.attr("_backward_entry");
+            } catch (const py::error_already_set&) {
+                throw std::runtime_error(
+                    "PyNode context object has no 'backward' method");
+            }
         }
         py::object result_obj = backward_fn(*py_inputs);
         if (std::getenv("TP_ENGINE_TRACE")) fprintf(stderr, "[tp-engine] PyNode: backward returned\n");
@@ -1565,6 +1585,60 @@ inline tensorplay::tpx::Node* node_from_py(PyObject* self) {
         inst->get_value_and_holder().value_ptr());
 }
 
+namespace {
+struct NodeWrapperTable {
+    std::mutex mutex;
+    std::unordered_map<tensorplay::tpx::Node*, PyObject*> wrappers;
+};
+
+// Leaked on purpose: wrappers are forgotten from deallocators, which may run
+// late in interpreter shutdown, after ordinary static storage is gone.
+NodeWrapperTable& node_wrapper_table() {
+    static NodeWrapperTable* table = new NodeWrapperTable();
+    return *table;
+}
+
+}  // namespace
+
+PyObject* node_wrapper_cached(const std::shared_ptr<tensorplay::tpx::Node>& node) {
+    if (!node) {
+        Py_RETURN_NONE;
+    }
+    auto& table = node_wrapper_table();
+    {
+        std::lock_guard<std::mutex> lock(table.mutex);
+        auto it = table.wrappers.find(node.get());
+        if (it != table.wrappers.end() && it->second != nullptr) {
+            Py_INCREF(it->second);
+            return it->second;
+        }
+    }
+    py::object wrapper = py::cast(node);
+    {
+        std::lock_guard<std::mutex> lock(table.mutex);
+        table.wrappers[node.get()] = wrapper.ptr();
+    }
+    return wrapper.release().ptr();
+}
+
+void node_wrapper_forget(PyObject* self) {
+    auto* node = node_from_py(self);
+    if (node == nullptr) return;
+    auto& table = node_wrapper_table();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    auto it = table.wrappers.find(node);
+    if (it != table.wrappers.end() && it->second == self) {
+        table.wrappers.erase(it);
+    }
+}
+
+extern "C" void node_tp_dealloc(PyObject* self) {
+    // The entry holds a borrowed pointer, so it must go before the C++ holder
+    // releases the node the pointer is keyed by.
+    node_wrapper_forget(self);
+    py::detail::pybind11_object_dealloc(self);
+}
+
 extern "C" int node_tp_traverse(PyObject* self, visitproc visit, void* arg) {
     PyObject_VisitManagedDict(self, visit, arg);
     Py_VISIT(Py_TYPE(self));
@@ -1578,6 +1652,13 @@ extern "C" int node_tp_traverse(PyObject* self, visitproc visit, void* arg) {
                 PyObject* target = PyWeakref_GetObject(weak);
                 if (target != nullptr && target != Py_None) Py_VISIT(target);
             }
+        }
+        // A Python Function node owns its context after the context's
+        // finalizer adopts it.  Report that edge too, otherwise the
+        // context (and the hooks it carries) looks rooted from outside.
+        if (auto* py_node = dynamic_cast<PyNode*>(node)) {
+            PyObject* ctx = py_node->adopted_pyobject();
+            if (ctx != nullptr) Py_VISIT(ctx);
         }
     }
     return 0;
@@ -1626,6 +1707,7 @@ void init_autograd(py::module_& m) {
         m, "Node", py::dynamic_attr(),
         py::custom_type_setup([](PyHeapTypeObject* heap) {
             auto* type = &heap->ht_type;
+            type->tp_dealloc = node_tp_dealloc;
             type->tp_traverse = node_tp_traverse;
             type->tp_clear = node_tp_clear;
         }))
@@ -1850,6 +1932,7 @@ void init_autograd(py::module_& m) {
             // Same traversal contract as the C++ node wrappers: report the
             // Python callables this node holds once it is the sole owner.
             PyTypeObject* type = &heap_type->ht_type;
+            type->tp_dealloc = node_tp_dealloc;
             type->tp_traverse = node_tp_traverse;
             type->tp_clear = node_tp_clear;
         }))
@@ -2335,13 +2418,9 @@ void init_autograd(py::module_& m) {
                     set_attr(ctx.ptr(), g_apply_names.node_name,
                              node_name.ptr());
                 }
-                PyObject* entry = PyObject_GetAttr(
-                    ctx.ptr(), g_apply_names.backward_entry);
-                if (entry == nullptr) {
-                    throw py::error_already_set();
-                }
-                set_attr(ctx.ptr(), g_apply_names.backward, entry);
-                Py_DECREF(entry);
+                // The dispatcher is resolved at call time from the class
+                // entry; storing a bound method here would make the context
+                // its own reference cycle.
             }
             return py::make_tuple(output, ctx, needs, executable,
                                    node);
@@ -2457,12 +2536,9 @@ void init_autograd(py::module_& m) {
             set_attr(ctx_ptr, g_apply_names.needs_input_grad, needs.ptr());
             set_attr(ctx_ptr, g_apply_names.backward_fn, backward_fn.ptr());
             set_attr(ctx_ptr, g_apply_names.node_name, node_name.ptr());
-            PyObject* entry = PyObject_GetAttr(ctx_ptr, g_apply_names.backward_entry);
-            if (entry == nullptr) {
-                throw py::error_already_set();
-            }
-            set_attr(ctx_ptr, g_apply_names.backward, entry);
-            Py_DECREF(entry);
+            // No stored dispatcher: PyNode::apply resolves ``backward`` (or
+            // the class entry) when it runs, so the context never references
+            // itself through an attribute.
             bool materialize = get_attr_flag(ctx_ptr, g_apply_names.materialize_grads);
             node->set_materialize_grads(materialize);
             set_attr(ctx_ptr, g_apply_names.engine_materializes,

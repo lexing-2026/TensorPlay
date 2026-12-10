@@ -42,6 +42,18 @@ class Mul(Function):
         return grad * 2
 
 
+class MulNoSave(Function):
+    """A Function with nothing saved: its context is not a graph cycle."""
+
+    @staticmethod
+    def forward(ctx, x):
+        return x * 2
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad * 2
+
+
 def _build(device, python_node):
     a = tp.ones(2, device=device, requires_grad=True)
     b = Mul.apply(a) if python_node else a * 2
@@ -177,6 +189,35 @@ def test_python_tensor_hook_that_captures_the_node_frees_on_collection(device):
     gc.collect()
     assert marker_ref() is None
     assert node_ref() is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_grad_fn_is_one_object_per_node(device):
+    """The wrapper identity is stable, so a captured grad_fn is "the" node."""
+    _, b = _build(device, False)
+    assert b.grad_fn is b.grad_fn
+    a, c = _build(device, True)
+    assert c.grad_fn is c.grad_fn
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_python_node_without_saved_tensors_frees_by_refcount(device):
+    """Nothing anchors the context, so no collection is needed either."""
+    a = tp.ones(2, device=device, requires_grad=True)
+    b = MulNoSave.apply(a)
+    wrapper = b.grad_fn
+    marker = Marker()
+    marker_ref = weakref.ref(marker)
+
+    def hook(*args):
+        marker
+
+    wrapper.register_hook(hook)
+    node_ref = weakref.ref(wrapper)
+    del a, b, wrapper, marker, hook
+    gc.collect()
+    assert node_ref() is None
+    assert marker_ref() is None
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -86,10 +86,20 @@ def _make_backward(ctx, cls):
 
     All per-apply state (hooks, materialization flags, gradient arity)
     lives on the context, so the entry reads it at backward time instead
-    of the forward pass building a closure per call.  Returns a bound
-    method: the engine invokes ``ctx.backward(*grads)``.
+    of the forward pass building a closure per call.  The dispatcher holds
+    the context only weakly: a bound method stored on the context would
+    keep the context alive through its own attribute and turn every apply
+    into a collection-cycle.
     """
-    return ctx._backward_entry
+    context_ref = weakref.ref(ctx)
+
+    def backward(*grads):
+        context = context_ref()
+        if context is None:
+            raise RuntimeError("autograd context was released before backward")
+        return context._backward_entry(*grads)
+
+    return backward
 
 
 def _make_direct_backward(ctx, cls):

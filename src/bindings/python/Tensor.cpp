@@ -12,6 +12,7 @@
 #include "Storage.h"
 #include "DataPtr.h"
 #include "Node.h" // For grad_fn
+#include "NodeWrapperCache.h"
 #include "AccumulateGrad.h" // lazy grad_accumulator creation
 #include "../../p10/include/Utils.h" // broadcast shape validation for indexed assignment
 #include "TypePromotion.h" // complex weak-scalar reflected-op dtype rules
@@ -2463,7 +2464,13 @@ void init_tensor(py::module_& m) {
         }, "md"_a)
         .def_property_readonly("is_leaf", [](const Tensor& self) { return tensorplay::tpx::impl::is_leaf(self); })
         .def_property_readonly("retains_grad", &Tensor::retains_grad)
-        .def_property_readonly("grad_fn", [](const Tensor& self) { return tensorplay::tpx::impl::grad_fn(self); })
+        .def_property_readonly("grad_fn", [](const Tensor& self) -> py::object {
+            // One wrapper per node: a hook that captures grad_fn then keeps
+            // the same object alive, and dropping every Python reference
+            // reclaims it by reference count instead of a collection cycle.
+            return py::reinterpret_steal<py::object>(
+                node_wrapper_cached(tensorplay::tpx::impl::grad_fn(self)));
+        })
         .def("_set_grad_fn", [](Tensor& self, std::shared_ptr<tensorplay::tpx::Node> node, int output_nr) {
             tensorplay::tpx::impl::set_grad_fn(self, std::move(node), output_nr);
         }, "node"_a, "output_nr"_a = 0)
