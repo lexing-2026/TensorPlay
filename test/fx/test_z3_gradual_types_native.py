@@ -80,6 +80,22 @@ def _shape_of(traced, name):
     return [output.arg(index).arg(1).as_long() for index in range(output.num_args())]
 
 
+def _conditional(module, name):
+    """Solve the branch a comparison node selects and the one it rejects."""
+
+    tracer = RewritingTracer()
+    traced = tracer.trace(module)
+    node = next(
+        node
+        for node in traced.graph.nodes
+        if getattr(node.target, "__name__", "") == name
+    )
+    positive, negative = evaluate_conditional_with_constraints(
+        tracer.root, traced.graph, node
+    )
+    return positive, negative
+
+
 def _typed(traced, name):
     """The solver constant standing for the type of the placeholder ``name``."""
 
@@ -1198,3 +1214,159 @@ def test_reshape_to_a_static_target_pins_the_element_count(target):
 
     solver.add(length != 6)
     assert solver.check() == z3.unsat
+
+
+def test_condition_on_a_static_rank_has_a_single_answer():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([32, 4, 4])):
+            return x.dim() == 3
+
+    assert _conditional(M(), "eq") == (z3.sat, z3.unsat)
+
+
+def test_condition_that_two_equal_shapes_differ_is_refuted():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([32, 4, 4]), y: TensorType([32, 4, 4])):
+            size = x.size()
+            return y != (size[0], size[1], size[2])
+
+    assert _conditional(M(), "ne") == (z3.unsat, z3.sat)
+
+
+def test_condition_on_an_unknown_tensor_keeps_both_branches_open():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn):
+            return x.size()[-1] > 1
+
+    assert _conditional(M(), "gt") == (z3.sat, z3.sat)
+
+
+class _EmbeddingBlock(tp.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = tp.nn.Embedding(256008, 1024, padding_idx=1)
+
+    def forward(self, x: TensorType([Dyn, 4])):
+        size = x.size()
+        view = x.view(-1, size[-1])
+        self.embed_tokens(view)
+        return size[-1] > 1
+
+
+class _EmbeddingBlockLt(tp.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = tp.nn.Embedding(256008, 1024, padding_idx=1)
+
+    def forward(self, x: TensorType([Dyn, 4])):
+        size = x.size()
+        view = x.view(-1, size[-1])
+        self.embed_tokens(view)
+        return size[-1] < 1
+
+
+def test_condition_on_the_embedding_dimension_is_decided():
+    module = _EmbeddingBlock()
+    tracer = RewritingTracer()
+    traced = tracer.trace(module)
+    node = next(n for n in traced.graph.nodes if getattr(n.target, "__name__", "") == "gt")
+
+    assert evaluate_conditional_with_constraints(tracer.root, traced.graph, node) == (
+        z3.sat,
+        z3.unsat,
+    )
+
+    # With a fully unknown input the branch decision cannot be made.
+    for candidate in traced.graph.nodes:
+        if candidate.op == "placeholder":
+            candidate.type = Dyn
+    assert evaluate_conditional_with_constraints(tracer.root, traced.graph, node) == (
+        z3.sat,
+        z3.sat,
+    )
+
+    # Neither can it once only the rank is known.
+    for candidate in traced.graph.nodes:
+        if candidate.op == "placeholder":
+            candidate.type = TensorType([Dyn, Dyn])
+    assert evaluate_conditional_with_constraints(tracer.root, traced.graph, node) == (
+        z3.sat,
+        z3.sat,
+    )
+
+
+def test_condition_that_a_known_dimension_is_below_one_is_refuted():
+    assert _conditional(_EmbeddingBlockLt(), "lt") == (z3.unsat, z3.sat)
+
+
+def test_masked_fill_after_a_broadcast_comparison_keeps_the_shape():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 4])):
+            size = x.size()
+            arange = tp.arange(size[-1])
+            view = x.view(-1, size[-1])
+            return x.masked_fill_(arange > view, 0)
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = _call_node(traced, "masked_fill_")
+    output = _tensor_of(traced, node, model)
+    assert [output.arg(index).arg(1).as_long() for index in range(2)] == [2, 4]
+
+
+def test_masked_fill_of_an_unknown_tensor_is_satisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn):
+            size = x.size()
+            arange = tp.arange(size[-1])
+            view = x.view(-1, size[-1])
+            return x.masked_fill_(arange > view, 0)
+
+    assert _solve(symbolic_trace(M())).check() == z3.sat
+
+
+def test_cast_chain_preserves_the_shape():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, Dyn]), y: TensorType([Dyn, Dyn])):
+            return tp.ne(x, y).int().type_as(y).long()
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+    first, second = z3.Ints("a b")
+    solver.add(_typed(traced, "x") == tensor_type.tensor2(D(1, 2), D(1, 4)))
+    solver.add(_typed(traced, "y") == tensor_type.tensor2(D(1, first), D(1, second)))
+    assert solver.check() == z3.sat
+
+    output = _tensor_of(traced, _call_node(traced, "long"), solver.model())
+    assert [output.arg(index).arg(1).as_long() for index in range(2)] == [2, 4]
+
+
+def test_functional_layer_norm_keeps_the_source_shape():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn])):
+            return tp.nn.functional.layer_norm(x, (1024,))
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    output = _tensor_of(traced, _call_node(traced, "layer_norm"), model)
+    source = _tensor_of(
+        traced, next(node for node in traced.graph.nodes if node.op == "placeholder"), model
+    )
+    assert output.num_args() == source.num_args() == 1
+    assert output == source
+
+
+def test_functional_layer_norm_of_an_unknown_tensor_is_satisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn):
+            return tp.nn.functional.layer_norm(x, (1024,))
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    output = _tensor_of(traced, _call_node(traced, "layer_norm"), model)
+    source = _tensor_of(
+        traced, next(node for node in traced.graph.nodes if node.op == "placeholder"), model
+    )
+    assert output == source
