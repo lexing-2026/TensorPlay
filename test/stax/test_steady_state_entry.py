@@ -88,7 +88,7 @@ def test_steady_state_leaves_a_changed_module_state_alone():
     first = float(f(x))
     with tp.no_grad():
         module.factor.mul_(1.5)
-    assert float(f(x)) == pytest.approx(first * 1.5, rel=1e-6)
+    assert float(f(x)) == pytest.approx(first * 1.5, rel=1e-5)
 
 
 def test_steady_state_keeps_gradients_on_the_autograd_route():

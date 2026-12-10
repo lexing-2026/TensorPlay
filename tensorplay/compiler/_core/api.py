@@ -981,7 +981,8 @@ def compile(
                 # Python fast entry; the binder wraps it with the state check.
                 fast = getattr(compiled_fn, "_fast_call", None)
             if fast is not None:
-                _bind_dispatcher_fast(fast, len(args), module_state)
+                if dispatcher is not None:
+                    _bind_dispatcher_fast(fast, len(args), module_state)
                 return compiled_fn(*args)
         return compiled_fn(*args, **kwargs)
 
