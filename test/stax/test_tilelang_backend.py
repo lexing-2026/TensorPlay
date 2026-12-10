@@ -432,6 +432,76 @@ class NumericEquivalenceTest(unittest.TestCase):
 @unittest.skipUnless(
     _tilelang_ready() and _cuda_ready(), "needs TileLang and a device to run on"
 )
+class WalkTest(unittest.TestCase):
+    """A running total along an axis, which answers every point of it."""
+
+    def assert_walks(self, model, *args, written=True, tolerance=1e-5):
+        from tensorplay.compiler.backends.stax.codegen.tilelang.kernel import (
+            TileLangKernel,
+        )
+
+        seen = []
+        original = TileLangKernel.codegen_kernel
+
+        def record(self, *a, **k):
+            source = original(self, *a, **k)
+            seen.append(self._walked)
+            return source
+
+        with mock.patch.object(TileLangKernel, "codegen_kernel", record):
+            got = _run(model, *args)
+        want = model(*args)
+        scale = float(want.float().abs().max()) or 1.0
+        error = float((got.float() - want.float()).abs().max()) / scale
+        self.assertEqual(bool(seen), written, f"written={bool(seen)}")
+        self.assertLessEqual(error, tolerance, f"relative error {error}")
+        return got
+
+    def test_a_walk_along_a_row(self):
+        self.assert_walks(lambda x: x.cumsum(-1), tp.randn(512, 512, device="cuda"))
+
+    def test_a_walk_along_a_column_under_a_short_row(self):
+        # The walked axis is the outer one, so the launch is a column of the
+        # space rather than a row of it.
+        self.assert_walks(lambda x: x.cumsum(0), tp.randn(64, 96, device="cuda"))
+
+    def test_a_walk_along_a_long_axis(self):
+        # More points to walk than a block has threads: the launch is widened to
+        # the largest block the walk is written for.
+        self.assert_walks(lambda x: x.cumsum(1), tp.randn(64, 8192, device="cuda"))
+
+    def test_a_walk_of_a_three_dimensional_space(self):
+        self.assert_walks(lambda x: x.cumsum(1), tp.randn(8, 16, 32, device="cuda"))
+
+    def test_a_walk_a_reduction_reads(self):
+        # The walk leaves its answer in place, so the fold after it reads that
+        # rather than a copy of it, and the two are one launch.
+        self.assert_walks(
+            lambda x: x.cumsum(1).sum(-1), tp.randn(256, 256, device="cuda")
+        )
+
+    def test_a_walk_over_integers_is_handed_over(self):
+        # The running form is the floating one: an integer walk keeps its own
+        # accumulation, which is what the other writer writes.
+        x = tp.randint(0, 9, (256, 64), device="cuda", dtype=tp.int32)
+        got = self.assert_walks(lambda a: a.cumsum(1), x, written=False)
+        self.assertEqual(got.dtype, x.cumsum(1).dtype)
+
+    def test_a_walk_of_a_product_is_handed_over(self):
+        # A combination the language has no running form for.
+        x = tp.rand(64, 64, device="cuda")
+        self.assert_walks(lambda a: (a + 1.0).cumprod(1), x, written=False)
+
+    def test_a_walk_followed_by_a_pointwise_part_is_handed_over(self):
+        # What follows answers every folded point and names them by their point
+        # in the space, which a walk leaves nowhere to read.
+        x = tp.randn(256, 256, device="cuda")
+        self.assert_walks(lambda a: a.cumsum(1) * 2.0 + 1.0, x, written=False)
+
+
+@unittest.skipUnless(
+    _tilelang_ready() and _cuda_ready(), "needs TileLang and a device to run on"
+)
 class GeneratedProgramTest(unittest.TestCase):
     """What the written programme looks like."""
 

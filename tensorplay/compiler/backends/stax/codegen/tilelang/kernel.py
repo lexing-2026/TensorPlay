@@ -73,6 +73,9 @@ _FOLD_IDENTITY = {
 _TILE = "tile"
 _REDUCED = "folded"
 
+#: The tile a walk along the folded axis is written into, point by point.
+_WALKED = "walked"
+
 #: The tile a fold of positions is filled into, and the position it settles on.
 _WHERE = "found_at"
 _FOUND = "found"
@@ -117,6 +120,9 @@ def _defined_names(*buffers) -> set[str]:
 
 
 #: The names a body's own point is written under.
+#: The block sizes the language emits a block-wide walk for.
+_BLOCK_THREADS = (32, 64, 128, 256, 512, 1024)
+
 _LOOP_VARIABLE = re.compile(rf"\b(?:{_INDEX}|{_RINDEX}|{_ROW})\b")
 
 
@@ -424,6 +430,11 @@ class TileLangKernel(Kernel):
         self._epilogue_index: dict[str, sympy.Expr] = {}
         #: The folds this region has asked for, in the order it asked for them.
         self._folds: list[dict] = []
+        #: Whether a walk along the folded axis was written here, in which case
+        #: every point of it is an answer and none of them went away.
+        self._walked = 0
+        #: How long the axis a walk walks is, once one is written.
+        self._walk_extent: int | None = None
         #: What an earlier fold's epilogue asked for, which is still work of
         #: this kernel and is kept until the whole body is written.
         self._pending: list[str] = []
@@ -809,7 +820,9 @@ class TileLangKernel(Kernel):
         a second fold of the same space reads what it folds.
         """
 
-        if not self._folds or self._body_folded:
+        if not self._folds or self._body_folded or self._walked:
+            # A walk leaves the tile it walked in place, so the points it
+            # walked are points a body may still name.
             return False
         return any(
             self.reduction_symbol in sympy.sympify(index).free_symbols
@@ -954,6 +967,7 @@ class TileLangKernel(Kernel):
         self._folds.append(
             {
                 "kind": str(kind),
+                "walk": False,
                 "found": arg[1],
                 "dtype": dtype,
                 "held": held,
@@ -1006,6 +1020,7 @@ class TileLangKernel(Kernel):
         self._folds.append(
             {
                 "kind": "sum",
+                "walk": False,
                 "found": None,
                 "dtype": dtype,
                 "held": held,
@@ -1027,6 +1042,66 @@ class TileLangKernel(Kernel):
             self._held(spread_at, dtype),
             self._held(f"T.{tl_dtype(dtype)}({float(count)})", dtype),
         )
+
+    def scan(self, dtypes, combine_fn, values):
+        """A walk along the folded axis, whose every point is an answer.
+
+        The tile is filled the way a fold's is, and then walked instead of
+        folded: the language's own running combination over the folded axis
+        answers every point of it, and the body that asked for the walk reads
+        its own point of the answer.
+        """
+
+        # The walk's own combination is the one the language has a running form
+        # for, and it is the only operation the combining function names.
+        named = set(getattr(getattr(combine_fn, "__code__", None), "co_names", ())) - {
+            "ops"
+        }
+        if len(values) != 1 or named != {"add"}:
+            raise UnsupportedTileLangKernel(
+                "a walk combined with "
+                f"{', '.join(sorted(named)) or combine_fn!r} is not written here"
+            )
+        if self.rnumel is None:
+            raise UnsupportedTileLangKernel(
+                "a walk goes along an axis, and the region it belongs to has none"
+            )
+        if self._masks:
+            raise UnsupportedTileLangKernel(
+                "a walk written under an explicit mask is not written here"
+            )
+        dtype = dtypes[0]
+        if not dtype.is_floating_point:
+            # The running form is defined over the floating types here; an
+            # integer walk keeps its own accumulation in the other writer.
+            raise UnsupportedTileLangKernel(
+                f"a walk over {dtype} is not written here"
+            )
+        held = "float32" if getattr(dtype, "itemsize", 4) < 4 else tl_dtype(dtype)
+
+        self._folded_names |= _defined_names(self.loads, self.compute, self.stores)
+        if not self._fill_index:
+            self._fill_index = dict(self._seen)
+        self._seen = {}
+        self._walk_extent = max(self._walk_extent or 1, self._padded(self.rnumel))
+        self._folds.append(
+            {
+                "kind": "sum",
+                "walk": True,
+                "found": None,
+                "dtype": dtype,
+                "held": held,
+                "value": str(values[0]),
+                "loads": self.loads,
+                "compute": self.compute,
+            }
+        )
+        self._reduction = ("sum", dtype, held, str(values[0]))
+        self._walked = len(self._folds)
+        self.loads = IndentedBuffer()
+        self.compute = IndentedBuffer()
+        self.stores = IndentedBuffer()
+        return (self._held(f"{_WALKED}{len(self._folds) - 1}[i, r]", dtype),)
 
     def store_reduction(self, name, index, value) -> None:
         """One output written, after its axis has been folded."""
@@ -1133,6 +1208,24 @@ class TileLangKernel(Kernel):
             return f"{' ' * (4 * (indent + 1))}if {_INDEX} < {self.numel}:\n{text}"
         return text
 
+    def _launch_threads(self) -> int:
+        """The threads one launch runs with.
+
+        A walk is a block-wide primitive: it takes part of the block's threads
+        and the whole of the axis it walks, and the language only emits it for
+        the block sizes below.  A walk therefore raises the launch to a block
+        size that covers the axis it walks, and a launch without one keeps the
+        share the fold asked for.
+        """
+
+        if not self._walked:
+            return self.threads
+        wanted = max(self.threads, min(self._walk_extent or 1, _BLOCK_THREADS[-1]))
+        for threads in _BLOCK_THREADS:
+            if threads >= wanted:
+                return threads
+        return _BLOCK_THREADS[-1]
+
     def _programme(self, target, parameters, grid, body) -> str:
         return (
             "import tilelang\n"
@@ -1143,7 +1236,7 @@ class TileLangKernel(Kernel):
             "def _kernel():\n"
             "    @T.prim_func\n"
             f"    def main({', '.join(parameters)}):\n"
-            f"        with T.Kernel({grid}, threads={self.threads}) as bx:\n"
+            f"        with T.Kernel({grid}, threads={self._launch_threads()}) as bx:\n"
             f"{body}"
             "    return main\n"
             "\n"
@@ -1180,6 +1273,8 @@ class TileLangKernel(Kernel):
         )
 
         fills: list[str] = []
+        # Tiles a walk answers every point of, which a fold has no use for.
+        extra: list[str] = []
         # What each body wrote, so the next one can write the same value itself
         # instead of naming a temporary that no longer exists.
         written: dict[str, str] = {}
@@ -1210,6 +1305,21 @@ class TileLangKernel(Kernel):
                 text = f"                if {_INDEX} < {self.numel}:\n" + "".join(
                     f"    {line}\n" for line in text.splitlines()
                 )
+            if fold["walk"]:
+                # A walk answers every point of the axis it walks, so the tile
+                # it filled is the walk's input and the walk's answer is read
+                # point by point.
+                fills.append(
+                    f"            for i, r in T.Parallel({block}, {padded}):\n"
+                    f"                {_INDEX} = bx * {block} + i\n"
+                    f"                {_RINDEX} = r\n"
+                    f"{text}"
+                    f"            T.cumsum({_TILE}, {_WALKED}{n}, dim=1)\n"
+                )
+                extra.append(
+                    f"            {_WALKED}{n} = T.alloc_fragment(({block}, {padded}), {fold['held']!r})\n"
+                )
+                continue
             fills.append(
                 f"            for i, r in T.Parallel({block}, {padded}):\n"
                 f"                {_INDEX} = bx * {block} + i\n"
@@ -1232,7 +1342,7 @@ class TileLangKernel(Kernel):
                     f"                )\n"
                     f"            {_REDUCERS[fold['found']]}({_WHERE}{n}, {_FOUND}{n}, dim=1)\n"
                 )
-        allocations = "".join(
+        allocations = "".join(extra) + "".join(
             f"            {_REDUCED}{n} = T.alloc_fragment(({block},), {fold['held']!r})\n"
             + (
                 f"            {_WHERE}{n} = T.alloc_fragment(({block}, {padded}), 'int32')\n"
@@ -1270,6 +1380,17 @@ class TileLangKernel(Kernel):
         # A body that answers every folded point is written over the whole tile,
         # and one that answers one point per output is written out of the tile's
         # first column, where each output's own point is.
+        if self._walked and self._epilogue_extents is not None:
+            # What comes after a walk is written over the points the walk named,
+            # and the part that answers every folded point names them by their
+            # point in the space instead.  Which axis of that space was walked
+            # is only visible in what the bodies read, and a walk leaves the
+            # tile it walked rather than a buffer the other body reads, so the
+            # two bodies share no read to settle it: the group is left whole.
+            raise UnsupportedTileLangKernel(
+                "a walk followed by a part that answers every folded point is "
+                "written by the other writer"
+            )
         if self._epilogue_extents is not None:
             self._epilogue_index = dict(self._seen)
             self._rows = self._row_axis()
@@ -1281,6 +1402,20 @@ class TileLangKernel(Kernel):
                 placed = [f"if r < {folded}:", *[f"    {line}" for line in placed]]
             after_text = "".join(f"                    {line}\n" for line in placed)
             loop_head = f"            for i, r in T.Parallel({block}, {padded}):\n"
+            tail = after_text
+        elif self._walked:
+            # A walk answers every point of the axis it walked, so what came
+            # after it is written at every point rather than at the first one of
+            # each output: the row is the answer, not a value read out of it.
+            placed = [line.strip() for line in after if line.strip()]
+            if padded != folded:
+                placed = [f"if r < {folded}:", *[f"    {line}" for line in placed]]
+            after_text = "".join(f"                {line}\n" for line in placed)
+            loop_head = (
+                f"            for i, r in T.Parallel({block}, {padded}):\n"
+                f"                {_INDEX} = bx * {block} + i\n"
+                f"                {_RINDEX} = r\n"
+            )
             tail = after_text
         else:
             after_text = "".join(

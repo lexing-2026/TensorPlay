@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 #: written: the graph's own edges, and checks that belong to the region rather
 #: than to any one kernel.  They are counted with the body and say nothing about
 #: what writing it will need.
-_FOLDS = {"reduction", "store_reduction"}
+_FOLDS = {"reduction", "store_reduction", "scan"}
 
 _NOT_WRITTEN = frozenset({"output", "placeholder", "check_bounds"})
 
@@ -51,10 +51,14 @@ class TileLangScheduling(SIMDScheduling):
     supports_sub_parent_epilogue = False
 
     #: What this writer can express.  Buffers written in place are one of them,
-    #: because the arguments are handed over the same way; the rest -- scans,
-    #: sorts, tuple reductions, templates -- are not written here at all, and
-    #: saying so keeps the grouping of those away from this writer.
-    backend_features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
+    #: because the arguments are handed over the same way, and a walk along an
+    #: axis is another: the language has a running combination for it, and the
+    #: tile a fold fills is what it walks.  The rest -- sorts, tuple reductions,
+    #: templates -- are not written here at all, and saying so keeps the
+    #: grouping of those away from this writer.
+    backend_features = OrderedSet(
+        [BackendFeature.INPLACE_BUFFERS, BackendFeature.SCAN]
+    )
 
     def __init__(self, scheduler=None) -> None:
         super().__init__(scheduler)
@@ -143,6 +147,12 @@ class TileLangScheduling(SIMDScheduling):
             return f"the folded axis is not known before the kernel is written ({folded})"
         body = getattr(part, "_body", None)
         counts = getattr(body, "op_counts", None) or {}
+        if counts.get("scan", 0):
+            # A walk answers every point of the axis it walks, so the tile has
+            # to survive it and only one of them is written here.
+            if counts.get("scan", 0) != 1 or counts.get("store_reduction", 0):
+                return "the body walks the axis more than once"
+            return None
         if counts.get("store_reduction", 0) != 1 or counts.get("reduction", 0) != 1:
             return "the body folds more than one axis at once"
         if not TileLangScheduling._is_static(
