@@ -71,6 +71,9 @@ enum {
     kStateAttribute = 0,
     kStateGlobal = 1,
     kStateClosure = 2,
+    // A key of a mapping the plan holds: a parameter or buffer table, whose
+    // entries are not attributes of the module that owns them.
+    kStateMapping = 3,
 };
 
 //: A site whose recorded value is not a versioned tensor.
@@ -267,6 +270,19 @@ PyObject* state_attribute(PyObject* owner, PyObject* name) {
     return nullptr;
 }
 
+// The value a mapping site currently holds, or null for "nothing".  The plan
+// keeps the mapping itself alive, so a table that is read here is the one the
+// region was captured against; a table that is replaced instead is caught by
+// the attribute site that pins it.
+PyObject* state_mapping_value(const StateSite& site) {
+    if (site.owner == nullptr || site.name == nullptr) return nullptr;
+    if (!PyDict_Check(site.owner)) return nullptr;
+    PyObject* value = PyDict_GetItemWithError(site.owner, site.name);
+    if (value != nullptr) return value;
+    if (PyErr_Occurred()) PyErr_Clear();
+    return nullptr;
+}
+
 // The value a global or closure site currently holds, or null for "nothing".
 PyObject* state_shared_value(const StateSite& site) {
     if (site.kind == kStateClosure) {
@@ -300,6 +316,8 @@ bool state_plan_holds(const StatePlan& plan) {
     for (const StateSite& site : plan.sites) {
         PyObject* value = site.kind == kStateAttribute
                               ? state_attribute(site.owner, site.name)
+                          : site.kind == kStateMapping
+                              ? state_mapping_value(site)
                               : state_shared_value(site);
         if (value != site.value) return false;
         if (value == nullptr || site.version == kStateNotTensor) continue;
@@ -651,7 +669,8 @@ bool build_state_site(PyObject* item, StateSite* site) {
                 site->name = nullptr;
                 site->index = index;
             }
-        } else if (kind_of == kStateAttribute || kind_of == kStateGlobal) {
+        } else if (kind_of == kStateAttribute || kind_of == kStateGlobal ||
+                   kind_of == kStateMapping) {
             site->kind = static_cast<int>(kind_of);
             site->owner = Py_NewRef(owner);
             site->name = Py_NewRef(key);

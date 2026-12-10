@@ -1710,6 +1710,23 @@ def _build_state_certificate(
         )
         for module in modules
     ]
+    # A module's tensors are not attributes of it: they live in its parameter
+    # and buffer tables, which a read of ``module.weight`` reaches through the
+    # module's own lookup.  A certificate that only names attributes therefore
+    # cannot see a parameter swapped for another, and a replay taken against
+    # the old one would keep computing with it.  Each table is pinned by the
+    # attribute that holds it -- so replacing the table is caught too -- and
+    # every entry is certified by identity and, for a tensor, by version.
+    for module in modules:
+        for table_name in ("_parameters", "_buffers"):
+            table = getattr(module, table_name, None)
+            if not isinstance(table, dict):
+                continue
+            entries.append((0, module, table_name, table, True))
+            for name, value in table.items():
+                if not isinstance(name, str):
+                    continue
+                entries.append((3, table, name, value, True))
     return (tuple(module_part), tuple(entries))
 
 
