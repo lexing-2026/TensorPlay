@@ -18,6 +18,23 @@ __all__ = [
 ]
 
 
+def _install_folded_placeholder(root: Any, name: str) -> None:
+    """Make the folded attribute resolvable before folding produces it."""
+
+    if isinstance(root, dict):
+        root.setdefault(name, None)
+    else:
+        setattr(root, name, None)
+
+
+def _drop_copied_attr(module: GraphModule, name: str) -> None:
+    """Forget the placeholder copy so lookups reach the folded value."""
+
+    for table in (module._parameters, module._buffers, module._modules):
+        table.pop(name, None)
+    module.__dict__.pop(name, None)
+
+
 class FoldedGraphModule(GraphModule):
     """Graph module that evaluates a constant region on first invocation."""
 
@@ -29,7 +46,14 @@ class FoldedGraphModule(GraphModule):
         const_folded_attrs_name: str | None = None,
         device_for_folded_attrs: Any = "cpu",
     ) -> None:
+        prepared = const_subgraph is not None and const_folded_attrs_name is not None
+        if prepared:
+            _install_folded_placeholder(root, const_folded_attrs_name)
         super().__init__(root, graph)
+        if prepared:
+            # The value only exists after folding runs, so the module must
+            # resolve it through the root instead of the copy taken here.
+            _drop_copied_attr(self, const_folded_attrs_name)
         self.const_subgraph_module = (
             None if const_subgraph is None else GraphModule(root, const_subgraph)
         )
@@ -49,7 +73,10 @@ class FoldedGraphModule(GraphModule):
         if self.has_folding_been_run:
             raise RuntimeError("constant folding has already run")
         values = self.const_subgraph_module()
-        setattr(self.root, self.const_folded_attrs_name, values)
+        if isinstance(self.root, dict):
+            self.root[self.const_folded_attrs_name] = values
+        else:
+            setattr(self.root, self.const_folded_attrs_name, values)
         self.has_folding_been_run = True
 
 

@@ -82,7 +82,13 @@ def merge_matmul(in_mod: Any) -> GraphModule:
                 for index in range(len(products))
             ]
         for old, new in zip(products, replacements):
-            old.replace_all_uses_with(new)
+            # Rewire the users rather than replacing all uses at once: the
+            # merged chain lives next to the products' consumers, which is
+            # earlier than the products themselves, and the ordering check
+            # of a wholesale replacement would reject that. The rebuilt
+            # order below settles the final positions.
+            for user in list(old.users):
+                user.replace_input_with(old, new)
             graph_module.graph.erase_node(old)
         legalize_graph(graph_module)
     graph_module.graph.lint()
