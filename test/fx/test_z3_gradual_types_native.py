@@ -11,8 +11,22 @@ import pytest
 
 import tensorplay as tp
 from tensorplay.graph import symbolic_trace
+from tensorplay.graph.experimental.migrate_gradual_types.constraint import (
+    BinConstraintT,
+    DVar,
+    T,
+    TVar,
+)
 from tensorplay.graph.experimental.migrate_gradual_types.constraint_generator import (
     ConstraintGenerator,
+)
+from tensorplay.graph.experimental.migrate_gradual_types.constraint_transformation import (
+    transform_constraint,
+)
+from tensorplay.graph.experimental.migrate_gradual_types.operation import (
+    op_consistency,
+    op_matching,
+    op_precision,
 )
 from tensorplay.graph.experimental.migrate_gradual_types.transform_to_z3 import (
     evaluate_conditional_with_constraints,
@@ -444,3 +458,186 @@ def test_convolution_then_pooling_then_flattening_is_shaped():
     output = _tensor_of(traced, node, model)
     assert output.arg(0).arg(1) == 1
     assert output.arg(1).arg(1) == 4 * 4 * 4
+
+
+@pytest.mark.parametrize(
+    "left, right, satisfiable",
+    [
+        ([Dyn], [Dyn, Dyn], True),
+        ([2], [3], False),
+        ([1], [3, 4], True),
+        ([2, 3], [3], True),
+        ([2, 3], [4], False),
+        ([2, 1], [1, 3], True),
+    ],
+)
+def test_addition_broadcasts_or_is_rejected(left, right, satisfiable):
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType(left), y: TensorType(right)):
+            return tp.add(x, y)
+
+    result = _solve(symbolic_trace(M())).check()
+    assert (result == z3.sat) is satisfiable
+
+
+@pytest.mark.parametrize(
+    "left, right, expected",
+    [
+        ([1], [3, 4], [3, 4]),
+        ([2, 3], [3], [2, 3]),
+        ([2, 1], [1, 3], [2, 3]),
+    ],
+)
+def test_addition_reports_the_broadcast_shape(left, right, expected):
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType(left), y: TensorType(right)):
+            return tp.add(x, y)
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = [n for n in traced.graph.nodes if "add" in str(n.target)][0]
+    output = _tensor_of(traced, node, model)
+    assert [output.arg(index).arg(1) for index in range(len(expected))] == expected
+
+
+def test_addition_of_two_unknown_tensors_stays_satisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: Dyn, y: Dyn):
+            return tp.add(x, y)
+
+    assert _solve(symbolic_trace(M())).check() == z3.sat
+
+
+@pytest.mark.parametrize(
+    "index, expected",
+    [
+        ((None, None), [1, 1, 4, 4]),
+        ((None, slice(None, None, None), None, slice(None, None, None)), [1, 4, 1, 4]),
+        ((slice(None, None, None), slice(None, None, None)), [4, 4]),
+    ],
+)
+def test_indexing_with_new_axes_and_spans_keeps_the_rank(index, expected):
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([4, 4])):
+            return x[index]
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = [n for n in traced.graph.nodes if "getitem" in str(n.target)][0]
+    output = _tensor_of(traced, node, model)
+    assert [output.arg(position).arg(1) for position in range(len(expected))] == expected
+
+
+def test_comparing_a_queried_dimension_with_a_literal():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([Dyn, 4])):
+            return x.size()[-1] > 1
+
+    traced = symbolic_trace(M())
+    solver = _solve(traced)
+    assert solver.check() == z3.sat
+
+
+def test_comparing_a_tensor_with_a_literal_keeps_its_shape():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 3])):
+            return x > 1
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = [n for n in traced.graph.nodes if getattr(n.target, "__name__", "") == "gt"][0]
+    output = _tensor_of(traced, node, model)
+    assert output.arg(0).arg(1) == 2
+    assert output.arg(1).arg(1) == 3
+
+
+def test_masked_fill_keeps_the_shape():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 3])):
+            return x.masked_fill(x > 1, 0)
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = [n for n in traced.graph.nodes if "masked_fill" in str(n.target)][0]
+    output = _tensor_of(traced, node, model)
+    assert output.arg(0).arg(1) == 2
+    assert output.arg(1).arg(1) == 3
+
+
+def test_an_inferred_view_dimension_stays_free():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 4])):
+            return x.view(-1, 8)
+
+    assert _solve(symbolic_trace(M())).check() == z3.sat
+
+
+def test_flattening_merges_the_requested_dimensions():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 3, 4, 5])):
+            return x.flatten(1, 3)
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = [n for n in traced.graph.nodes if "flatten" in str(n.target)][0]
+    output = _tensor_of(traced, node, model)
+    assert output.arg(0).arg(1) == 2
+    assert output.arg(1).arg(1) == 3 * 4 * 5
+
+
+def test_flattening_an_unknown_span_becomes_unknown():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 3, Dyn, 5])):
+            return x.flatten(1, 3)
+
+    traced = symbolic_trace(M())
+    model = _model(traced)
+    node = [n for n in traced.graph.nodes if "flatten" in str(n.target)][0]
+    output = _tensor_of(traced, node, model)
+    assert output.arg(0).arg(1) == 2
+    assert output.arg(1).arg(0) == 0
+
+
+def test_flattening_over_an_out_of_range_span_is_unsatisfiable():
+    class M(tp.nn.Module):
+        def forward(self, x: TensorType([2, 3, Dyn])):
+            return x.flatten(10, 0)
+
+    assert _solve(symbolic_trace(M())).check() == z3.unsat
+
+
+def test_a_precise_unknown_is_not_restricted():
+    transformed, _ = transform_constraint(BinConstraintT(Dyn, TVar("x"), op_precision), 0)
+    assert transformed == T()
+
+
+def test_a_partially_known_type_gains_one_constraint_per_dimension():
+    transformed, _ = transform_constraint(
+        BinConstraintT(TensorType([1, Dyn, 3]), TVar("x"), op_precision), 0
+    )
+    # One precision constraint per dimension, the equality on the right-hand
+    # side, and a positivity constraint per dimension.
+    assert len(transformed.conjucts) == 7
+
+
+def test_matching_offers_a_dynamic_and_an_exact_branch():
+    transformed, _ = transform_constraint(
+        BinConstraintT(
+            TVar("x"),
+            TensorType([DVar("a"), DVar("b"), DVar("c"), DVar("d")]),
+            op_matching,
+        ),
+        0,
+    )
+    assert len(transformed.disjuncts) == 2
+
+
+def test_consistency_offers_one_branch_per_rank_plus_dynamic():
+    transformed, counter = transform_constraint(
+        BinConstraintT(TVar("x"), TensorType([DVar("a"), DVar("b")]), op_consistency), 0
+    )
+    assert len(transformed.disjuncts) == 5
+
+    # Rewriting the result again must not open new branches.
+    transformed, counter = transform_constraint(transformed, counter)
+    assert len(transformed.disjuncts) == 5
