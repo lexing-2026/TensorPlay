@@ -9583,8 +9583,37 @@ def view_as_complex(x: Any) -> Any:
     return TensorBox.create(ir.ComplexView.create(tp_ops.view_as_complex.default, x, None))
 
 
+def _deferred_assert(cond: Any, msg: Any) -> Any:
+    """A check on a value, made where that value is computed.
+
+    Whether the predicate holds is only known once the program runs, so the
+    check cannot be answered while the graph is built and must travel into the
+    code that produces the predicate: the body carries a device assertion and
+    hands the predicate back, which keeps the result a value the graph still
+    holds rather than a name nothing ever fills.
+    """
+
+    cond.realize()
+    cond = to_dtype(cond, tp.bool)
+    cond_loader = cond.make_loader()
+
+    def inner_fn(index):
+        value = cond_loader(index)
+        ops.device_assert_async(value, msg)
+        return value
+
+    assertion = Pointwise.create(
+        device=cond.get_device(),
+        dtype=cond.get_dtype(),
+        inner_fn=inner_fn,
+        ranges=list(cond.get_size()),
+    )
+    assertion.realize()
+    return assertion
+
+
 @register_lowering(tp_ops._assert_async.msg)
-def _assert_async(cond: Any, msg: Any) -> None:
+def _assert_async(cond: Any, msg: Any) -> Any:
     """A check that does not stop the program, deferred to the device.
 
     A check whose answer is not known while the graph is being built is asked
@@ -9592,18 +9621,19 @@ def _assert_async(cond: Any, msg: Any) -> None:
     program rather than of the one being built.
     """
 
-    return None
+    return _deferred_assert(cond, msg)
 
 
 @register_lowering(tp_ops._functional_assert_async.msg)
-def _functional_assert_async(t: Any, msg: Any) -> None:
+def _functional_assert_async(t: Any, msg: Any, dep_token: Any = None) -> Any:
     """A check on a value, deferred to the device.
 
     The value is not read while the graph is built -- the check is about what
-    the program will do -- so nothing is produced and nothing is read.
+    the program will do -- so the check is written into the code that produces
+    it, beside the token that says what it waits for.
     """
 
-    return None
+    return _deferred_assert(t, msg)
 
 
 #: A backward pass written as a walk over the forward pass's own choices is the
