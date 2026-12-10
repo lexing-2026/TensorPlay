@@ -118,6 +118,40 @@ Three things are worth knowing about that shape:
   `-inf`/`+inf` for a max/min), and the padding is dropped again by the same
   `if r == 0` guard.
 
+### A group that writes the row back
+
+A region whose answer is the row it folded — a normalised row, a softened one,
+`x - x.mean(dim=1, keepdim=True)` — is written into the same tile as the fill
+rather than out of its first column, because after the fold the answer belongs
+to every point of the row and every point is what the tile holds:
+
+```python
+for i, r in T.Parallel(1, 1024):
+    rowindex = bx * 1 + i
+    rindex = r
+    xindex = rindex + 1024 * (rowindex % 4096)
+    tmp5 = (in_ptr0[...] - folded0[i])
+    out_ptr0[...] = tmp5
+```
+
+Which axis was folded is not guessed from the shape: when a row of the tile
+could be folded along either axis, the two bodies' own read addresses are
+compared, and only an axis whose substitution makes them equal is used.
+
+### A group that folds more than once
+
+A row's mean and then its spread, or a max and the position that holds it, are
+several folds of one tile. Each fold keeps its own register, a body that reads
+one back reads the register rather than a buffer, and the tile is allocated
+once. A fold that answers a position is two folds of the same tile: the values
+one way and the positions the other, so that a tie settles on the first
+position that holds the answer.
+
+A body is a loop of its own, so a name written in one is gone in the next. A
+value that a later body reaches for is written into the line that reaches for
+it, which gives that line the value at the point it is itself written at; a
+value that only holds at one point of the fold is refused instead.
+
 ### What it refuses, and why
 
 A refusal is a decision taken before a kernel is written, and the region then
@@ -130,14 +164,15 @@ goes to the other writer. The list is short and every entry has a reason:
 - **Scans, sorts, bucketize, indirect indexing.** These are not elementwise
   bodies, and their order is part of their meaning; the template layer writes
   them.
-- **A fold whose epilogue still walks the folded axis, or covers more points
-  than the fold has outputs.** Once the fold has happened those points do not
-  exist: writing them would write one element of the fold per output. A body
-  like `x - x.mean(dim=1, keepdim=True)` asks for exactly that, so it is handed
-  over rather than written wrongly.
-- **A fold with more than one folded axis, a scalar result, or a value that
-  only exists inside the tile.** `prod`, `argmax` and the Welford statistics
-  have no form here yet and are refused by name.
+- **A fold whose epilogue covers neither the outputs nor the whole tile**, or
+  whose epilogue writes at a point of the folded axis. The first is a body that
+  answers some of the points and not others; the second writes one element of
+  the fold per output, which is what `x.mean(dim=1)` alone asks for.
+- **A fold with more than one folded axis, or a scalar result.** Folding two
+  axes at once is one flat run in this writer, so a body that folds them
+  separately is refused.
+- **`prod`.** The language folds a sum, a max and a min, and has no product
+  fold; `T.comm_reducer` is not accepted by its `reduce` in this version.
 - **Shapes not known at compile time.** The block decomposition needs a
   concrete element count.
 - **Operations with no form in this writer.** The set it has a form for is
@@ -161,6 +196,18 @@ same region (RTX 3090, TileLang 0.1.15):
 | row mean, 16384x4096 float32 | 303.2 µs | 301.8 µs | 99.5% |
 | row mean, 8192x8192 float16 | 153.6 µs | 151.6 µs | 98.7% |
 | row max, 4096x1024 float32 | 20.9 µs | 20.0 µs | 95.5% |
+| `layer_norm`, 4096x1024 | 42.0 µs | 40.8 µs | 97.2% |
+| `layer_norm`, 2048x4096 | 80.9 µs | 82.5 µs | 102.0% |
+| `log_softmax`, 4096x1024 | 41.9 µs | 40.7 µs | 97.0% |
+| `logsumexp`, 4096x1024 | 21.5 µs | 20.5 µs | 95.3% |
+| `softmax`, 4096x1024 | 41.3 µs | 41.3 µs | 100.1% |
+| RMS normalisation, 4096x1024 | 41.5 µs | 40.9 µs | 98.7% |
+| `x.var(dim=-1)`, 4096x1024 | 21.4 µs | 20.2 µs | 94.5% |
+| `x.argmax(dim=-1)`, 4096x1024 | 21.4 µs | 19.8 µs | 92.3% |
+
+`softmax` reads level because both writers reach the same template: the
+running-maximum softmax is a reduction this writer does not have a form for, so
+that region is handed over and both sides run the same kernel.
 
 The gap that is left is on groups small enough to sit in cache, where the
 whole measurement is a launch and a few microseconds of kernel: a single
