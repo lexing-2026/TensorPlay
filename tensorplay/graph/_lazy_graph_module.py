@@ -78,6 +78,9 @@ class _LazyGraphModule(GraphModule):
         self._lazy_needs_recompile = True
         self._compiled_forward = None
         self._compiled_impl = None
+        # An earlier realization may have installed a concrete ``forward`` on the
+        # instance; drop it so calls go back through the deferred path.
+        self.__dict__.pop("forward", None)
         return self._lazy_forward
 
     def real_recompile(self) -> Any:

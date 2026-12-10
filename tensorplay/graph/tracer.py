@@ -19,6 +19,7 @@ from ._utils import (
     extent_follows_data,
     gate_outcome,
 )
+from ._lazy_graph_module import _LazyGraphModule, _make_graph_module
 from .graph import Graph
 from .graph_module import GraphModule
 from .node import Node
@@ -601,6 +602,9 @@ class Tracer:
     def trace(
         self, root: Any, sample_inputs: Optional[Dict[str, Any]] = None
     ) -> "GraphModule":
+        # Retracing a deferred module reads its signature and graph, so settle
+        # the executor first instead of tracing the deferred placeholder.
+        _LazyGraphModule.force_recompile(root)
         self.root = root
         self.sample_inputs = dict(sample_inputs or {})
         tracer_token = _active_tracer.set(self)
@@ -710,7 +714,7 @@ class Tracer:
             parameter for parameter in parameters if parameter.name not in self.concrete_args
         ]
         specialized_signature = inspect.Signature(symbolic_parameters)
-        graph_module = GraphModule(root, self.graph, specialized_signature)
+        graph_module = _make_graph_module(root, self.graph, specialized_signature)
         graph_module._graph_attrs.update(self._graph_attrs)
         if self._samples:
             graph_module.meta["sample_inputs"] = dict(self._samples)

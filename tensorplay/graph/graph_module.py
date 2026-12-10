@@ -367,8 +367,10 @@ def _rebuild_graph_module(
     graph: Graph,
     signature: inspect.Signature | None,
     state: dict[str, Any],
+    cls: type["GraphModule"] | None = None,
 ) -> "GraphModule":
-    result = GraphModule(root, graph, signature)
+    # A deferred subclass round-trips as itself, so unpickling keeps deferring.
+    result = (cls or GraphModule)(root, graph, signature)
     result.__dict__.update(state)
     object.__setattr__(result, "_graph", graph)
     graph.owning_module = result
@@ -1833,7 +1835,13 @@ class GraphModule:
         state.pop("_graph", None)
         state.pop("_root", None)
         state.pop("forward", None)
-        return _rebuild_graph_module, (root, graph, self.signature, state)
+        return _rebuild_graph_module, (
+            root,
+            graph,
+            self.signature,
+            state,
+            type(self),
+        )
 
     def _deepcopy_init(self) -> Callable[..., None]:
         return GraphModule.__init__
