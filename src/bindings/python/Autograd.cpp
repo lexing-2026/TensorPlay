@@ -1777,11 +1777,15 @@ void init_autograd(py::module_& m) {
             return result;
         })
         .def_property_readonly("variable", [](const tensorplay::tpx::Node& self) -> std::optional<tensorplay::tpx::Tensor> {
+            // Only a leaf's accumulator owns a value.  A slot that was never
+            // filled reports None instead of an empty tensor: the caller asks
+            // "which tensor does this node accumulate into", and there is no
+            // answer to give.
             auto* acc = dynamic_cast<const tensorplay::tpx::AccumulateGrad*>(&self);
-            if (acc) {
-                return acc->value_;
+            if (acc == nullptr || !acc->value_.defined()) {
+                return std::nullopt;
             }
-            return std::nullopt;
+            return acc->value_;
         });
 
     py::module_ autograd = m.def_submodule("_autograd", "Autograd mechanism");
