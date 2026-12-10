@@ -49,6 +49,42 @@ inline void check_silu_mul_inputs(const Tensor& gate, const Tensor& up,
     }
 }
 
+// A thread walks 16-byte spans: a memory-bound elementwise pass reaches the
+// bandwidth roof only when each access moves a full transaction, and the packed
+// span also removes the per-element divide the scalar form pays to rebuild the
+// row and column of an element.
+template <typename T, typename Acc>
+union PackedSpan {
+    uint4 raw;
+    T element[16 / sizeof(T)];
+};
+
+template <typename T, typename Acc>
+__global__ void fused_silu_mul_span_kernel(const T* __restrict__ gate,
+                                           const T* __restrict__ up,
+                                           T* __restrict__ output,
+                                           int64_t spans) {
+    constexpr int kWidth = 16 / sizeof(T);
+    const int64_t start =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t span = start; span < spans; span += stride) {
+        PackedSpan<T, Acc> gate_span;
+        PackedSpan<T, Acc> up_span;
+        PackedSpan<T, Acc> out_span;
+        gate_span.raw = reinterpret_cast<const uint4*>(gate)[span];
+        up_span.raw = reinterpret_cast<const uint4*>(up)[span];
+        #pragma unroll
+        for (int i = 0; i < kWidth; ++i) {
+            const Acc x = static_cast<Acc>(gate_span.element[i]);
+            const Acc y = static_cast<Acc>(up_span.element[i]);
+            const Acc sigmoid = Acc(1) / (Acc(1) + ::exp(-x));
+            out_span.element[i] = static_cast<T>(x * sigmoid * y);
+        }
+        reinterpret_cast<uint4*>(output)[span] = out_span.raw;
+    }
+}
+
 template <typename T, typename Acc>
 __global__ void fused_silu_mul_kernel(const T* gate, const T* up, T* output,
                                       int64_t n) {
@@ -59,6 +95,38 @@ __global__ void fused_silu_mul_kernel(const T* gate, const T* up, T* output,
     const Acc y = static_cast<Acc>(up[i]);
     const Acc sigmoid = Acc(1) / (Acc(1) + ::exp(-x));
     output[i] = static_cast<T>(x * sigmoid * y);
+}
+
+// The packed layout keeps both branches in one row, so a span is two 16-byte
+// loads that never leave the row: the row and column of a span are rebuilt once
+// per span rather than once per element.
+template <typename T, typename Acc>
+__global__ void fused_silu_and_mul_span_kernel(const T* __restrict__ input,
+                                               T* __restrict__ output,
+                                               int64_t spans,
+                                               int64_t half_width) {
+    constexpr int kWidth = 16 / sizeof(T);
+    const int64_t start =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t span = start; span < spans; span += stride) {
+        const int64_t flat = span * kWidth;
+        const int64_t row = flat / half_width;
+        const int64_t base = row * (2 * half_width) + (flat - row * half_width);
+        PackedSpan<T, Acc> gate_span;
+        PackedSpan<T, Acc> up_span;
+        PackedSpan<T, Acc> out_span;
+        gate_span.raw = *reinterpret_cast<const uint4*>(input + base);
+        up_span.raw = *reinterpret_cast<const uint4*>(input + base + half_width);
+        #pragma unroll
+        for (int i = 0; i < kWidth; ++i) {
+            const Acc x = static_cast<Acc>(gate_span.element[i]);
+            const Acc y = static_cast<Acc>(up_span.element[i]);
+            const Acc sigmoid = Acc(1) / (Acc(1) + ::exp(-x));
+            out_span.element[i] = static_cast<T>(x * sigmoid * y);
+        }
+        *reinterpret_cast<uint4*>(output + flat) = out_span.raw;
+    }
 }
 
 template <typename T, typename Acc>
@@ -85,12 +153,24 @@ Tensor fused_silu_mul_typed(const Tensor& gate, const Tensor& up) {
         gate_c.device());
     if (gate_c.numel() == 0) return output;
     using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
+    constexpr int64_t kWidth = 16 / sizeof(T);
+    const int64_t total = gate_c.numel();
+    const int64_t spans = total / kWidth;
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((gate_c.numel() + 255) / 256));
-    fused_silu_mul_kernel<T, Acc><<<grid, block, 0,
-                                   getCurrentCUDAStream().stream()>>>(
-        gate_c.data_ptr<T>(), up_c.data_ptr<T>(), output.data_ptr<T>(),
-        gate_c.numel());
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+    if (spans > 0) {
+        const int64_t wanted = (spans + 255) / 256;
+        const dim3 grid(static_cast<unsigned>(wanted > 4096 ? 4096 : wanted));
+        fused_silu_mul_span_kernel<T, Acc><<<grid, block, 0, stream>>>(
+            gate_c.data_ptr<T>(), up_c.data_ptr<T>(), output.data_ptr<T>(), spans);
+    }
+    const int64_t tail = total - spans * kWidth;
+    if (tail > 0) {
+        const int64_t offset = spans * kWidth;
+        fused_silu_mul_kernel<T, Acc><<<1, static_cast<unsigned>(kWidth), 0, stream>>>(
+            gate_c.data_ptr<T>() + offset, up_c.data_ptr<T>() + offset,
+            output.data_ptr<T>() + offset, tail);
+    }
     checkCuda(cudaGetLastError(), "silu_mul CUDA kernel launch");
     return output;
 }
@@ -105,12 +185,23 @@ Tensor fused_silu_and_mul_typed(const Tensor& input, int64_t half_width) {
                                   input_c.device());
     if (output.numel() == 0) return output;
     using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
+    constexpr int64_t kWidth = 16 / sizeof(T);
     const dim3 block(256);
-    const dim3 grid(static_cast<unsigned>((output.numel() + 255) / 256));
-    fused_silu_and_mul_kernel<T, Acc><<<grid, block, 0,
-                                       getCurrentCUDAStream().stream()>>>(
-        input_c.data_ptr<T>(), output.data_ptr<T>(), output.numel(),
-        half_width);
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+    const int64_t total = output.numel();
+    if (half_width % kWidth == 0) {
+        // A span stays inside its row, so the packed layout can be walked without
+        // a tail case.
+        const int64_t spans = total / kWidth;
+        const int64_t wanted = (spans + 255) / 256;
+        const dim3 grid(static_cast<unsigned>(wanted > 4096 ? 4096 : wanted));
+        fused_silu_and_mul_span_kernel<T, Acc><<<grid, block, 0, stream>>>(
+            input_c.data_ptr<T>(), output.data_ptr<T>(), spans, half_width);
+        return output;
+    }
+    const dim3 grid(static_cast<unsigned>((total + 255) / 256));
+    fused_silu_and_mul_kernel<T, Acc><<<grid, block, 0, stream>>>(
+        input_c.data_ptr<T>(), output.data_ptr<T>(), total, half_width);
     checkCuda(cudaGetLastError(), "silu_and_mul CUDA kernel launch");
     return output;
 }
