@@ -28,7 +28,12 @@ def _assert_grads_match_eager(fn, args, policy, required=None, rtol=1e-5, atol=1
     result = build_aot(gm, sample_inputs=smap, required_grads=required, policy=policy, partitioner=partitioner, memory_budget=memory_budget)
     out, grads = result.value_and_grad(*args)
 
-    eager_args = [a.clone().requires_grad_(True) for a in args]
+    # An index is an argument of the program but not something a gradient
+    # flows into, so only the arguments that carry one are asked for it.
+    eager_args = [a.clone() for a in args]
+    for eager, arg in zip(eager_args, args):
+        if arg.dtype.is_floating_point:
+            eager.requires_grad_(True)
     eager_out = fn(*eager_args)
     if isinstance(eager_out, tp.Tensor):
         eager_out.sum().backward()
@@ -39,7 +44,8 @@ def _assert_grads_match_eager(fn, args, policy, required=None, rtol=1e-5, atol=1
         assert out.shape == eager_out.shape
     else:
         assert tuple(o.shape for o in out) == tuple(o.shape for o in eager_out)
-    for got, want in zip(grads.values(), [a.grad for a in eager_args]):
+    wanted = [a.grad for a in eager_args if a.grad is not None]
+    for got, want in zip(grads.values(), wanted):
         assert tp.allclose(got, want, rtol=rtol, atol=atol)
 
 
