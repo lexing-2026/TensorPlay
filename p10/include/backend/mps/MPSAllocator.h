@@ -41,6 +41,10 @@ class P10_API IMPSAllocator : public Allocator {
   virtual size_t getDriverAllocatedMemory() const = 0;
   // Recommended maximum total allocation for the current device.
   virtual size_t getRecommendedMaxMemory() const = 0;
+  // Caps this process at `fraction` times the device's recommended maximum
+  // working set; allocations past the cap fail with an out-of-memory error.
+  // Zero means no cap. Accepted range is [0, 2].
+  virtual void setMemoryFraction(double fraction) = 0;
   // How far, in megabytes, the live allocations still sit below the low
   // watermark limit used to detect memory pressure. Zero is the limit itself.
   virtual ssize_t getLowWatermarkValue() const = 0;

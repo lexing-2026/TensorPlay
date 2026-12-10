@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -69,9 +70,9 @@ class MPSAllocatorImpl final : public IMPSAllocator {
             [m_device heapBufferSizeAndAlignWithLength:1
                                               options:MTLResourceStorageModeShared]
                 .align),
-        m_low_watermark_limit(static_cast<size_t>(
-            kLowWatermarkRatio *
-            static_cast<double>([m_device recommendedMaxWorkingSetSize]))) {}
+        m_low_watermark_limit(0) {
+    m_low_watermark_limit = lowWatermarkLimit(1.0);
+  }
 
   ~MPSAllocatorImpl() override {
     emptyCache();
@@ -100,7 +101,20 @@ class MPSAllocatorImpl final : public IMPSAllocator {
     std::lock_guard<std::mutex> lock(m_mutex);
     const size_t aligned = alignUp(size);
     BufferBlock* block = findReusableBlock(aligned);
+    if (!block && m_total_allocated_memory + aligned > m_max_total_allowed_size) {
+      // Cached buffers still count against the budget, so bleed them first:
+      // the request may well fit in memory that is already reserved.
+      emptyCacheLocked();
+      block = findReusableBlock(aligned);
+    }
     if (!block) {
+      if (m_total_allocated_memory + aligned > m_max_total_allowed_size) {
+        TP_THROW(RuntimeError,
+                 "MPS backend out of memory: allocating ", aligned,
+                 " bytes would exceed the per-process limit of ",
+                 m_max_total_allowed_size,
+                 " bytes set by set_per_process_memory_fraction()");
+      }
       block = createBlock(aligned, size);
     }
     block->requested_size = size;
@@ -134,15 +148,7 @@ class MPSAllocatorImpl final : public IMPSAllocator {
 
   void emptyCache() override {
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto* block : m_available_buffers) {
-      m_ptr_to_block.erase(block->cpu_ptr);
-      [block->buffer release];
-      block->buffer = nil;
-      block->cpu_ptr = nullptr;
-      m_total_allocated_memory -= block->size;
-      delete block;
-    }
-    m_available_buffers.clear();
+    emptyCacheLocked();
   }
 
   void freeInactiveBuffers() const override {
@@ -192,6 +198,24 @@ class MPSAllocatorImpl final : public IMPSAllocator {
     return [m_device recommendedMaxWorkingSetSize];
   }
 
+  // Caps the process at `fraction` times the device's recommended working set.
+  // A request that would cross the cap is rejected after dropping every cached
+  // buffer, so the cap reflects memory that is actually in use.
+  void setMemoryFraction(double fraction) override {
+    if (!(fraction >= 0.0 && fraction <= 2.0)) {
+      TP_THROW(ValueError,
+               "MPS memory fraction must be in the [0, 2] range, got ",
+               fraction);
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_max_total_allowed_size =
+        fraction == 0.0
+            ? std::numeric_limits<size_t>::max()
+            : static_cast<size_t>(
+                  fraction *
+                  static_cast<double>([m_device recommendedMaxWorkingSetSize]));
+  }
+
   // How far, in megabytes, the live allocations still sit below the low
   // watermark. Zero is the limit itself: the device is under memory pressure
   // and work queued in the current command buffer should be committed.
@@ -219,6 +243,27 @@ class MPSAllocatorImpl final : public IMPSAllocator {
   // working set, so that a run only reads as pressurised once it has outgrown
   // the device by a wide margin.
   static constexpr double kLowWatermarkRatio = 1.4;
+
+  // Releases every cached buffer. Callers must hold `m_mutex`.
+  void emptyCacheLocked() {
+    for (auto* block : m_available_buffers) {
+      m_ptr_to_block.erase(block->cpu_ptr);
+      [block->buffer release];
+      block->buffer = nil;
+      block->cpu_ptr = nullptr;
+      m_total_allocated_memory -= block->size;
+      delete block;
+    }
+    m_available_buffers.clear();
+  }
+
+  // Low watermark implied by treating `fraction` of the device's recommended
+  // working set as the budget for this process.
+  size_t lowWatermarkLimit(double fraction) const {
+    return static_cast<size_t>(
+        kLowWatermarkRatio * fraction *
+        static_cast<double>([m_device recommendedMaxWorkingSetSize]));
+  }
 
   size_t alignUp(size_t nbytes) const {
     if (nbytes == 0) {
@@ -263,7 +308,9 @@ class MPSAllocatorImpl final : public IMPSAllocator {
 
   MTLDevice_t m_device;
   const size_t m_alignment;
-  const size_t m_low_watermark_limit;
+  size_t m_low_watermark_limit;
+  // Per-process ceiling on total Metal bytes, set by setMemoryFraction().
+  size_t m_max_total_allowed_size = std::numeric_limits<size_t>::max();
   mutable std::mutex m_mutex;
   std::set<BufferBlock*, decltype(&BufferBlock::Comparator)> m_available_buffers{
       &BufferBlock::Comparator};
