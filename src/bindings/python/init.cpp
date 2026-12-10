@@ -918,6 +918,15 @@ PYBIND11_MODULE(_C, m) {
 #endif
     });
 
+    // Compile-time support flag, kept apart from the runtime query above: that
+    // one is false both for a build without MPS code and for a machine whose
+    // Metal device cannot be used.
+#ifdef USE_MPS
+    m.attr("_has_mps") = true;
+#else
+    m.attr("_has_mps") = false;
+#endif
+
     // Thin bindings over the CUDA runtime for error reporting, profiler
     // capture control and device memory queries.  Only the entry points the
     // Python runtime layer needs; every call reports the raw cudaError_t so

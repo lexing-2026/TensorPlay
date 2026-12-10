@@ -966,6 +966,10 @@ void init_device(py::module_& m) {
         return tensorplay::mps::MPSDevice::getInstance()->getName();
     });
 
+    mps_mod.def("get_core_count", []() {
+        return tensorplay::mps::MPSDevice::getInstance()->getCoreCount();
+    });
+
     mps_mod.def("synchronize", [](int device) {
         tensorplay::mps::MPSGuard guard(device);
         tensorplay::mps::synchronizeAllMPSStreams(
@@ -994,6 +998,7 @@ void init_device(py::module_& m) {
     mps_mod.def("get_device_name", []() {
         throw std::runtime_error("MPS is not available");
     });
+    mps_mod.def("get_core_count", []() { return 0u; });
     mps_mod.def("synchronize", [](int) {
         throw std::runtime_error("MPS is not available");
     }, "device"_a = -1);
