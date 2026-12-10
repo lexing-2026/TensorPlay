@@ -251,6 +251,26 @@ class AsyncCompile:
         return pool
 
     @classmethod
+    def _live_process_pool(cls) -> AnyPool:
+        """The pool to submit to, replacing one whose workers are gone.
+
+        A worker sidecar can exit on its own -- a compiler crashed, the
+        machine was under pressure, the watchdog killed it -- and a closed
+        pool refuses every later job.  The work is not tied to the process
+        that was running it, so what the next compilation needs is another
+        sidecar, not a failure that outlives the crash.
+        """
+
+        pool = cls.process_pool()
+        if getattr(pool, "running", True):
+            return pool
+        log.warning("compile worker pool exited; starting another")
+        cls.process_pool.cache_clear()
+        cls._ready_future = None
+        _pool_set.discard(pool)
+        return cls.process_pool()
+
+    @classmethod
     def warm_pool(cls) -> None:
         if get_compile_threads() <= 1 or not _process_pool_allowed():
             return
@@ -288,7 +308,7 @@ class AsyncCompile:
         # pool creation so we don't launch the full pool of worker subprocesses until
         # we're sure they're needed.
         if not cls._ready_future:
-            cls._ready_future = cls.process_pool().submit(cls._get_ready)
+            cls._ready_future = cls._live_process_pool().submit(cls._get_ready)
         return cls._ready_future.done()
 
     @classmethod
@@ -309,7 +329,7 @@ class AsyncCompile:
         if config.triton.proton_profiling:
             return False
         if not cls._ready_future:
-            cls._ready_future = cls.process_pool().submit(cls._get_ready)
+            cls._ready_future = cls._live_process_pool().submit(cls._get_ready)
         try:
             cls._ready_future.result(timeout=timeout)
         except FuturesTimeoutError:
@@ -333,7 +353,7 @@ class AsyncCompile:
         """
         if not cls.use_process_pool():
             return
-        pool = cls.process_pool()
+        pool = cls._live_process_pool()
         if isinstance(pool, SubprocPool):
             pool.wakeup()
 
@@ -397,7 +417,7 @@ class AsyncCompile:
             extra_config = {
                 "use_static_triton_launcher": config.use_static_triton_launcher,
             }
-            task = self.process_pool().submit(
+            task = self._live_process_pool().submit(
                 _worker_compile_triton,
                 load_kernel,
                 extra_env,
