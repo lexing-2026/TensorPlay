@@ -218,10 +218,14 @@ class TileLangKernel(Kernel):
             # The threads are asked for a share of the tile, so the share has to
             # divide it: a tile that cannot be dealt out evenly leaves the
             # language no layout to choose, and it says so rather than choosing
-            # an uneven one.
-            self.threads = driver.fold_threads() or self._threads_for(
-                self.block * self._padded(self.rnumel), self.threads
-            )
+            # an uneven one.  A fold over a long axis is dealt out over more
+            # threads than a pointwise launch uses, so that no thread is left
+            # holding more of the tile than it can keep in registers.
+            dealt = self.block * self._padded(self.rnumel)
+            wanted = self.threads
+            while wanted < 1024 and dealt // wanted > 32:
+                wanted *= 2
+            self.threads = driver.fold_threads() or self._threads_for(dealt, wanted)
         #: The points one launch covers, folding included.
         self.space = self.numel * (self.rnumel or 1)
         #: The point of the space, as index arithmetic sees it.
@@ -278,18 +282,13 @@ class TileLangKernel(Kernel):
     def _outputs_per_tile(numel: int, rnumel: int) -> int:
         """How many outputs one launch folds, given how far each one folds.
 
-        The tile the fold is written over is outputs by the folded extent, and
-        it has to fit in the registers one launch has: about four thousand
-        elements is what a launch of a few hundred threads can hold with room
-        for the arithmetic on top of them.
+        One.  A launch per output is what puts the most work in flight, and it
+        leaves the fold a single row to reduce, so the threads that take part in
+        it are only the ones it has to speak across.  Folding several outputs
+        per launch was measured slower on every shape it was tried on.
         """
 
-        budget = 4096
-        per_output = max(1, budget // max(1, rnumel))
-        block = 1
-        while block * 2 <= per_output and block * 2 <= numel:
-            block *= 2
-        return max(1, min(block, 64))
+        return 1
 
     # -- the iteration space ----------------------------------------------
 

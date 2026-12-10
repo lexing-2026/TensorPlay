@@ -60,10 +60,13 @@ def enter_stream(
         return
 
     if pointer == 0:
-        # The default stream is the one both sides start on, so there is
-        # nothing to hand over and nothing to remember.
-        _frames.pop(device_index, None)
-        namespace.set_stream(namespace.default_stream(device_index))
+        # The default stream is the one both sides start on.  It is put back
+        # only when a stream of the compilation's own was handed over before,
+        # and the state is remembered either way: this is the ordinary case, so
+        # a launch on it must not do any work beyond naming it.
+        if known is not None:
+            namespace.set_stream(namespace.default_stream(device_index))
+        _frames[device_index] = (0, None)
         return
 
     stream = namespace.ExternalStream(pointer, device=device_index)
