@@ -343,7 +343,10 @@ class PythonKeyTracer(Tracer):
         self._constant_count += 1
         if self.root is None:
             self.root = _ConstantHolder()
-        setattr(self.root, name, tensor)
+        # The value is kept as a snapshot: the body works on real values, so a
+        # later in-place operation would otherwise rewrite a constant that
+        # earlier operations were recorded against.
+        setattr(self.root, name, tensor.clone() if _is_tensor(tensor) else tensor)
         node = self.graph.get_attr(name)
         self.track(tensor, node)
         return node
@@ -389,6 +392,10 @@ class PythonKeyTracer(Tracer):
         operation.
         """
 
+        frozen = self.frozen_constant(args, out)
+        if frozen is not None:
+            return frozen
+
         node = self.graph.create_node(
             "call_function",
             func,
@@ -420,6 +427,44 @@ class PythonKeyTracer(Tracer):
         else:
             node.meta["val"] = out
         return node
+
+    def depends_only_on_constants(self, node: Node) -> bool:
+        """Whether a node's value is fixed, needing nothing from the caller."""
+
+        if node.op == "get_attr":
+            return str(node.target).startswith("_tensor_constant")
+        if node.op != "call_function":
+            return False
+        values = list(node.args) + list(node.kwargs.values())
+        for value in values:
+            if isinstance(value, Node) and not self.depends_only_on_constants(value):
+                return False
+        return True
+
+    def frozen_constant(self, args: tuple[Any, ...], out: Any) -> Node | None:
+        """A constant an in-place operation just rewrote, folded into a new one.
+
+        The body runs on real values, so by the time the operation is recorded
+        the constant already holds its new contents.  Recording the operation
+        as well would apply the change on every call and each call would drift
+        further from the program; instead the new contents are frozen under a
+        fresh name and the operation leaves no node behind.  This only applies
+        where the changed value depends on nothing but constants, since then
+        its contents are part of the program rather than of its input.
+        """
+
+        if not _is_tensor(out) or not args or not _is_tensor(args[0]):
+            return None
+        if args[0]._impl_id != out._impl_id:
+            return None
+        entry = self.tensor_tracker.get(out._impl_id)
+        if not isinstance(entry, Node):
+            return None
+        if not self.depends_only_on_constants(entry):
+            return None
+        frozen = self._constant(out.clone())
+        self.tensor_tracker[out._impl_id] = frozen
+        return frozen
 
     def map_output(self, value: Any) -> Any:
         """Say what stands for each value the body returned.
