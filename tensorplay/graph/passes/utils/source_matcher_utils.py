@@ -43,6 +43,30 @@ def _node_source(node: Node) -> tuple[Any, str] | None:
     return value, str(node.meta.get("source_scope", ""))
 
 
+def _module_stack_source(node: Node, wanted: set[Any]) -> tuple[Any, str] | None:
+    """Resolve a node to a wanted module type through its module stack.
+
+    Flows that do not record a source function still record which nested
+    modules produced a node; the innermost entry names the leaf module.
+    """
+
+    if node.op != "call_function":
+        return None
+    stack = node.meta.get("nn_module_stack")
+    if not stack:
+        return None
+    scope, inner = list(stack.values())[-1]
+    for source in wanted:
+        if isinstance(source, type):
+            if isinstance(inner, type) and issubclass(inner, source):
+                return source, str(scope)
+            if isinstance(inner, str) and inner == f"{source.__module__}.{source.__qualname__}":
+                return source, str(scope)
+        elif inner == source:
+            return source, str(scope)
+    return None
+
+
 def get_source_partitions(
     graph: Graph,
     wanted_sources: list[Any],
@@ -51,15 +75,23 @@ def get_source_partitions(
     groups: dict[tuple[Any, str], list[Node]] = {}
     wanted = set(wanted_sources)
     for node in graph.nodes:
-        if filter_fn is not None and not filter_fn(node):
-            continue
         found = _node_source(node)
+        if found is None:
+            found = _module_stack_source(node, wanted)
         if found is None:
             continue
         source, scope = found
         if source not in wanted:
             continue
         groups.setdefault((source, scope), []).append(node)
+    if filter_fn is not None:
+        # A partition is only useful when every node in it is acceptable;
+        # dropping single nodes would leave a partition that cannot run.
+        groups = {
+            key: nodes
+            for key, nodes in groups.items()
+            if all(filter_fn(node) for node in nodes)
+        }
     result: dict[Any, list[SourcePartition]] = {}
     for (source, _scope), nodes in groups.items():
         inside = set(nodes)

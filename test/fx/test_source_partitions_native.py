@@ -183,18 +183,21 @@ def test_several_wanted_sources_each_get_their_partitions():
 # ---------------------------------------------------------------------------
 
 
-def test_filter_fn_drops_nodes_before_grouping():
+def test_filter_fn_rejects_a_partition_containing_a_filtered_node():
     graph = Graph()
     x = graph.placeholder("x")
-    kept = _mark(graph.call_function(operator.neg, (x,)), source=_Linear)
-    dropped = _mark(graph.call_function(operator.abs, (kept,)), source=_Linear)
-    graph.output(dropped)
+    neg = _mark(graph.call_function(operator.neg, (x,)), source=_Linear)
+    abs_ = _mark(graph.call_function(operator.abs, (neg,)), source=_Linear)
+    graph.output(abs_)
 
-    partition = get_source_partitions(
-        graph, [_Linear], filter_fn=lambda node: node.target is not operator.abs
-    )[_Linear][0]
-
-    assert _names(partition.nodes) == ["neg"]
+    # A partition has to be runnable as a unit, so one rejected node discards
+    # the partition instead of leaving a hole in it.
+    assert (
+        get_source_partitions(
+            graph, [_Linear], filter_fn=lambda node: node.target is not operator.abs
+        )
+        == {}
+    )
 
 
 def test_filter_fn_can_empty_out_a_source():
