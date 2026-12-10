@@ -41,7 +41,7 @@ namespace {
 // Codes sharing one block scale, and the widest activation the warp-per-row
 // schedule is launched for.
 constexpr int64_t kNvFp4BlockElems = 16;
-constexpr int kNvFp4MaxRows = 8;
+constexpr int kNvFp4MaxRows = 16;
 // Codes one lane consumes per step, so a warp step is 32 * 32 codes.
 constexpr int kNvFp4CodesPerLane = 32;
 constexpr int kNvFp4WarpsPerBlock = 8;
@@ -183,36 +183,35 @@ __global__ void nvFp4GemvKernel(const uint16_t* __restrict__ x,
 
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            // The same eight reduction positions for every row of the call.
-            float activation[8][kRows];
+            // One row's eight reduction positions at a time: the same window
+            // then serves every column the warp owns, and a wide batch does not
+            // need a window per row resident at once.
             #pragma unroll
             for (int row = 0; row < kRows; ++row) {
                 const uint4 packed_activation = *reinterpret_cast<const uint4*>(
                     x + static_cast<int64_t>(row) * reduction + base + 8 * i);
-                activation[0][row] = lowHalf<kBFloat16>(packed_activation.x);
-                activation[1][row] = highHalf<kBFloat16>(packed_activation.x);
-                activation[2][row] = lowHalf<kBFloat16>(packed_activation.y);
-                activation[3][row] = highHalf<kBFloat16>(packed_activation.y);
-                activation[4][row] = lowHalf<kBFloat16>(packed_activation.z);
-                activation[5][row] = highHalf<kBFloat16>(packed_activation.z);
-                activation[6][row] = lowHalf<kBFloat16>(packed_activation.w);
-                activation[7][row] = highHalf<kBFloat16>(packed_activation.w);
-            }
+                float activation[8];
+                activation[0] = lowHalf<kBFloat16>(packed_activation.x);
+                activation[1] = highHalf<kBFloat16>(packed_activation.x);
+                activation[2] = lowHalf<kBFloat16>(packed_activation.y);
+                activation[3] = highHalf<kBFloat16>(packed_activation.y);
+                activation[4] = lowHalf<kBFloat16>(packed_activation.z);
+                activation[5] = highHalf<kBFloat16>(packed_activation.z);
+                activation[6] = lowHalf<kBFloat16>(packed_activation.w);
+                activation[7] = highHalf<kBFloat16>(packed_activation.w);
 
-            #pragma unroll
-            for (int c = 0; c < kCols; ++c) {
-                const float scale = (i < 2) ? scale_low[c] : scale_high[c];
-                const uint32_t word = words[c][i];
                 #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    const int code_byte = static_cast<int>((word >> (8 * b)) & 0xffu);
-                    const float weight_low = magnitude[code_byte & 15] * scale;
-                    const float weight_high = magnitude[code_byte >> 4] * scale;
+                for (int c = 0; c < kCols; ++c) {
+                    const float scale = (i < 2) ? scale_low[c] : scale_high[c];
+                    const uint32_t word = words[c][i];
                     #pragma unroll
-                    for (int row = 0; row < kRows; ++row) {
+                    for (int b = 0; b < 4; ++b) {
+                        const int code_byte = static_cast<int>((word >> (8 * b)) & 0xffu);
+                        const float weight_low = magnitude[code_byte & 15] * scale;
+                        const float weight_high = magnitude[code_byte >> 4] * scale;
                         accumulator[c][row] =
-                            fmaf(activation[2 * b][row], weight_low, accumulator[c][row]);
-                        accumulator[c][row] = fmaf(activation[2 * b + 1][row], weight_high,
+                            fmaf(activation[2 * b], weight_low, accumulator[c][row]);
+                        accumulator[c][row] = fmaf(activation[2 * b + 1], weight_high,
                                                    accumulator[c][row]);
                     }
                 }
@@ -261,36 +260,68 @@ void launchNvFp4Gemv(const uint16_t* x, const uint8_t* packed,
                      cudaStream_t stream) {
     switch (rows) {
         case 1:
-            launchNvFp4Rows<kBFloat16, 1>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 1>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
             return;
         case 2:
-            launchNvFp4Rows<kBFloat16, 2>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 2>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
             return;
         case 3:
-            launchNvFp4Rows<kBFloat16, 3>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 3>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
             return;
         case 4:
-            launchNvFp4Rows<kBFloat16, 4>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 4>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
             return;
         case 5:
-            launchNvFp4Rows<kBFloat16, 5>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 5>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
             return;
         case 6:
-            launchNvFp4Rows<kBFloat16, 6>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 6>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
             return;
         case 7:
-            launchNvFp4Rows<kBFloat16, 7>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 7>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 8:
+            launchNvFp4Rows<kBFloat16, 8>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 9:
+            launchNvFp4Rows<kBFloat16, 9>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 10:
+            launchNvFp4Rows<kBFloat16, 10>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 11:
+            launchNvFp4Rows<kBFloat16, 11>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 12:
+            launchNvFp4Rows<kBFloat16, 12>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 13:
+            launchNvFp4Rows<kBFloat16, 13>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 14:
+            launchNvFp4Rows<kBFloat16, 14>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
+            return;
+        case 15:
+            launchNvFp4Rows<kBFloat16, 15>(x, packed, scales, global, out,
+                                            out_features, reduction, stream);
             return;
         default:
-            launchNvFp4Rows<kBFloat16, 8>(x, packed, scales, global, out, out_features,
-                                          reduction, stream);
+            launchNvFp4Rows<kBFloat16, 16>(x, packed, scales, global, out,
+                                           out_features, reduction, stream);
             return;
     }
 }
@@ -315,7 +346,7 @@ Tensor nvfp4Gemv(const Tensor& self, const Tensor& packed,
     TP_CHECK(self.size(1) == block_scales.size(1) * kNvFp4BlockElems,
              "nvfp4 gemv block scales do not match the reduction extent");
     TP_CHECK(self.size(0) >= 1 && self.size(0) <= kNvFp4MaxRows,
-             "nvfp4 gemv serves between one and eight activation rows");
+             "nvfp4 gemv serves between one and sixteen activation rows");
     TP_CHECK(self.size(1) % (kNvFp4CodesPerLane * 2) == 0,
              "nvfp4 gemv reduction extent must be a multiple of 64");
 

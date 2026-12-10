@@ -421,7 +421,7 @@ bool try_fp8_weight_gemv(const Tensor& self,
     if (mat2.size(0) != reduction) {
         return false;
     }
-    if (rows != 1 && rows != 2 && rows != 4 && rows != 8) {
+    if (rows != 1 && rows != 2 && rows != 4 && rows != 8 && rows != 16) {
         return false;
     }
     if (reduction < 256 || out_features < kFp8ColumnsPerBlock) {
@@ -516,8 +516,14 @@ bool try_fp8_weight_gemv(const Tensor& self,
                              out_ptr, partial_ptr, splits, out_dtype, e5m2,
                              reduction, out_features, stream);
             break;
-        default:
+        case 8:
             launchByDType<8>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        default:
+            launchByDType<16>(activation_ptr, weight_ptr, scale_a_ptr,
                              scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
                              out_ptr, partial_ptr, splits, out_dtype, e5m2,
                              reduction, out_features, stream);
