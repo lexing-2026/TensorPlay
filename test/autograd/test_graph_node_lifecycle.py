@@ -158,14 +158,22 @@ def test_cpp_tensor_hook_that_captures_the_node_frees_on_collection(device, back
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("backward", ["none", "backward", "retain_graph"])
-def test_python_node_hook_that_captures_nothing_frees_on_collection(device, backward):
-    a, b, marker, wrapper, marker_ref, node_ref = _graph_case(
-        device, True, "node", backward
-    )
-    del a, b, marker, wrapper
-    gc.collect()
-    assert marker_ref() is None
-    assert node_ref() is None
+def test_python_node_hook_that_captures_nothing_frees_by_refcount(device, backward):
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        # Keep the leaf alive to verify that saving it does not pin the graph.
+        a, b, marker, wrapper, marker_ref, node_ref = _graph_case(
+            device, True, "node", backward
+        )
+        ctx_ref = weakref.ref(wrapper._py_ctx)
+        del b, marker, wrapper
+        assert ctx_ref() is None
+        assert marker_ref() is None
+        assert node_ref() is None
+    finally:
+        if enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -215,7 +223,6 @@ def test_python_node_without_saved_tensors_frees_by_refcount(device):
     wrapper.register_hook(hook)
     node_ref = weakref.ref(wrapper)
     del a, b, wrapper, marker, hook
-    gc.collect()
     assert node_ref() is None
     assert marker_ref() is None
 
@@ -279,3 +286,52 @@ def test_retained_graph_keeps_the_node_after_backward(device):
     del a, b, wrapper
     gc.collect()
     assert node_ref() is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_context_with_output_attribute_is_collectable(device):
+    class SaveOutputAttribute(Function):
+        @staticmethod
+        def forward(ctx, x):
+            ctx.output = x * 2
+            return ctx.output
+
+        @staticmethod
+        def backward(ctx, grad):
+            return grad * 2
+
+    x = tp.ones(2, device=device, requires_grad=True)
+    y = SaveOutputAttribute.apply(x)
+    ctx_ref = weakref.ref(y.grad_fn._py_ctx)
+    y_ref = weakref.ref(y)
+    gc.collect()
+    assert y_ref() is y
+    assert ctx_ref() is y.grad_fn._py_ctx
+    del y
+    gc.collect()
+    assert y_ref() is None
+    assert ctx_ref() is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_downstream_output_keeps_custom_context_and_hook_alive(device):
+    x = tp.ones(2, device=device, requires_grad=True)
+    y = Mul.apply(x)
+    ctx_ref = weakref.ref(y.grad_fn._py_ctx)
+    calls = []
+
+    def hook(grad_inputs, grad_outputs):
+        calls.append(None)
+
+    handle = y.grad_fn.register_hook(hook)
+    z = y.sum()
+    del y
+    gc.collect()
+    assert ctx_ref() is not None
+    z.backward(retain_graph=True)
+    assert calls == [None]
+    assert x.grad.tolist() == [2.0, 2.0]
+    del z
+    assert ctx_ref() is None
+    handle.remove()
+    handle.remove()

@@ -6,38 +6,7 @@ import tensorplay
 import tensorplay._C._autograd as _autograd
 
 
-_BACKWARD_TWICE_MESSAGE = (
-    "Trying to backward through the graph a second time (or directly access "
-    "saved tensors after they have already been freed). Saved intermediate "
-    "values of the graph are freed when you call .backward() or "
-    "autograd.grad(). Specify retain_graph=True if you need to backward "
-    "through the graph a second time or if you need to access saved tensors "
-    "after calling backward."
-)
-
-
-def _current_saved_hooks_pair():
-    """Active (pack, unpack) pair from an enclosing saved_tensors_hooks
-    context, or None.  Late import avoids a graph<->function cycle."""
-    from .graph import _hook_stack
-
-    return _hook_stack[-1] if _hook_stack else None
-
-
-def _native_saved_hooks_active() -> bool:
-    return bool(getattr(
-        _autograd, "_saved_variable_hooks_active", lambda: False)())
-
-
-def _native_pack_saved_tensor(tensor):
-    return _autograd._pack_saved_tensor(tensor)
-
-
-def _native_unpack_saved_tensor(token):
-    return _autograd._unpack_saved_tensor(token)
-
-
-# build without them is loaded, the generic Python fallbacks run instead.
+# The fused entry handles flat positional calls.
 _FAST_GRAPH = hasattr(_autograd, "setup_custom_function_graph")
 _FAST_ATTACH = hasattr(_autograd, "PyNode") and hasattr(
     getattr(_autograd, "PyNode", None), "attach_outputs"
@@ -81,27 +50,6 @@ def _materialize(ctx, grads):
     return out
 
 
-def _make_backward(ctx, cls):
-    """Resolve the generic backward entry for ``ctx``.
-
-    All per-apply state (hooks, materialization flags, gradient arity)
-    lives on the context, so the entry reads it at backward time instead
-    of the forward pass building a closure per call.  The dispatcher holds
-    the context only weakly: a bound method stored on the context would
-    keep the context alive through its own attribute and turn every apply
-    into a collection-cycle.
-    """
-    context_ref = weakref.ref(ctx)
-
-    def backward(*grads):
-        context = context_ref()
-        if context is None:
-            raise RuntimeError("autograd context was released before backward")
-        return context._backward_entry(*grads)
-
-    return backward
-
-
 def _make_direct_backward(ctx, cls):
     """Bind a fixed custom backward without retaining its context cycle."""
 
@@ -140,14 +88,15 @@ class _Context:
     # only allocates the mutable holders (hooks, gradient metas, sets);
     # instance assignment shadows these on first write.
     materialize_grads = True
+    backward = None
     backward_fn = None
     _metadata = None
     requires_grad = False
     next_functions: tuple = ()
-    _saved_tensors: tuple = ()
-    _saved_anchors: tuple = ()
+    _saved_values = None
     _saved_released: bool = False
     _to_save_for_backward: tuple = ()
+    _to_save_for_forward: tuple = ()
     _outputs: tuple = ()
 
     def __init__(self):
@@ -161,23 +110,6 @@ class _Context:
         self._hooks: list = []
         self._prehooks: list = []
 
-    def __del__(self):
-        # Adoption, not teardown: the saved tensors stay untouched because a
-        # backward pass that has not run yet still reads them.  While saved
-        # tensors exist they carry this context back (``_tp_saved_ctx``), so
-        # reaching the finalizer means either the node is already gone or
-        # the node is owned from elsewhere without holding any of this
-        # context's tensors -- in both cases adopting (taking the node's
-        # keep-alive) is safe and cannot close a cycle the collector cannot
-        # see.
-        node_id = getattr(self, "_node_id", None)
-        if node_id is None:
-            return
-        try:
-            _autograd._adopt_node_if_needed(node_id, self)
-        except Exception:
-            pass
-
     @property
     def metadata(self):
         if self._metadata is None:
@@ -189,30 +121,10 @@ class _Context:
         return self._non_differentiable
 
     def release_saved(self) -> None:
-        """Let go of the tensors saved for backward.
-
-        A saved tensor is held for the backward pass that reads it, and that
-        pass is its last reader: once it has run, the value is the graph's
-        memory for nothing.  The engine knows when a graph is being kept for
-        another pass, so this is one call at the point where the engine stops
-        needing them, and a function whose backward may run again does not
-        make it.  The back-references each saved tensor carries to this
-        context (see :meth:`save_for_backward`) go with them.
-        """
-        anchors = getattr(self, "_saved_anchors", None)
-        if anchors:
-            for t in anchors:
-                if getattr(t, "_tp_saved_ctx", None) is self:
-                    try:
-                        del t._tp_saved_ctx
-                    except AttributeError:
-                        pass
-        self._saved_anchors = ()
-        self._saved_tensors = ()
+        """Release saved values when the engine stops retaining the graph."""
         self._saved_released = True
-        for name in ("_saved_versions", "_saved_native_tokens", "_saved_pack"):
-            if isinstance(getattr(self, name, None), tuple):
-                setattr(self, name, ())
+        self._saved_values = None
+        self._to_save_for_backward = ()
 
     def maybe_clear_saved_tensors(self) -> None:
         """Release saved values when this backward does not retain its graph."""
@@ -221,7 +133,7 @@ class _Context:
 
     @property
     def to_save(self):
-        return self._saved_tensors
+        return self._to_save_for_backward
 
     @to_save.setter
     def to_save(self, tensors):
@@ -245,14 +157,7 @@ class _Context:
         self._prehooks.append(hook)
 
     def _backward_entry(self, *grads):
-        """Engine-invoked backward: complete/mask the gradient tuple, run
-        prehooks, materialize missing grads, call the user formula, then
-        posthooks.  Every piece of state is read off this context so the
-        forward pass binds this method instead of building a closure."""
-        # Complete missing trailing slots with None before anything else.
-        # Output count is provided by the C++ fast path (which no longer
-        # stores the output tensors on ctx); fall back to the stored tuple
-        # for the slow path / materialize_grads=False case.
+        """Run gradient materialization, hooks, and the backward formula."""
         n_out = getattr(self, "_n_outputs", None)
         if n_out is None:
             n_out = len(self._outputs)
@@ -288,83 +193,20 @@ class _Context:
         return results
 
     def save_for_backward(self, *tensors):
-        r"""Saves given tensors to be accessed via ``ctx.saved_tensors`` in backward.
-
-        When a ``saved_tensors_hooks`` context is active, each tensor is
-        passed through the pack hook at save time (and through the unpack
-        """
-        for t in tensors:
-            if t is not None and not isinstance(t, tensorplay.Tensor):
-                raise TypeError(
-                    "save_for_backward only accepts Tensors or None")
-        # Each saved tensor carries this context back: the backward pass may
-        # still have to run after the caller drops the context, and a tensor
-        # that outlives it (a kept output, a live parameter) must keep the
-        # context -- with the backward entry and the saved state -- reachable.
-        # The reference is a plain instance attribute, so a context whose
-        # saved tensors all became unreachable collects together with them
-        # instead of pinning a dead graph.
-        anchors = tuple(t for t in tensors if t is not None)
-        for t in anchors:
-            t._tp_saved_ctx = self
-        self._saved_anchors = anchors
-        if _native_saved_hooks_active():
-            self._saved_native_tokens = tuple(
-                None if t is None else _native_pack_saved_tensor(t)
-                for t in tensors
-            )
-            self._saved_pack = None
-            self._saved_unpack = None
-            self._saved_tensors = tuple(None for _ in tensors)
-        else:
-            self._saved_native_tokens = None
-            pair = _current_saved_hooks_pair()
-            if pair is not None:
-                pack_fn, unpack_fn = pair
-                self._saved_pack = tuple(
-                    None if t is None else pack_fn(t) for t in tensors)
-                self._saved_unpack = unpack_fn
-            else:
-                self._saved_pack = None
-                self._saved_unpack = None
-            self._saved_tensors = tensors
-        if not _native_saved_hooks_active():
-            self._saved_versions = tuple(
-                None if t is None else t._version for t in tensors)
-        else:
-            self._saved_versions = tuple(None for _ in tensors)
+        """Save tensors or None for backward after the forward pass completes."""
+        for tensor in tensors:
+            if tensor is not None and not isinstance(tensor, tensorplay.Tensor):
+                raise TypeError("save_for_backward only accepts Tensors or None")
+        self._to_save_for_backward = tensors
 
     @property
     def saved_tensors(self):
-        r"""Returns saved tensors.
-
-        Raises if any saved tensor was modified in-place since saving,
-        """
+        """Return the saved tensors, checking their versions when unpacked."""
         if self._saved_released:
-            raise RuntimeError(_BACKWARD_TWICE_MESSAGE)
-        native_tokens = getattr(self, "_saved_native_tokens", None)
-        if native_tokens is not None:
-            return tuple(
-                None if token is None else _native_unpack_saved_tensor(token)
-                for token in native_tokens
-            )
-        tensors = self._saved_tensors
-        versions = getattr(self, "_saved_versions", ())
-        for t, v in zip(tensors, versions):
-            if t is None or v is None:
-                continue
-            if t._version != v:
-                raise RuntimeError(
-                    "one of the variables needed for gradient computation has "
-                    "been modified by an inplace operation: "
-                    f"[Tensor (version {t._version})] is at version "
-                    f"{t._version}; expected version {v} instead."
-                )
-        unpack_fn = getattr(self, "_saved_unpack", None)
-        packed = getattr(self, "_saved_pack", None)
-        if unpack_fn is not None and packed is not None:
-            return tuple(None if p is None else unpack_fn(p) for p in packed)
-        return tuple(tensors)
+            raise RuntimeError(_autograd._backward_twice_message())
+        if self._saved_values is None:
+            return self._to_save_for_backward
+        return self._saved_values.unpack()
 
     def save_for_forward(self, *tensors):
         r"""Saves given tensors for use in the ``vjp`` computation."""
@@ -380,11 +222,7 @@ class _Context:
         self.materialize_grads = value
 
     def mark_dirty(self, *args):
-        r"""Marks given tensors as modified in an in-place operation.
-
-        immediately (``_mark_dirty`` in python_function.cpp), so later
-        ``saved_tensors`` access and double-backward detect the mutation.
-        """
+        """Increment the version of tensors modified in place during forward."""
         for arg in args:
             if not isinstance(arg, tensorplay.Tensor):
                 raise RuntimeError("mark_dirty only accepts Tensor arguments")
@@ -441,9 +279,6 @@ def _maybe_process_forward_ad(cls, ctx, args, output):
     one-for-one.  Tangent reads stay disabled while ``jvp`` runs so the
     tangent arithmetic itself never re-enters forward propagation.
     """
-    if cls.jvp is _BASE_JVP:
-        return output
-
     grad_inputs = []
     any_fw = False
 
@@ -592,6 +427,7 @@ class Function(metaclass=FunctionMeta):
         entry; otherwise a generic Python fallback runs.
         """
         uses_setup_context = cls.setup_context is not _BASE_SETUP_CONTEXT
+        has_jvp = cls.jvp is not _BASE_JVP
         grad_enabled = _autograd.is_grad_enabled()
 
         # Containers need the flattening fallback below; the fused helper
@@ -604,19 +440,26 @@ class Function(metaclass=FunctionMeta):
 
         # ---- C++ boundary: ONE crossing ----
         if _APPLY_ALL is not None and flat and not kwargs and grad_enabled:
-            output, ctx, needs, executable, fn = _APPLY_ALL(
+            direct_backward = getattr(cls, "_tensorplay_direct_backward", False)
+            applied = _APPLY_ALL(
                 _Context,
                 cls.forward,
                 cls.setup_context if uses_setup_context else None,
                 args,
                 cls.backward,
-                cls._node_name)
-            if executable and getattr(
-                    cls, "_tensorplay_direct_backward", False):
+                cls._node_name,
+                has_jvp,
+                direct_backward)
+            if not has_jvp and not direct_backward:
+                return applied
+            output, ctx, _, executable, fn = applied
+            if executable and direct_backward:
                 ctx.backward = _make_direct_backward(ctx, cls)
-            if cls.jvp is _BASE_JVP:
-                return output
-            return _maybe_process_forward_ad(cls, ctx, args, output)
+            if has_jvp:
+                output = _maybe_process_forward_ad(cls, ctx, args, output)
+                if executable:
+                    fn._save_tensors()
+            return output
 
         fast = (
             _FAST_GRAPH and _RUN_FWD is not None and _FAST_ATTACH
@@ -677,7 +520,9 @@ class Function(metaclass=FunctionMeta):
                 cls.setup_context(ctx, args, output)
 
         if not executable:
-            return _maybe_process_forward_ad(cls, ctx, args, output)
+            if has_jvp:
+                output = _maybe_process_forward_ad(cls, ctx, args, output)
+            return output
 
         # choice (possibly set inside setup_context) to the ENGINE, so
         # zero-filling of missing gradient slots happens in C++.
@@ -744,12 +589,12 @@ class Function(metaclass=FunctionMeta):
 
             attach_all(output)
 
-        ctx.backward = (
-            _make_direct_backward(ctx, cls)
-            if getattr(cls, "_tensorplay_direct_backward", False)
-            else _make_backward(ctx, cls)
-        )
-        return _maybe_process_forward_ad(cls, ctx, args, output)
+        if getattr(cls, "_tensorplay_direct_backward", False):
+            ctx.backward = _make_direct_backward(ctx, cls)
+        if has_jvp:
+            output = _maybe_process_forward_ad(cls, ctx, args, output)
+        fn._save_tensors()
+        return output
 
 
 # Base-class markers for the per-call style checks in apply; module-level

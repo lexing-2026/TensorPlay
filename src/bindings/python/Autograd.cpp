@@ -1,5 +1,6 @@
 #include "python_bindings.h"
 #include "PythonRuntime.h"
+#include "CPythonBridge.h"
 #include "Node.h"
 #include "AccumulateGrad.h"
 #include "Autograd.h"
@@ -15,8 +16,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <mutex>
-#include <unordered_map>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -550,11 +549,6 @@ public:
 private:
     PyObjectRef pack_;
     PyObjectRef unpack_;
-};
-
-struct SavedTensorToken {
-    std::shared_ptr<tensorplay::tpx::SavedVariableHooks> hooks;
-    std::shared_ptr<void> packed;
 };
 
 class NativeCheckpointFrame final
@@ -1225,8 +1219,9 @@ struct ApplyAttrNames {
     PyObject* engine_materializes = nullptr;
     PyObject* n_outputs = nullptr;
     PyObject* materialize_grads = nullptr;
-    PyObject* node_id = nullptr;
-    PyObject* saved_anchors = nullptr;   // "_saved_anchors"
+    PyObject* to_save = nullptr;
+    PyObject* saved_values = nullptr;
+    PyObject* saved_for_forward = nullptr;
 };
 ApplyAttrNames g_apply_names;
 
@@ -1239,8 +1234,9 @@ void init_apply_attr_names() {
     g_apply_names.engine_materializes = PyUnicode_InternFromString("_engine_materializes");
     g_apply_names.n_outputs = PyUnicode_InternFromString("_n_outputs");
     g_apply_names.materialize_grads = PyUnicode_InternFromString("materialize_grads");
-    g_apply_names.node_id = PyUnicode_InternFromString("_node_id");
-    g_apply_names.saved_anchors = PyUnicode_InternFromString("_saved_anchors");
+    g_apply_names.to_save = PyUnicode_InternFromString("_to_save_for_backward");
+    g_apply_names.saved_values = PyUnicode_InternFromString("_saved_values");
+    g_apply_names.saved_for_forward = PyUnicode_InternFromString("_to_save_for_forward");
 }
 
 // Borrowed-value setattr for pre-interned names; errors propagate as
@@ -1265,125 +1261,110 @@ inline bool get_attr_flag(PyObject* obj, PyObject* name) {
 }
 } // namespace
 
-class PyNode;
+struct SavedFunctionValues {
+    struct Slot {
+        tensorplay::tpx::SavedVariable value;
+        std::optional<uint32_t> output_nr;
+        tensorplay::tpx::Edge input_edge;
+    };
 
-// Live nodes from the fused custom-apply paths, keyed by the handle
-// recorded on the Python context.  The context itself only holds this
-// integer: a strong context-to-node edge would let any context that saved
-// an output tensor pin the node (and through it the output) in a cycle
-// the Python collector cannot see through the C++ shared_ptr.  When a
-// context is finalized while its node is still owned elsewhere -- a live
-// output, an in-flight backward -- the finalizer adopts the node here,
-// moving the keep-alive onto the context so the backward entry can still
-// reach it.
-std::mutex g_live_py_nodes_mutex;
-std::unordered_map<int64_t, PyNode*> g_live_py_nodes;
-int64_t g_next_py_node_id = 1;
+    std::weak_ptr<tensorplay::tpx::Node> owner;
+    std::vector<Slot> slots;
 
-// Drop an owning Python reference during node teardown: never touch a
-// dead interpreter, and take the GIL only when the calling thread does
-// not already hold it.
-void py_node_decref(py::object& obj) {
-    PyObject* raw = obj.release().ptr();
-    if (raw == nullptr) return;
-    if (!tensorplay::python_c::interpreter_active()) return;
-    if (PyGILState_Check()) {
-        Py_DECREF(raw);
-        return;
+    py::tuple unpack() const {
+        auto node = owner.lock();
+        py::tuple values(slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto& slot = slots[i];
+            Tensor value = slot.value.unpack();
+            if (value.defined() && slot.output_nr && node) {
+                const Tensor tangent = tensorplay::tpx::impl::fw_grad(value, 0);
+                value = value.detach();
+                tensorplay::tpx::impl::set_grad_fn(value, node, *slot.output_nr);
+                if (tangent.defined()) {
+                    tensorplay::tpx::impl::set_fw_grad(value, tangent, 0, false);
+                }
+            } else if (value.defined() && slot.input_edge.is_valid()) {
+                value = value.detach();
+                tensorplay::tpx::impl::set_grad_fn(
+                    value, slot.input_edge.function, slot.input_edge.input_nr);
+            }
+            if (value.defined()) {
+                PyObject* wrapped = tensorplay::python_c::tpx_py_wrap(value);
+                if (!wrapped) throw py::error_already_set();
+                values[i] = py::reinterpret_steal<py::object>(wrapped);
+            } else {
+                values[i] = py::none();
+            }
+        }
+        return values;
     }
-    py::gil_scoped_acquire gil;
-    Py_DECREF(raw);
-}
+};
 
-// Custom Node for Python-defined Autograd Functions
+// The graph owns its Python context for as long as it can execute this node.
 class PyNode : public tensorplay::tpx::Node {
 public:
-    explicit PyNode(py::object py_ctx) {
-        // The node holds its context only weakly.  A strong member here
-        // would close, for any context that saved an output tensor, a
-        // context -> output -> this node -> context cycle the Python
-        // collector cannot see through; the strong reference comes back
-        // through adopt() when the context is finalized while the node is
-        // still owned elsewhere.
-        PyObject* ref = PyWeakref_NewRef(py_ctx.ptr(), nullptr);
-        if (ref == nullptr) {
-            throw py::error_already_set();
-        }
-        ctx_ref_ = py::reinterpret_steal<py::object>(ref);
-        adopted_ = py::none();
-        {
-            std::lock_guard<std::mutex> lock(g_live_py_nodes_mutex);
-            registry_id_ = g_next_py_node_id++;
-            g_live_py_nodes.emplace(registry_id_, this);
-        }
-        // The context carries the handle instead of the node: its
-        // finalizer uses the handle to find this node and decide whether
-        // the node still needs a keeper.
-        PyObject* handle = PyLong_FromLongLong(registry_id_);
-        if (handle == nullptr) {
-            std::lock_guard<std::mutex> lock(g_live_py_nodes_mutex);
-            g_live_py_nodes.erase(registry_id_);
-            throw py::error_already_set();
-        }
-        try {
-            set_attr(py_ctx.ptr(), g_apply_names.node_id, handle);
-        } catch (...) {
-            std::lock_guard<std::mutex> lock(g_live_py_nodes_mutex);
-            g_live_py_nodes.erase(registry_id_);
-            Py_DECREF(handle);
-            throw;
-        }
-        Py_DECREF(handle);
-    }
+    explicit PyNode(py::handle ctx) : ctx_(ctx.ptr()) { Py_INCREF(ctx_); }
 
     ~PyNode() {
-        // Leave the registry before dropping the Python references: a
-        // finalizer they may trigger looks this node up by handle and must
-        // not find a half-destroyed entry.
-        {
-            std::lock_guard<std::mutex> lock(g_live_py_nodes_mutex);
-            g_live_py_nodes.erase(registry_id_);
+        if (!tensorplay::python_c::interpreter_active()) return;
+        if (PyGILState_Check()) {
+            Py_DECREF(ctx_);
+        } else {
+            py::gil_scoped_acquire gil;
+            Py_DECREF(ctx_);
         }
-        py_node_decref(adopted_);
-        py_node_decref(ctx_ref_);
     }
 
-    // Borrowed pointer to the adopted context, or null.  Traversal uses it
-    // to report the strong edge this node holds after the context's finalizer
-    // handed it over; resolving the weak reference there would run Python
-    // code while the collector walks the object graph.
-    PyObject* adopted_pyobject() const {
-        return adopted_.is_none() ? nullptr : adopted_.ptr();
-    }
+    PyObject* context_ptr() const { return ctx_; }
 
-    // The wrapped context, honoring an adoption.  Raises when neither the
-    // adoption slot nor the weak reference resolves, so a caller surfaces
-    // a clear error instead of silently running against a dead context.
-    py::object resolve_ctx() const {
-        if (!adopted_.is_none()) {
-            return adopted_;
+    py::object ctx() const { return py::reinterpret_borrow<py::object>(ctx_); }
+
+    void save_tensors() {
+        py::object forward_values = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(ctx_, g_apply_names.saved_for_forward));
+        if (!forward_values) {
+            if (!PyErr_ExceptionMatches(PyExc_AttributeError)) throw py::error_already_set();
+            PyErr_Clear();
+        } else if (PyTuple_Check(forward_values.ptr()) &&
+                   PyTuple_GET_SIZE(forward_values.ptr()) > 0) {
+            set_attr(ctx_, g_apply_names.saved_for_forward, py::tuple().ptr());
         }
-        PyObject* result = PyObject_CallNoArgs(ctx_ref_.ptr());
-        if (result == nullptr) {
+        py::object pending = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(ctx_, g_apply_names.to_save));
+        if (!pending) {
+            if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                PyErr_Clear();
+                return;
+            }
             throw py::error_already_set();
         }
-        py::object ctx = py::reinterpret_steal<py::object>(result);
-        if (ctx.is_none()) {
-            throw std::runtime_error(
-                "the autograd context of this node is no longer alive");
+        auto tensors = pending.cast<py::tuple>();
+        if (tensors.empty()) return;
+
+        SavedFunctionValues saved;
+        saved.owner = weak_from_this();
+        saved.slots.reserve(tensors.size());
+        auto hooks = tensorplay::tpx::current_saved_variable_hooks();
+        const bool python_hooks = dynamic_cast<PythonSavedVariableHooks*>(hooks.get()) != nullptr;
+        for (py::handle item : tensors) {
+            auto& slot = saved.slots.emplace_back();
+            if (item.is_none()) continue;
+            const auto& tensor = py::cast<const Tensor&>(item);
+            if (!tensor.defined()) continue;
+            auto fn = tensorplay::tpx::impl::grad_fn(tensor);
+            const bool is_output = fn.get() == this;
+            if (is_output) {
+                slot.output_nr = tensorplay::tpx::impl::output_nr(tensor);
+            } else if (python_hooks && tensor.requires_grad()) {
+                auto edges = tensorplay::tpx::collect_next_edges(tensor);
+                if (!edges.empty()) slot.input_edge = std::move(edges.front());
+            }
+            slot.value.save(tensor, is_output);
         }
-        return ctx;
+        set_attr(ctx_, g_apply_names.saved_values, py::cast(std::move(saved)).ptr());
+        set_attr(ctx_, g_apply_names.to_save, py::tuple().ptr());
     }
-
-    // Called from the context's finalizer while the node is still owned
-    // elsewhere.  Taking the context strongly here resurrects it, which
-    // finalization permits, and keeps the context alive exactly as long
-    // as the node itself lives.
-    void adopt(py::object ctx) { adopted_ = std::move(ctx); }
-
-    // Number of external owners (live outputs, engine queues).  Zero means
-    // the node is dying on its own and must not be pinned by an adoption.
-    long owner_count() const { return weak_from_this().use_count(); }
 
     // Backward input slots correspond to forward OUTPUTS for custom
     // this node's incoming gradient buffer by the attached output count.
@@ -1402,63 +1383,51 @@ public:
         py::gil_scoped_acquire gil;
         if (kTrace) fprintf(stderr, "[tp-engine] PyNode: GIL acquired, calling backward\n");
 
-        // Convert C++ grads to a positional args TUPLE directly (no
-        // intermediate py::list): one allocation, PyTuple_SET_ITEM fills.
-        size_t n_in = inputs.size();
-        py::tuple py_inputs(static_cast<Py_ssize_t>(n_in));
-        for (size_t i = 0; i < n_in; ++i) {
-            if (inputs[i].defined()) {
-                py_inputs[i] = py::cast(inputs[i]);
-            } else {
-                py_inputs[i] = py::none();
-            }
+        py::tuple py_inputs(inputs.size());
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            py::object grad = inputs[i].defined()
+                ? py::cast(std::move(inputs[i])) : py::none();
+            PyTuple_SET_ITEM(py_inputs.ptr(), i, grad.release().ptr());
         }
         inputs.clear();
 
-        // Call backward on the context object.  One lookup covers both the
-        // presence check and the invocation (a missing attribute is turned
-        // into the runtime error below, matching the previous hasattr gate).
-        py::object ctx;
-        try {
-            ctx = resolve_ctx();
-        } catch (const std::runtime_error&) {
-            throw std::runtime_error(
-                "the context of this autograd node is no longer alive; "
-                "its backward pass cannot run");
+        // A custom dispatcher is optional; the usual entry is a method on
+        // the context class. Resolve it only when the engine calls it.
+        py::object entry = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(ctx_, g_apply_names.backward));
+        if (!entry && PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+        } else if (!entry) {
+            throw py::error_already_set();
         }
-        py::object backward_fn;
-        try {
-            backward_fn = ctx.attr("backward");
-        } catch (const py::error_already_set&) {
-            // Fast paths leave the dispatcher unset; the class entry is a
-            // plain function, so resolving it here binds a temporary method
-            // instead of parking one on the context.
-            try {
-                backward_fn = ctx.attr("_backward_entry");
-            } catch (const py::error_already_set&) {
-                throw std::runtime_error(
-                    "PyNode context object has no 'backward' method");
-            }
+        if (!entry || entry.is_none()) {
+            entry = py::reinterpret_steal<py::object>(
+                PyObject_GetAttr(ctx_, g_apply_names.backward_entry));
+            if (!entry) throw py::error_already_set();
         }
-        py::object result_obj = backward_fn(*py_inputs);
-        if (std::getenv("TP_ENGINE_TRACE")) fprintf(stderr, "[tp-engine] PyNode: backward returned\n");
+        py::object result_obj = py::reinterpret_steal<py::object>(
+            PyObject_CallObject(entry.ptr(), py_inputs.ptr()));
+        if (!result_obj) throw py::error_already_set();
+        if (kTrace) fprintf(stderr, "[tp-engine] PyNode: backward returned\n");
 
         tensorplay::tpx::variable_list results;
-
-        if (result_obj.is_none()) {
-            return results;
-        } else if (py::isinstance<Tensor>(result_obj)) {
+        if (result_obj.is_none()) return results;
+        if (fast_is_tensor(result_obj.ptr())) {
             results.push_back(py::cast<Tensor>(result_obj));
-        } else if (py::isinstance<py::sequence>(result_obj)) {
-            for (auto item : py::cast<py::sequence>(result_obj)) {
-                if (item.is_none()) {
-                    results.push_back(Tensor());
-                } else {
-                    results.push_back(py::cast<Tensor>(item));
-                }
-            }
-        } else {
-            throw std::runtime_error("backward must return a Tensor, a sequence of Tensors, or None");
+            return results;
+        }
+        if (!PySequence_Check(result_obj.ptr())) {
+            throw std::runtime_error(
+                "backward must return a Tensor, a sequence of Tensors, or None");
+        }
+        py::object sequence = py::reinterpret_steal<py::object>(
+            PySequence_Fast(result_obj.ptr(), "invalid backward result"));
+        if (!sequence) throw py::error_already_set();
+        Py_ssize_t size = PySequence_Fast_GET_SIZE(sequence.ptr());
+        results.reserve(size);
+        for (Py_ssize_t i = 0; i < size; ++i) {
+            py::handle item(PySequence_Fast_GET_ITEM(sequence.ptr(), i));
+            results.push_back(item.is_none() ? Tensor() : py::cast<Tensor>(item));
         }
 
         return results;
@@ -1472,8 +1441,8 @@ public:
         }
         py::gil_scoped_acquire gil;
         try {
-            py::object ctx = resolve_ctx();
-            py::object label = py::getattr(ctx, "_node_name", py::none());
+            py::object context = ctx();
+            py::object label = py::getattr(context, "_node_name", py::none());
             if (label.is_none()) {
                 return "PyNode";
             }
@@ -1484,41 +1453,17 @@ public:
         }
     }
 
-    // A context holds what its backward pass will read, and that pass is the
-    // last reader.  The engine releases a node's variables once the graph is
-    // no longer kept; a context's saved tensors are the node's variables for
-    // a function-backed node, so they are released here rather than left for
-    // the context to be collected -- which a caller holding an output keeps
-    // alive for as long as the graph is reachable.
     void release_variables() override {
         if (tensorplay::python_c::interpreter_active()) {
             py::gil_scoped_acquire gil;
-            try {
-                py::object ctx = resolve_ctx();
-                py::object release = py::getattr(ctx, "release_saved", py::none());
-                if (!release.is_none()) {
-                    try {
-                        release();
-                    } catch (const py::error_already_set&) {
-                        PyErr_Clear();
-                    }
-                }
-            } catch (const std::runtime_error&) {
-                // The context is already gone, so it released its own saved
-                // state when it died.
-            }
+            py::object release = py::getattr(ctx(), "release_saved", py::none());
+            if (!release.is_none()) release();
         }
         tensorplay::tpx::Node::release_variables();
     }
 
-    // Weak reference to the context (never a strong edge; see the ctor).
-    py::object ctx_ref_;
-    // Strong reference taken back from the context's finalizer while the
-    // node is still owned elsewhere.
-    py::object adopted_;
-    int64_t registry_id_ = 0;
-public:
-    py::object ctx() const { return resolve_ctx(); }
+private:
+    PyObject* ctx_;
 };
 
 // One live node hook: the flag lets a handle deactivate it while the closure
@@ -1639,34 +1584,32 @@ extern "C" void node_tp_dealloc(PyObject* self) {
     py::detail::pybind11_object_dealloc(self);
 }
 
-extern "C" int node_tp_traverse(PyObject* self, visitproc visit, void* arg) {
-    PyObject_VisitManagedDict(self, visit, arg);
-    Py_VISIT(Py_TYPE(self));
-    auto* node = node_from_py(self);
-    // Only the wrapper itself owns the node now: everything a captured hook
-    // can reach is about to become unreachable, so report it.  While a tensor
-    // still owns the node, the node and its hooks must stay.
-    if (node != nullptr && node->weak_from_this().use_count() == 1) {
-        if (auto st = std::static_pointer_cast<NodeHookPyState>(node->py_hook_state())) {
-            for (PyObject* weak : st->weakrefs) {
-                PyObject* target = PyWeakref_GetObject(weak);
-                if (target != nullptr && target != Py_None) Py_VISIT(target);
-            }
-        }
-        // A Python Function node owns its context after the context's
-        // finalizer adopts it.  Report that edge too, otherwise the
-        // context (and the hooks it carries) looks rooted from outside.
-        if (auto* py_node = dynamic_cast<PyNode*>(node)) {
-            PyObject* ctx = py_node->adopted_pyobject();
-            if (ctx != nullptr) Py_VISIT(ctx);
+int visit_node_python_references(
+    const tensorplay::tpx::Node& node, visitproc visit, void* arg) {
+    if (auto* py_node = dynamic_cast<const PyNode*>(&node)) {
+        Py_VISIT(py_node->context_ptr());
+    }
+    if (auto state = std::static_pointer_cast<NodeHookPyState>(node.py_hook_state())) {
+        for (PyObject* weak : state->weakrefs) {
+            PyObject* target = PyWeakref_GetObject(weak);
+            if (target != Py_None) Py_VISIT(target);
         }
     }
     return 0;
 }
 
-extern "C" int node_tp_clear(PyObject* self) {
-    PyObject_ClearManagedDict(self);
+extern "C" int node_tp_traverse(PyObject* self, visitproc visit, void* arg) {
+    if (int result = py::detail::pybind11_traverse(self, visit, arg)) return result;
+    auto* node = node_from_py(self);
+    // Only the Python wrapper can reach this node when it is the sole owner.
+    if (node != nullptr && node->weak_from_this().use_count() == 1) {
+        return visit_node_python_references(*node, visit, arg);
+    }
     return 0;
+}
+
+extern "C" int node_tp_clear(PyObject* self) {
+    return py::detail::pybind11_clear(self);
 }
 
 struct NodeHookHandle {
@@ -1682,22 +1625,26 @@ struct NodeHookHandle {
 // Handle for hooks a Python node keeps on its context: removing drops the
 // callable from the context's list, so the node never calls it again.
 struct PyNodeHookHandle {
-    py::object ctx;
-    py::object hook;
-    std::string list_name;
+    py::weakref context;
+    py::weakref hook;
+    const char* list_name;
 
     void remove() {
-        if (!ctx) return;
-        py::list hooks = ctx.attr(list_name.c_str()).cast<py::list>();
-        for (py::ssize_t i = 0; i < static_cast<py::ssize_t>(hooks.size()); ++i) {
-            py::object item = hooks[i];
-            if (item.is(hook)) {
-                hooks.attr("pop")(i);
-                break;
+        if (!hook) return;
+        py::object registered = hook();
+        py::object ctx = context();
+        if (!registered.is_none() && !ctx.is_none()) {
+            auto hooks = ctx.attr(list_name).cast<py::list>();
+            for (Py_ssize_t i = 0; i < PyList_GET_SIZE(hooks.ptr()); ++i) {
+                if (PyList_GET_ITEM(hooks.ptr(), i) == registered.ptr()) {
+                    if (PySequence_DelItem(hooks.ptr(), i) < 0) {
+                        throw py::error_already_set();
+                    }
+                    break;
+                }
             }
         }
-        hook = py::none();
-        ctx = py::none();
+        hook = py::weakref();
     }
 };
 
@@ -1869,7 +1816,8 @@ void init_autograd(py::module_& m) {
         return tensorplay::tpx::Engine::will_engine_execute(&node);
     }, "node"_a);
 
-    py::class_<SavedTensorToken>(autograd, "_SavedTensorToken");
+    py::class_<SavedFunctionValues>(autograd, "_SavedFunctionValues")
+        .def("unpack", &SavedFunctionValues::unpack);
 
     autograd.def(
         "_push_saved_tensors_hooks",
@@ -1887,24 +1835,6 @@ void init_autograd(py::module_& m) {
         "unpack"_a);
     autograd.def("_pop_saved_tensors_hooks", []() {
         tensorplay::tpx::pop_saved_variable_hooks();
-    });
-    autograd.def("_saved_variable_hooks_active", []() {
-        return static_cast<bool>(
-            tensorplay::tpx::current_saved_variable_hooks());
-    });
-    autograd.def("_pack_saved_tensor", [](const Tensor& tensor) {
-        auto hooks = tensorplay::tpx::current_saved_variable_hooks();
-        if (!hooks) return py::object(py::none());
-        SavedTensorToken token;
-        token.hooks = std::move(hooks);
-        token.packed = token.hooks->pack(tensor);
-        return py::cast(std::move(token));
-    });
-    autograd.def("_unpack_saved_tensor", [](const SavedTensorToken& token) {
-        if (!token.hooks) {
-            throw std::runtime_error("saved tensor token has no hook");
-        }
-        return token.hooks->unpack(token.packed);
     });
     autograd.def("_checkpoint_operation_begin", []() -> int64_t {
         auto frame = current_native_checkpoint_frame();
@@ -1947,34 +1877,27 @@ void init_autograd(py::module_& m) {
         .def("set_materialize_grads", &PyNode::set_materialize_grads,
              py::arg("value"))
         .def_property_readonly(
-            "_py_ctx", [](PyNode& self) -> py::object { return self.resolve_ctx(); },
+            "_py_ctx", &PyNode::ctx,
             "The Python context object this node wraps.")
-        .def_property_readonly(
-            "_node_id", [](PyNode& self) { return self.registry_id_; },
-            "Registry handle the node recorded on its context.")
+        .def("_save_tensors", &PyNode::save_tensors)
         .def(
             "register_hook",
             [](PyNode& self, py::function hook) {
                 py::object ctx = self.ctx();
+                auto handle = std::make_shared<PyNodeHookHandle>(
+                    PyNodeHookHandle{py::weakref(ctx), py::weakref(hook), "_hooks"});
                 ctx.attr("_hooks").cast<py::list>().append(hook);
-                // The context list owns the callable; report it from the
-                // wrapper's traverse as well so a hook that captured this
-                // grad_fn wrapper stays collectable.
-                track_py_hook(*node_hook_state(self), hook);
-                return std::make_shared<PyNodeHookHandle>(
-                    PyNodeHookHandle{ctx, hook, "_hooks"});
-            },
-            py::keep_alive<1, 2>())
+                return handle;
+            })
         .def(
             "register_prehook",
             [](PyNode& self, py::function hook) {
                 py::object ctx = self.ctx();
+                auto handle = std::make_shared<PyNodeHookHandle>(
+                    PyNodeHookHandle{py::weakref(ctx), py::weakref(hook), "_prehooks"});
                 ctx.attr("_prehooks").cast<py::list>().append(hook);
-                track_py_hook(*node_hook_state(self), hook);
-                return std::make_shared<PyNodeHookHandle>(
-                    PyNodeHookHandle{ctx, hook, "_prehooks"});
-            },
-            py::keep_alive<1, 2>())
+                return handle;
+            })
         .def(
             "attach_outputs",
             [](PyNode& self, py::handle outputs) {
@@ -2266,15 +2189,14 @@ void init_autograd(py::module_& m) {
     // AutoGradMode(false) forward block, setup_context, output marking and
     // the backward-entry wiring all happen inside ONE pybind crossing, on
     // the same Node/Edge machinery native kernels build their graph with.
-    // Returns (output, ctx, needs, executable, node); Python only handles
-    // the rare direct-backward override afterwards.  The node is
-    // constructed natively (same translation unit), so the graph node never
-    // round-trips through a Python factory callback.
+    // The usual path returns the output directly. Forward AD and custom
+    // dispatchers can also request the context and the node wrapper.
     autograd.def("custom_function_apply",
         [](py::object ctx_factory,
            py::object forward_fn, std::optional<py::object> setup_ctx_fn,
            py::sequence args,
-           py::object backward_fn, py::object node_name) {
+           py::object backward_fn, py::object node_name,
+           bool defer_saving, bool return_context) -> py::object {
             auto ctx = ctx_factory();
 
             // ---- unpack_input ----
@@ -2313,16 +2235,9 @@ void init_autograd(py::module_& m) {
 
             const bool prev_grad = tensorplay::tpx::GradMode::is_enabled();
             const bool executable = prev_grad && any_rg;
-            // The node only exists when this call is actually tracked:
-            // with the gate closed there is no backward to serve, and
-            // skipping it keeps the untracked path free of the weakref and
-            // registry bookkeeping the ownership design needs.
-            py::object node = py::none();
-            PyNode* py_node = nullptr;
+            std::shared_ptr<PyNode> node;
             if (executable) {
-                node = py::cast(std::make_shared<PyNode>(ctx));
-                py_node = node.cast<PyNode*>();
-                // next_edges from every tensor arg (single pass)
+                node = std::make_shared<PyNode>(ctx);
                 std::vector<tensorplay::tpx::Edge> edges;
                 edges.reserve((size_t)n_args);
                 for (Py_ssize_t i = 0; i < n_args; ++i) {
@@ -2337,8 +2252,10 @@ void init_autograd(py::module_& m) {
                         edges.emplace_back();
                     }
                 }
-                py_node->add_next_edge_list(std::move(edges));
+                node->add_next_edge_list(std::move(edges));
             }
+
+            set_attr(ctx.ptr(), g_apply_names.needs_input_grad, needs.ptr());
 
             // ---- forward block under AutoGradMode(false) ----
             py::object output;
@@ -2364,10 +2281,8 @@ void init_autograd(py::module_& m) {
 
             // ---- _wrap_outputs (executable only) ----
             if (executable) {
-                auto shared = std::shared_ptr<tensorplay::tpx::Node>(
-                    std::static_pointer_cast<tensorplay::tpx::Node>(
-                        py_node->shared_from_this()));
-                auto& metas = py_node->output_metas();
+                std::shared_ptr<tensorplay::tpx::Node> shared = node;
+                auto& metas = node->output_metas();
                 metas.clear();
                 int idx = 0;
                 auto mark = [&](py::handle item) {
@@ -2391,24 +2306,16 @@ void init_autograd(py::module_& m) {
                 } else if (py::isinstance<py::sequence>(output)) {
                     for (auto item : output.cast<py::sequence>()) mark(item);
                 }
-                // The engine zero-fills missing gradient slots from the
-                // per-output metadata recorded above.  The raw outputs are
-                // never retained on the context: doing so would close a
-                // reference cycle (ctx -> output -> grad_fn -> ctx) that
-                // Python's collector cannot see through the C++ node.
+                // Metadata is enough to zero-fill missing gradients.
                 PyObject* num = PyLong_FromLong(idx);
                 set_attr(ctx.ptr(), g_apply_names.n_outputs, num);
                 Py_DECREF(num);
                 bool materialize = get_attr_flag(
                     ctx.ptr(), g_apply_names.materialize_grads);
-                py_node->set_materialize_grads(materialize);
+                node->set_materialize_grads(materialize);
                 set_attr(ctx.ptr(), g_apply_names.engine_materializes,
                          materialize ? Py_True : Py_False);
             }
-            // Backward-entry wiring.  ``needs_input_grad`` is read by user
-            // backward code, the rest only by the entry itself; setting it
-            // here keeps the Python layer off the hot path entirely.
-            set_attr(ctx.ptr(), g_apply_names.needs_input_grad, needs.ptr());
             if (executable) {
                 if (backward_fn.ptr() != nullptr && !backward_fn.is_none()) {
                     set_attr(ctx.ptr(), g_apply_names.backward_fn,
@@ -2418,16 +2325,16 @@ void init_autograd(py::module_& m) {
                     set_attr(ctx.ptr(), g_apply_names.node_name,
                              node_name.ptr());
                 }
-                // The dispatcher is resolved at call time from the class
-                // entry; storing a bound method here would make the context
-                // its own reference cycle.
+                if (!defer_saving) node->save_tensors();
             }
+            if (!defer_saving && !return_context) return output;
             return py::make_tuple(output, ctx, needs, executable,
-                                   node);
+                                  node ? py::cast(node) : py::none());
         },
         "ctx_factory"_a, "forward_fn"_a,
         "setup_ctx_fn"_a.none(), "args"_a,
-        "backward_fn"_a = py::none(), "node_name"_a = py::none());
+        "backward_fn"_a = py::none(), "node_name"_a = py::none(),
+        "defer_saving"_a = false, "return_context"_a = true);
 
     // Full eager custom-operator call in ONE crossing: grad gate,
     // requires-grad scan, graph node, kernel invocation and context wiring.
@@ -2512,6 +2419,8 @@ void init_autograd(py::module_& m) {
                 node->add_next_edge_list(std::move(edges));
             }
 
+            set_attr(ctx.ptr(), g_apply_names.needs_input_grad, needs.ptr());
+
             // ---- forward block under AutoGradMode(false) ----
             py::object output;
             tensorplay::tpx::GradMode::set_enabled(false);
@@ -2533,7 +2442,6 @@ void init_autograd(py::module_& m) {
             // ---- context wiring (everything backward needs), with
             // pre-interned names so no per-call string is built ----
             PyObject* ctx_ptr = ctx.ptr();
-            set_attr(ctx_ptr, g_apply_names.needs_input_grad, needs.ptr());
             set_attr(ctx_ptr, g_apply_names.backward_fn, backward_fn.ptr());
             set_attr(ctx_ptr, g_apply_names.node_name, node_name.ptr());
             // No stored dispatcher: PyNode::apply resolves ``backward`` (or
@@ -2543,11 +2451,6 @@ void init_autograd(py::module_& m) {
             node->set_materialize_grads(materialize);
             set_attr(ctx_ptr, g_apply_names.engine_materializes,
                      materialize ? Py_True : Py_False);
-            // The raw outputs are never retained on the context: that would
-            // close a reference cycle (ctx -> output -> grad_fn -> ctx) the
-            // Python collector cannot see through the C++ node.  With
-            // materialization opted out the engine hands undefined slots to
-            // backward as-is, which is the point of opting out.
 
             // ---- attach outputs ----
             auto& metas = node->output_metas();
@@ -2577,68 +2480,13 @@ void init_autograd(py::module_& m) {
             set_attr(ctx_ptr, g_apply_names.n_outputs, num);
             Py_DECREF(num);
 
+            node->save_tensors();
             return output;
         },
         "ctx_factory"_a, "kernel_fn"_a, "backward_fn"_a,
         "node_name"_a, "args"_a, "kwargs"_a);
 
-    // Adoption entry point, called from a context's finalizer with the
-    // handle the node recorded on it.  True means the node is still alive
-    // and owned from elsewhere, so the context -- resurrected by this call
-    // -- takes the keep-alive over.  The whole decision runs under the
-    // registry lock so a node being torn down concurrently finishes its
-    // destructor (which needs the same lock) before this could touch it.
-    //
-    // Owners whose only life support is the context's own saved tensors do
-    // not count: a context that saved one of this node's outputs pins the
-    // node through that tensor's grad_fn, and adopting on top of it would
-    // close a context -> saved output -> node -> context cycle the
-    // collector cannot see through.  Such a context collects together with
-    // its saved tensors instead (each carries the context back), so the
-    // node dies with the island.  A positive surplus means real external
-    // owners -- a kept output, downstream graph edges, an in-flight
-    // backward -- and the context must outlive them for backward to run.
-    autograd.def("_adopt_node_if_needed",
-        [](int64_t node_id, py::object ctx) -> bool {
-            std::lock_guard<std::mutex> lock(g_live_py_nodes_mutex);
-            auto it = g_live_py_nodes.find(node_id);
-            if (it == g_live_py_nodes.end()) {
-                return false;
-            }
-            PyNode* node = it->second;
-            long owners = node->owner_count();
-            if (owners == 0) {
-                return false;
-            }
-            long self_saved = 0;
-            PyObject* anchors = PyObject_GetAttr(
-                ctx.ptr(), g_apply_names.saved_anchors);
-            if (anchors == nullptr) {
-                PyErr_Clear();
-            } else {
-                if (PyTuple_Check(anchors)) {
-                    Py_ssize_t n = PyTuple_GET_SIZE(anchors);
-                    for (Py_ssize_t i = 0; i < n; ++i) {
-                        PyObject* item = PyTuple_GET_ITEM(anchors, i);
-                        if (fast_is_tensor(item)) {
-                            auto fn = tensorplay::tpx::impl::grad_fn(
-                                py::cast<const Tensor&>(item));
-                            if (fn.get() ==
-                                static_cast<tensorplay::tpx::Node*>(node)) {
-                                ++self_saved;
-                            }
-                        }
-                    }
-                }
-                Py_DECREF(anchors);
-            }
-            if (owners <= self_saved) {
-                return false;
-            }
-            node->adopt(std::move(ctx));
-            return true;
-        });
-
+    autograd.def("_backward_twice_message", &tensorplay::tpx::backward_twice_message);
     autograd.def("_get_current_graph_task_keep_graph",
                  &tensorplay::tpx::Engine::current_graph_task_keep_graph);
     using WeakTensorRef = tensorplay::weak_intrusive_ptr<tensorplay::TensorImpl>;

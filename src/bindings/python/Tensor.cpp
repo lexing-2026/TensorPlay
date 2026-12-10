@@ -68,6 +68,25 @@ py::object converted_or_self(const py::object& self_obj, Tensor result) {
         tensorplay::python_c::tpx_py_wrap(result));
 }
 
+int tensor_autograd_traverse(PyObject* self, visitproc visit, void* arg) {
+    if (int result = py::detail::pybind11_traverse(self, visit, arg)) return result;
+    auto* instance = reinterpret_cast<py::detail::instance*>(self);
+    auto* tensor = instance->get_value_and_holder().value_ptr<Tensor>();
+    if (!tensor || !tensor->defined() || !tensor->unsafeGetTensorImpl().unique()) {
+        return 0;
+    }
+    const auto* meta = tensorplay::tpx::impl::get_autograd_meta(*tensor);
+    if (!meta) return 0;
+
+    // Read the stored edge without refreshing views during collection. The
+    // local copy is the second owner when only this TensorImpl holds the node.
+    auto node = meta->grad_fn();
+    if (node && node.use_count() == 2) {
+        return visit_node_python_references(*node, visit, arg);
+    }
+    return 0;
+}
+
 std::string tensor_repr(const Tensor& self) {
     std::string result = self.toString();
     std::string suffix;
@@ -2352,7 +2371,11 @@ void init_tensor(py::module_& m) {
     // the io submodule together with the native WAV codec that supersedes it.
     iom.def("audio_to_tensor", &audio_to_tensor, "audio"_a, "Optimized conversion for audio: (Time, Channels) -> (Channels, Time) with normalization");
 
-    py::class_<Tensor> tensor(m, "TensorBase", py::dynamic_attr());
+    py::class_<Tensor> tensor(
+        m, "TensorBase", py::dynamic_attr(),
+        py::custom_type_setup([](PyHeapTypeObject* heap) {
+            heap->ht_type.tp_traverse = tensor_autograd_traverse;
+        }));
     tensor.attr("__module__") = "tensorplay._C";
     // The Python layer exports this class under the ``Tensor`` spelling;
     // keep an extension attribute in step so type-name rendering uses the

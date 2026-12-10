@@ -170,13 +170,49 @@ def test_a_kept_graph_keeps_the_stored_value_readable():
         ctx.saved_tensors
 
 
-def test_a_stored_output_is_released_with_its_graph():
+@pytest.mark.parametrize("use_hooks", [False, True])
+def test_a_stored_output_is_released_with_its_graph(use_hooks):
     x = tp.randn(3, requires_grad=True)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        if use_hooks:
+            with tp.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
+                result = PythonExp.apply(x)
+        else:
+            result = PythonExp.apply(x)
+        result_ref = weakref.ref(result)
+        ctx_ref = weakref.ref(result.grad_fn._py_ctx)
+        del result
+        assert result_ref() is None
+        assert ctx_ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("use_hooks", [False, True])
+def test_a_stored_output_preserves_its_gradient_edge(use_hooks):
+    x = tp.zeros(3, requires_grad=True)
+    if use_hooks:
+        with tp.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t):
+            result = PythonExp.apply(x)
+    else:
+        result = PythonExp.apply(x)
+    (saved,) = result.grad_fn._py_ctx.saved_tensors
+    assert saved.grad_fn is result.grad_fn
+    (first,) = tp.autograd.grad(result.sum(), x, create_graph=True)
+    (second,) = tp.autograd.grad(first.sum(), x)
+    assert first.tolist() == second.tolist() == [1.0, 1.0, 1.0]
+
+
+def test_an_inplace_change_to_a_stored_output_invalidates_the_save():
+    x = tp.zeros(3, requires_grad=True)
     result = PythonExp.apply(x)
-    result_ref = weakref.ref(result)
-    del result
-    gc.collect()
-    assert result_ref() is None
+    with tp.no_grad():
+        result.add_(1)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        result.sum().backward()
 
 
 @pytest.mark.parametrize("node_type", sorted(NODE_TYPES))
@@ -308,3 +344,27 @@ def test_a_retained_gradient_does_not_keep_the_graph_alive():
     del middle, total
     gc.collect()
     assert node_ref() is None
+
+
+def test_pack_hook_replaces_the_original_saved_intermediate():
+    original = []
+
+    class SaveIntermediate(Function):
+        @staticmethod
+        def forward(ctx, x):
+            saved = x.clone()
+            original.append(tp._C._WeakTensorRef(saved))
+            ctx.save_for_backward(saved)
+            return x * x
+
+        @staticmethod
+        def backward(ctx, grad):
+            (saved,) = ctx.saved_tensors
+            return 2 * saved * grad
+
+    x = tp.ones(3, requires_grad=True)
+    with tp.autograd.graph.saved_tensors_hooks(lambda t: t.clone(), lambda t: t):
+        result = SaveIntermediate.apply(x)
+    assert original[0].expired()
+    result.sum().backward()
+    assert x.grad.tolist() == [2.0, 2.0, 2.0]
