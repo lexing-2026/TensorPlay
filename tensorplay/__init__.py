@@ -764,6 +764,7 @@ __all__.extend([
     "cpu",
     "cuda",
     "mps",
+    "vulkan",
     "autocast",
     "autocast_decrement_nesting",
     "autocast_increment_nesting",

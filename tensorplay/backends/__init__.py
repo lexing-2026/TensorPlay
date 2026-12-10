@@ -25,6 +25,7 @@ __all__ = [
     "nnpack",
     "openmp",
     "set_flags",
+    "vulkan",
 ]
 
 
@@ -124,3 +125,4 @@ from . import mkldnn as mkldnn
 from . import mps as mps
 from . import nnpack as nnpack
 from . import openmp as openmp
+from . import vulkan as vulkan

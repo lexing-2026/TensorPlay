@@ -927,6 +927,14 @@ PYBIND11_MODULE(_C, m) {
     m.attr("_has_mps") = false;
 #endif
 
+    // The Vulkan query is an operator: it reports whether an adapter could be
+    // claimed at run time, which a build without the backend also fails.
+#ifdef USE_VULKAN
+    m.attr("_has_vulkan") = true;
+#else
+    m.attr("_has_vulkan") = false;
+#endif
+
     // Thin bindings over the CUDA runtime for error reporting, profiler
     // capture control and device memory queries.  Only the entry points the
     // Python runtime layer needs; every call reports the raw cudaError_t so
