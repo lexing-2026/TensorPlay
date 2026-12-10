@@ -770,6 +770,7 @@ if(USE_MPS)
         src/backend/mps/MPSDevice.mm
         src/backend/mps/MPSAllocator.mm
         src/backend/mps/MPSStream.mm
+        src/backend/mps/MPSEvent.mm
         src/backend/mps/MPSRuntime.mm
         src/backend/mps/OperationUtils.mm
         src/backend/mps/MetalShaderLibrary.mm
