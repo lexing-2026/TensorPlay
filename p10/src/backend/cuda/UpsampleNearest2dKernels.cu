@@ -234,6 +234,81 @@ __global__ void upsample_nearest2d_out_frame(
     }
 }
 
+// One thread covers a packet of output columns on one output row and walks the
+// plane stack.  A nearest step repeats one input value over a run of outputs,
+// so a packet needs only the handful of input values its run spans: the index
+// math happens once per packet instead of once per element, the gather reads a
+// contiguous span of the source row, and the store moves the packet in one
+// wide access.  The element form stays for widths that do not fill a packet.
+template <typename scalar_t, int kPack>
+__global__ void upsample_nearest2d_rational_pack_kernel(
+    const scalar_t* idata, scalar_t* odata, const int64_t nc,
+    const int height1, const int width1, const int height2, const int width2,
+    float height_scale, float width_scale) {
+    // One flat index over (row, packet) so a block keeps every lane busy even
+    // when a row holds only a few packets.
+    const int packets = width2 / kPack;
+    const int64_t flat =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t rows_total = static_cast<int64_t>(height2) * packets;
+    if (flat >= rows_total) return;
+    const int h2 = static_cast<int>(flat / packets);
+    const int pkt = static_cast<int>(flat - static_cast<int64_t>(h2) * packets);
+    const int w2_0 = pkt * kPack;
+    const int h1 = height1 == height2
+        ? h2
+        : nearest_neighbor_compute_source_index(height_scale, h2, height1);
+    const int n = (width2 - w2_0) < kPack ? (width2 - w2_0) : kPack;
+    int w1[kPack];
+#pragma unroll
+    for (int j = 0; j < kPack; ++j) {
+        w1[j] = (j < n)
+            ? (width1 == width2
+                   ? w2_0 + j
+                   : nearest_neighbor_compute_source_index(width_scale, w2_0 + j,
+                                                           width1))
+            : 0;
+    }
+    const int64_t src_plane = static_cast<int64_t>(height1) * width1;
+    const int64_t dst_plane = static_cast<int64_t>(height2) * width2;
+    const int64_t nc_start = static_cast<int64_t>(blockIdx.z);
+    const int64_t nc_stride = static_cast<int64_t>(blockDim.z) * gridDim.z;
+    const scalar_t* src =
+        idata + nc_start * src_plane + static_cast<int64_t>(h1) * width1;
+    scalar_t* dst = odata + nc_start * dst_plane +
+                    static_cast<int64_t>(h2) * width2 + w2_0;
+    const int64_t src_step = nc_stride * src_plane;
+    const int64_t dst_step = nc_stride * dst_plane;
+    for (int64_t c = nc_start; c < nc; c += nc_stride) {
+        scalar_t vals[kPack];
+#pragma unroll
+        for (int j = 0; j < kPack; ++j) vals[j] = (j < n) ? src[w1[j]] : scalar_t(0);
+        if (n == kPack) {
+            constexpr int kBytes = kPack * static_cast<int>(sizeof(scalar_t));
+            if constexpr (kBytes == 4) {
+                unsigned int bits;
+                __builtin_memcpy(&bits, vals, sizeof(bits));
+                *reinterpret_cast<unsigned int*>(dst) = bits;
+            } else if constexpr (kBytes == 8) {
+                unsigned long long bits;
+                __builtin_memcpy(&bits, vals, sizeof(bits));
+                *reinterpret_cast<unsigned long long*>(dst) = bits;
+            } else if constexpr (kBytes == 16) {
+                uint4 bits;
+                __builtin_memcpy(&bits, vals, sizeof(bits));
+                *reinterpret_cast<uint4*>(dst) = bits;
+            } else {
+#pragma unroll
+                for (int j = 0; j < kPack; ++j) dst[j] = vals[j];
+            }
+        } else {
+            for (int j = 0; j < n; ++j) dst[j] = vals[j];
+        }
+        src += src_step;
+        dst += dst_step;
+    }
+}
+
 template <typename accscalar_t, typename scalar_t>
 __global__ void upsample_nearest2d_backward_out_frame(
     const scalar_t* grad_o, const int64_t dim_b, const int64_t dim_c,
@@ -341,6 +416,29 @@ Tensor upsample_nearest2d_cuda(const Tensor& self, const std::vector<int64_t>& o
                 CUDA_CHECK(cudaGetLastError());
                 return result;
             }
+        }
+        const float h_scale_pack =
+            compute_scales_value_h<accscalar_t>(scales_h, H1, H2);
+        const float w_scale_pack =
+            compute_scales_value_h<accscalar_t>(scales_w, W1, W2);
+        constexpr int kPack = 4;
+        if (W2 % kPack == 0 && W2 >= kPack && H2 * W2 * N * C >= (1 << 18)) {
+            constexpr unsigned kPackThreads = 128;
+            const int64_t packets = W2 / kPack;
+            const int64_t flat_rows = H2 * packets;
+            const unsigned grid_x = static_cast<unsigned>(
+                (flat_rows + kPackThreads - 1) / kPackThreads);
+            const dim3 pack_grid(grid_x, 1,
+                                 static_cast<unsigned>(
+                                     std::min<int64_t>(65535, N * C)));
+            upsample_nearest2d_rational_pack_kernel<scalar_t, kPack>
+                <<<pack_grid, kPackThreads, 0, getCurrentCUDAStream().stream()>>>(
+                    in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C,
+                    static_cast<int>(H1), static_cast<int>(W1),
+                    static_cast<int>(H2), static_cast<int>(W2), h_scale_pack,
+                    w_scale_pack);
+            CUDA_CHECK(cudaGetLastError());
+            return result;
         }
         const unsigned block_x = static_cast<unsigned>(
             std::min<int64_t>(32, std::max<int64_t>(1, W2)));
