@@ -94,6 +94,10 @@ def family_elementwise(dtype, budget):
          bw(n, es), budget=budget)
     case("elem", f"add scalar {rows}x{hidden}", lambda: px + 1.5,
          lambda: x + 1.5, bw(n, es), budget=budget)
+    case("elem", f"remainder scalar {rows}x{hidden}", lambda: tp.remainder(px, 3.0),
+         lambda: torch.remainder(x, 3.0), bw(n, es), budget=budget)
+    case("elem", f"atan2 {rows}x{hidden}", lambda: tp.atan2(px, py),
+         lambda: torch.atan2(x, y), bw(n, es, 2), budget=budget)
 
     for name, f_tp, f_t in (
         ("relu", tp.relu, torch.relu),
