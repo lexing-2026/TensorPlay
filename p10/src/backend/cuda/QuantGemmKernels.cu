@@ -4,6 +4,8 @@
 #include "Exception.h"
 #include "Utils.h"
 #include "CudaGemm.h"
+#include "CUDAContext.h"
+#include "CudaBlasCompat.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -338,6 +340,74 @@ bool gemv_k_aligned16(const void* a, const void* b) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Wide-batch weight-only path.
+//
+// Below a few rows one block per output column is the right shape: the weight
+// streams once and every column is independent.  A wide batch breaks that
+// shape -- each column would walk the whole activation matrix, the tensor
+// cores would stay idle, and the product would run at a few percent of the
+// machine.  Above the row threshold the weight goes out as a bf16 tile (the
+// dequantized value the narrow path forms in registers anyway) and the product
+// is handed to the BLAS library, which saturates the cores.
+// ---------------------------------------------------------------------------
+constexpr int64_t kWideInt8MinRows = 32;
+constexpr int64_t kWideInt8ChunkN = 2048;
+
+__global__ void int8_dequant_rows_kernel(const int8_t* __restrict__ w,
+                                         const float* __restrict__ scales,
+                                         int64_t n0, int64_t rows, int64_t K,
+                                         __nv_bfloat16* __restrict__ dst) {
+    const int64_t total = rows * K;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t r = i / K;
+        dst[i] = __float2bfloat16(
+            static_cast<float>(w[(n0 + r) * K + (i - r * K)]) * scales[n0 + r]);
+    }
+}
+
+// One output-column chunk at a time, so the bf16 copy of the weight never
+// exceeds a tile instead of the whole matrix.
+bool int8pack_wide_product(__nv_bfloat16* out, const int8_t* w,
+                           const float* scales, const Tensor& xbf, int64_t B,
+                           int64_t K, int64_t N, cudaStream_t stream) {
+    const auto handle = CUDAContext::getCublasHandle();
+    if (cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS) return false;
+    cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST);
+    // A tile the machine can hold outright goes out in one piece; a longer
+    // weight walks in fixed column chunks, which keeps the bf16 copy and the
+    // chunk's product resident together.
+    const int64_t chunk = N <= 2 * kWideInt8ChunkN ? N : kWideInt8ChunkN;
+    const int64_t tile_rows = chunk < N ? chunk : N;
+    Tensor tile = Tensor::empty({tile_rows, K}, DType::BFloat16, xbf.device());
+    auto* tile_ptr = reinterpret_cast<__nv_bfloat16*>(tile.data_ptr());
+    const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(xbf.data_ptr());
+    const float alpha = 1.f;
+    const float beta = 0.f;
+    for (int64_t n0 = 0; n0 < N; n0 += chunk) {
+        const int64_t rows = (N - n0) < chunk ? (N - n0) : chunk;
+        const int64_t total = rows * K;
+        const int64_t blocks = (total + 255) / 256;
+        int8_dequant_rows_kernel<<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks),
+                                   256, 0, stream>>>(w, scales, n0, rows, K,
+                                                     tile_ptr);
+        // The product is formed transposed: the row-major weight chunk
+        // [rows, K] and the row-major activations [B, K] are both read as
+        // column-major [K, rows] and [K, B], so the result is the column-major
+        // [rows, B] view of the row-major [B, N] output, offset to this
+        // chunk's column block and strided by the full row.
+        const auto status = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
+            static_cast<int>(B), static_cast<int>(K), &alpha, tile_ptr,
+            CUDA_R_16BF, static_cast<int>(K), x_ptr, CUDA_R_16BF,
+            static_cast<int>(K), &beta, out + n0, CUDA_R_16BF,
+            static_cast<int>(N), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (status != CUBLAS_STATUS_SUCCESS) return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // _weight_int8pack_mm: QInt8 weight [N, K] against fp activations [B, K] and
 // a per-row fp scale [N]; the result dtype follows the activations.  `self`
 // is the activation matrix (matching the op schema), `mat2` is the packed
@@ -374,13 +444,30 @@ Tensor _weight_int8pack_mm_cuda(const Tensor& self, const Tensor& mat2,
     Tensor w = mat2.contiguous();
     Tensor sc = scales.to(DType::Float32).contiguous();
     Tensor out = Tensor::empty({B, N}, DType::Float32, self.device());
-    Tensor xf = self.to(DType::Float32).contiguous();
     auto stream = getCurrentCUDAStream().stream();
 
     const int8_t* w_ptr = static_cast<const int8_t*>(w.data_ptr());
-    const float* x_ptr = static_cast<const float*>(xf.data_ptr());
     const float* s_ptr = static_cast<const float*>(sc.data_ptr());
     float* o_ptr = static_cast<float*>(out.data_ptr());
+
+    if (B >= kWideInt8MinRows && B <= INT32_MAX && K <= INT32_MAX &&
+        N <= INT32_MAX) {
+        const Tensor xbf = self.dtype() == DType::BFloat16
+                               ? self.contiguous()
+                               : self.to(DType::BFloat16).contiguous();
+        // The product lands in bf16 -- the precision the weight tile already
+        // carries -- so no float32 staging matrix is ever written.
+        Tensor mid = Tensor::empty({B, N}, DType::BFloat16, self.device());
+        if (int8pack_wide_product(
+                reinterpret_cast<__nv_bfloat16*>(mid.data_ptr()), w_ptr, s_ptr,
+                xbf, B, K, N, stream)) {
+            checkCuda(cudaGetLastError(), "int8pack wide product");
+            return mid.to(self.dtype());
+        }
+    }
+
+    Tensor xf = self.to(DType::Float32).contiguous();
+    const float* x_ptr = static_cast<const float*>(xf.data_ptr());
 
     const unsigned grid = static_cast<unsigned>(N);
     const bool aligned = gemv_k_aligned16(w_ptr, x_ptr) && (K % 16 == 0);
