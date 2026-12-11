@@ -22,10 +22,9 @@
 
 
 // LLM hot-path sampling operators.
-// References:
-//     (renormRowsL1 + prefix-sum binary search; sampleMultinomialOnce block scan)
-//     (block bitonic sort for small inputs)
-//   - sample:      fused temperature/top-k/top-p decoder sampler (single kernel)
+//   - multinomial: row-wise draw from a weight distribution; a single draw
+//                  scans the row once, several draws share one prefix sum.
+//   - sample:      temperature / top-k / top-p decoder sampler.
 
 namespace tensorplay {
 namespace cuda {
@@ -258,10 +257,13 @@ __global__ void temp_softmax_kernel(float* logits, int64_t rows, int64_t cols, f
 
 // Exact top-k filter in place: keeps exactly the k largest entries per row,
 __global__ void topk_mask_kernel(float* probs, int64_t rows, int64_t cols, int64_t k) {
-  extern __shared__ float smem[];  // 2*blockDim floats + k floats + k int64
+  extern __shared__ float smem[];  // 2*blockDim floats + padded k floats + k int64
   float* red = smem;
   float* rvals = smem + 2 * blockDim.x;
-  int64_t* ridx = reinterpret_cast<int64_t*>(rvals + k);
+  // The index array is 64-bit, so its base must sit on an 8-byte boundary;
+  // an odd k would otherwise start it at a 4-byte offset.
+  int64_t* ridx = reinterpret_cast<int64_t*>(
+      rvals + ((k + 1) & ~static_cast<int64_t>(1)));
   int64_t row = blockIdx.x;
   float* row_probs = probs + row * cols;
 
@@ -306,7 +308,7 @@ __global__ void topp_mask_kernel(float* probs, int64_t rows, int64_t cols, float
   int64_t row = blockIdx.x;
   float* row_probs = probs + row * cols;
 
-  // filtered set is the whole distribution when its sum is below the threshold).
+  // The whole distribution fits inside the nucleus; nothing to remove.
   float total = 0.f;
   for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
     total += row_probs[c];
@@ -314,31 +316,45 @@ __global__ void topp_mask_kernel(float* probs, int64_t rows, int64_t cols, float
   if (total <= top_p) return;
 
   __shared__ float shcum;
-  if (threadIdx.x == 0) shcum = 0.f;
+  __shared__ float threshold;
+  if (threadIdx.x == 0) {
+    shcum = 0.f;
+    threshold = -INFINITY;
+  }
   __syncthreads();
 
-  // Keep the smallest set of value tiers (from the top) whose cumulative
-  // probability reaches top_p; zero everything below the crossing tier.
+  // Walk the value tiers from the top without masking anything: each step
+  // takes the largest value strictly below the previous tier, so the row is
+  // left intact and the boundary is applied in one final pass.
+  float upper = INFINITY;
   while (true) {
     float best = -INFINITY;
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
-      best = max(best, row_probs[c]);
+      if (row_probs[c] < upper) best = max(best, row_probs[c]);
     best = blockReduceMax(best, smem);
+    __syncthreads();
     if (best <= 0.f) break;
 
     float tier = 0.f;
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
       if (row_probs[c] == best) tier += row_probs[c];
     tier = blockReduceSum(tier, smem);
+    __syncthreads();
 
     if (threadIdx.x == 0) shcum += tier;
     __syncthreads();
-    if (shcum >= top_p) break;
-
-    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
-      if (row_probs[c] == best) row_probs[c] = 0.f;
-    __syncthreads();
+    if (shcum >= top_p) {
+      if (threadIdx.x == 0) threshold = best;
+      break;
+    }
+    upper = best;
   }
+  __syncthreads();
+
+  // Keep the boundary tier and everything above it (the nucleus).
+  const float keep = threshold;
+  for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+    if (row_probs[c] < keep) row_probs[c] = 0.f;
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +621,9 @@ Tensor sample_kernel_cuda(const Tensor& logits, double temperature, int64_t top_
     temp_softmax_kernel<<<rows, kThreads, smem, getCurrentCUDAStream().stream()>>>(work.data_ptr<float>(), rows, cols, (float)temperature);
     TP_CUDA_CHECK(cudaGetLastError());
     if (top_k > 0 && top_k < cols) {
-      size_t smem_k = kThreads * 2 * sizeof(float) + top_k * (sizeof(float) + sizeof(int64_t));
+      size_t smem_k = kThreads * 2 * sizeof(float) +
+                      static_cast<size_t>((top_k + 1) & ~static_cast<int64_t>(1)) * sizeof(float) +
+                      top_k * sizeof(int64_t);
       topk_mask_kernel<<<rows, kThreads, smem_k, getCurrentCUDAStream().stream()>>>(work.data_ptr<float>(), rows, cols, top_k);
       TP_CUDA_CHECK(cudaGetLastError());
     }
