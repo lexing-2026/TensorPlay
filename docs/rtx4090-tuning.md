@@ -159,6 +159,41 @@ The eight-row row of that table overstates the gap: the wide product picks a
 the 2.11× and 3.77× there are as much the library's shape choice as our work.
 `benchmark/bench_4090_layer.py` reproduces the table.
 
+## Numerics sweep
+
+Both narrow weight paths were swept over a shape grid before being called
+finished: batch 1, 2, 3, 5, 8, 9, 16, 17 and 31, reduction 256, 300, 1024 and
+4096, output width 128, 130, 132, 256, 512, 1000 and 4096, weight operands
+e4m3 by e4m3, e5m2 by e4m3 and e4m3 by e5m2, result in bf16 and in fp16. That is
+1512 eight-bit combinations and 72 four-bit combinations (batch up to 16,
+reduction 256, 4096 and 11008, width 128, 130, 1000 and 4096). The compare is
+the exact decoded product in fp32, and the measure is relative L2 error against
+it; every combination now sits at round-off level, 0.0015 or below.
+
+The sweep found three defects, all of them invisible on the shapes the layer
+benchmark uses:
+
+* A lane whose four columns start past the output width returned from the kernel
+  before the block cleared its shared sum. The threads that clear that sum are
+  chosen by thread index, not by lane, so the columns belonging to a surviving
+  lane could keep whatever the previous block left behind. On a 1000-wide output
+  the two columns at 990 and 991 were off by up to 33 while every other column
+  was at round-off. The lane now stays in the block and sits out only the walk.
+* The same lane read four weight bytes at once, so a width that is not a multiple
+  of four had the last lane read past the end of its row. A width of 130 faults
+  with a misaligned address; the fast path now declines such a width and the
+  library call underneath serves it.
+* Four-bit packing accepted a reduction that is a multiple of sixteen, which is
+  what the block scales need, while the kernel reads each row through a
+  sixteen-byte aligned pointer and walks thirty-two codes per lane. A reduction
+  of 1040 is accepted by the packer and faults in the kernel. The packer now
+  asks for a multiple of thirty-two, which is what both sides need.
+
+The eight-bit path rejects e5m2 by e5m2 on purpose: `_scaled_mm` accepts that
+pair only when at most one operand is e5m2, so the sweep covers the two mixed
+pairs instead. Speed is unchanged by these fixes: a 4096 square at batch 1 still
+measures 10.0 µs against the library's 17.0 µs.
+
 ## Open
 
 * Eight-bit between sixteen and a hundred and twenty-eight rows. A tensor-core
