@@ -700,6 +700,14 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _embedding_bag_cuda(
   if (weight_arg.dim() != 2) {
     TP_THROW(RuntimeError, "embedding_bag: weight must be 2-D");
   }
+  // The implementation reads every operand directly on the device the
+  // dispatch selected.  A single operand from another device would otherwise
+  // reach the kernel as a host pointer and trip a device-side check.
+  if (indices_arg.device() != weight_arg.device() ||
+      offsets_arg.device() != weight_arg.device()) {
+    TP_THROW(DeviceMismatchError,
+             "embedding_bag: weight, indices and offsets must be on the same device");
+  }
   check_float_dtype(weight_arg.dtype(), "weight");
   check_index_dtype(indices_arg, "indices");
   check_index_dtype(offsets_arg, "offsets");
@@ -713,6 +721,10 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _embedding_bag_cuda(
   Tensor per_sample_weights =
       per_sample_weights_opt.has_value() ? *per_sample_weights_opt : Tensor();
   if (per_sample_weights.defined() && per_sample_weights.numel() > 0) {
+    if (per_sample_weights.device() != weight_arg.device()) {
+      TP_THROW(DeviceMismatchError,
+               "embedding_bag: per_sample_weights must be on the same device as weight");
+    }
     if (mode != kBagSum) {
       TP_THROW(RuntimeError,
                "embedding_bag: per_sample_weights is only supported in sum mode");

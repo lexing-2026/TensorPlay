@@ -126,3 +126,20 @@ def test_forward_only_matches_forward(mode):
                                           _tensor(offsets, True), *args)
     for part in (0, 1, 2, 3):
         np.testing.assert_array_equal(_np(only[part]), _np(full[part]))
+
+
+@pytest.mark.parametrize("psw_on_device", [False, True])
+def test_per_sample_weights_reject_a_foreign_device(psw_on_device):
+    # A weight living on one device and its weights on another used to reach
+    # the kernel as a host pointer, where a device-side check faulted the
+    # launch and left the context unusable for the rest of the process.
+    rng = np.random.RandomState(37)
+    weight = rng.randn(13, 24).astype(np.float32)
+    indices = rng.randint(0, 13, 32).astype(np.int64)
+    offsets = np.array([0, 7, 32], dtype=np.int64)
+    psw = rng.randn(32).astype(np.float32)
+    kwargs = (False, SUM, False, _tensor(psw, psw_on_device), False, -1)
+    with pytest.raises(RuntimeError, match="same device"):
+        _C._embedding_bag(_tensor(weight, not psw_on_device),
+                          _tensor(indices, not psw_on_device),
+                          _tensor(offsets, not psw_on_device), *kwargs)
