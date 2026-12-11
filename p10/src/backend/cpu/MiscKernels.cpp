@@ -1288,6 +1288,7 @@ Tensor quantile_compute(const Tensor& self, const Tensor& q,
     // explicit below instead of depending on the sort's NaN order.
     const DType rank_dtype =
         self.device().is_vulkan() ? DType::Float32 : DType::Float64;
+    Tensor rows_with_nan;
     Tensor ranks;
     if (ignore_nan) {
         // nanquantile: ranks span [0, k-1] over the non-NaN count k.  Replace
@@ -1304,20 +1305,14 @@ Tensor quantile_compute(const Tensor& self, const Tensor& q,
             Tensor::logical_and(nan_values, rows_with_valid),
             std::numeric_limits<double>::infinity());
     } else {
-        // quantile: any NaN in the row makes every output NaN.  Detect it
-        // first, then fill the whole row with NaN so a gather at any rank --
-        // including the pinned last index below -- yields NaN under either
-        // sort placement.  Rows without NaN are untouched (bit-exact path).
-        Tensor has_nan = reduced.isnan().any(int64_t(-1), true);
-        std::vector<int64_t> in_shape =
-            static_cast<std::vector<int64_t>>(reduced.shape());
-        reduced = reduced.masked_fill(
-            has_nan.expand(in_shape),
-            std::numeric_limits<double>::quiet_NaN());
+        // quantile: any NaN in the row makes every output NaN.  Only the row
+        // flag is needed: the sort orders the row whether or not it holds a
+        // NaN, and the picked values are overwritten with NaN below, so the
+        // row itself is never rewritten.
+        rows_with_nan = reduced.isnan().any(int64_t(-1), true);
         const double last_index = static_cast<double>(reduced.size(-1) - 1);
-        std::vector<Tensor> tl = Tensor::broadcast_tensors(
-            {q.to(rank_dtype).mul(last_index), has_nan});
-        ranks = tl[0].masked_fill(tl[1], last_index);
+        ranks = Tensor::broadcast_tensors(
+            {q.to(rank_dtype).mul(last_index), rows_with_nan})[0];
     }
 
     if (interpolation == QuantileInterp::Lower) {
@@ -1343,11 +1338,22 @@ Tensor quantile_compute(const Tensor& self, const Tensor& q,
         ranks_above = ranks.ceil().to(DType::Int64);
     }
 
-    Tensor sorted = std::get<0>(reduced.sort(-1, false));
+    // A single run needs no permutation at all: the ordered values are read
+    // at the two ranks, and the only position that could be asked for is one
+    // along that run.  msort is exactly that ordering (dim 0 of a one-run
+    // tensor), and it skips the position array the general sort carries.
+    Tensor sorted = reduced.dim() == 1 ? reduced.msort()
+                                       : std::get<0>(reduced.sort(-1, false));
     Tensor values_below = sorted.gather(-1, ranks_below);
     if (interpolate) {
         Tensor values_above = sorted.gather(-1, ranks_above);
         values_below = values_below.lerp(values_above, weights);
+    }
+    if (rows_with_nan.defined() && isFloatingType(self.dtype())) {
+        // A NaN anywhere in the row makes every quantile of it NaN, so the
+        // row flag is applied to the picked values instead of the input.
+        values_below = values_below.masked_fill(
+            rows_with_nan, std::numeric_limits<double>::quiet_NaN());
     }
 
     Tensor values = values_below;
