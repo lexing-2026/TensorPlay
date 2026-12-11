@@ -58,6 +58,9 @@ bytes moved, not arithmetic.
 | `8c6995f9` | a value that fits in sixteen bits keeps a sixteen-bit key through the sort's digit passes |
 | `17885319` | a run is ordered once and its position read back out, instead of one block per slice selecting inside each |
 | `2e615e79` | top-k's selected radix sort carries eight items per thread in smaller blocks |
+| `210dee5f` | a scalar addend travels as a kernel argument instead of a one-element device operand |
+| `719f5573` | the float tile transpose only takes a source of the same width and dtype |
+| `293d31e1` | a caller that wants only the order of one run skips the position array, and `quantile` orders through it |
 
 ## bf16, operator level
 
@@ -530,6 +533,41 @@ Correctness holds on a 386-case sweep: four float widths and five integer
 widths, ranks one to three, `dim` first and last with an inner stride above one,
 NaN-sprinkled and duplicate-heavy data, and every `k` from both ends of the
 range; plus 350 sort, median, kthvalue and reduction tests.
+
+### The ordered values without the permutation
+
+`msort` is the ordered run along the first axis and nothing else, and `quantile`
+reads two ranks out of one ordered run; neither has any use for the position
+beside each key, yet both went through the full sort and its eight-byte array.
+The values-only route -- the one the flat median already took -- is now reachable
+as `msort` itself on the device, and `quantile` orders a single run through it.
+Rows of a multi-run reduction still take the full sort, since the route sorts
+one axis only.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| f32 1M `msort` | 0.191 ms | 0.098 ms | 0.204 ms | 0.94× / 2.08× |
+| f32 8192×4096 `msort` (dim 0) | 10.58 ms | 4.79 ms | 10.46 ms | 1.01× / 2.18× |
+| f32 1M `quantile q=0.5` | 0.259 ms | 0.153 ms | 0.244 ms | 0.93× / 1.60× |
+
+`quantile` also stopped rewriting the whole row to plant a NaN: a row that holds
+one is flagged by a reduction, and the flag is applied to the picked values. The
+sweep's flat case reads 0.94× before and 1.70× after.
+
+## A scalar in the launch
+
+A scalar addend reached the kernel as a second operand: one element built on the
+device, then a two-operand walk whose per-element index math is pointless for a
+value that has no layout. The addend now travels in the arguments -- one
+sixteen-byte pack in and one out per thread, at a full stream's width -- and the
+generic walk remains the fallback for an unaligned pointer, a run shorter than a
+packet, or a dtype the pack kernel does not cover. `add_` takes the same route,
+and alpha is folded inside the pack.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| bf16 8192×4096 `add scalar` | 0.173 ms | 0.161 ms | 0.162 ms | 0.94× / 1.01× |
+| f32 8192×4096 `add scalar` | 0.319 ms | 0.319 ms | 0.319 ms | 1.00× / 1.00× |
 
 ## Open
 
