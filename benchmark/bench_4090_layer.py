@@ -111,6 +111,11 @@ class Play(torch.nn.Module):
             w = mk(a, b)
             if weight_kind == "fp8":
                 setattr(self, name, to_tp(w, tp.float8_e4m3fn))
+            elif weight_kind == "fp8c":
+                # Output features first, so the operand reaches the matrix pipe
+                # in the order it accepts; a row-major weight has to be
+                # transposed whole before every call.
+                setattr(self, name, to_tp(w.t().contiguous(), tp.float8_e4m3fn))
             elif weight_kind == "nvfp4":
                 import tensorplay.nvfp4 as nvfp4
                 setattr(self, name, nvfp4.pack_weight(w.t().contiguous()))
@@ -122,6 +127,10 @@ class Play(torch.nn.Module):
 
     def linear(self, x, name):
         w = getattr(self, name)
+        if self.weight_kind == "fp8c":
+            narrow = x.to(tp.float8_e4m3fn)
+            return tp.functional._scaled_mm(narrow, w.t(), self.one, self.one,
+                                            out_dtype=tp.bfloat16)
         if self.weight_kind == "fp8":
             # Dynamic per-tensor activation quantisation in front of the product:
             # scale one keeps this a measurement of the pipeline, and the range
@@ -179,11 +188,14 @@ def run(rows, budget, dtype):
                   measure(lambda: bf16(px, pk, pv, pcos, psin), 10), None))
     del bf16
 
-    for kind in ("fp8", "nvfp4"):
+    for kind in ("fp8", "fp8c", "nvfp4"):
+        label = {"fp8": "fp8 weight layer (ours)",
+                 "fp8c": "fp8 col-major weight layer (ours)",
+                 "nvfp4": "nvfp4 weight layer (ours)"}[kind]
         try:
             model = Play(dtype, kind)
             server = measure(lambda: model(px, pk, pv, pcos, psin), 10)
-            lines.append((f"{kind} weight layer (ours)", server, None))
+            lines.append((label, server, None))
             del model
         except Exception as exc:  # pragma: no cover - shape guards
             lines.append((f"{kind} weight layer (ours)", None, str(exc)[:80]))

@@ -364,3 +364,62 @@ identity, and a length shorter than a tile.
   outliers turns out to matter.
 * Not yet in the layer benchmark: the cache write of a new token is itself a
   narrow cast, so the end-to-end gain above is an accounting of the read alone.
+
+## The weight layout decides whether the matrix pipe is reachable
+
+The matrix pipe on this card multiplies an eight-bit weight only in one operand
+order: the activation reduction-first and the weight output-first. A weight
+stored reduction-first is therefore transposed whole before every call, and that
+copy moves twice the weight per call. Nothing about the operands, the scales or
+the answer changes; only the stride does.
+
+Three shapes, the weight bytes in each, output-major against reduction-major
+against the reference. Every figure is a cold single call, so each carries the
+same per-call overhead:
+
+| shape | MB | rows | reduction-major | output-major | reference |
+|---|---|---|---|---|---|
+| 4096→22016 | 86 | 1 | 141.3 µs | 140.3 µs | 188.4 µs |
+| | | 8 | 164.9 | 141.2 | 188.4 |
+| | | 16 | 233.5 | 141.3 | 189.4 |
+| | | 20 | 350.2 | 142.3 | 190.5 |
+| | | 512 | 512.0 | 287.6 | 351.2 |
+| | | 2048 | 1298.4 | 1075.0 | 1180.7 |
+| 11008→4096 | 43 | 1 | 74.8 | 72.7 | 125.1 |
+| | | 16 | 98.3 | 73.6 | 126.0 |
+| | | 20 | 150.5 | 72.7 | 127.0 |
+| | | 512 | 264.2 | 163.8 | 228.2 |
+| | | 2048 | 657.4 | 541.7 | 725.1 |
+| 4096→4096 | 16 | 1 | 32.8 | 31.7 | 78.9 |
+| | | 16 | 55.3 | 31.7 | 80.9 |
+| | | 20 | 67.6 | 31.7 | 80.9 |
+| | | 512 | 117.8 | 81.0 | 120.8 |
+| | | 2048 | 260.1 | 209.9 | 311.3 |
+
+Two regimes in one column. Below seventeen rows the reduction-major weight takes
+the narrow weight-only product, which is bound by weight bytes at one to eight
+rows and by arithmetic after that: at sixteen rows it spends sixteen multiplies
+per weight byte at scalar rate, and the pipe, which stays bound by bytes, walks
+past it. Above sixteen rows the reduction-major weight leaves the narrow product
+and pays the transpose instead, which is where the 2.5× appears.
+
+The same layer as before, with a fourth weight arrangement:
+
+| rows | reference | bf16 | fp8 reduction-major | fp8 output-major | nvfp4 |
+|---|---|---|---|---|---|
+| 1 | 0.549 ms | 0.460 (1.19×) | 0.308 (1.79×) | 0.348 (1.58×) | 0.196 (2.81×) |
+| 8 | 0.572 | 0.496 (1.15×) | 0.399 (1.43×) | 0.353 (1.62×) | 0.277 (2.06×) |
+| 16 | 0.609 | 0.500 (1.22×) | 0.507 (1.20×) | 0.352 (1.73×) | 0.386 (1.58×) |
+| 512 | 1.686 | 1.552 (1.09×) | 1.393 (1.21×) | 1.006 (1.68×) | — |
+| 2048 | 6.374 | 5.539 (1.15×) | 3.824 (1.67×) | 3.424 (1.86×) | — |
+
+So the arrangement to ship is not one arrangement: an output-major weight wins
+from four rows up, and takes the sixteen-row and prefill layers from 1.20× and
+1.21× to 1.73× and 1.68×, while at a single row the narrow product still keeps
+the forty microseconds that the pipe path spends per call on its own bookkeeping
+-- six products a layer, about seven microseconds each. Caching that bookkeeping
+per shape would make output-major the only arrangement worth keeping, and would
+retire the narrow weight-only product entirely for eight-bit weights.
+
+The four-bit product is a different story: there is no four-bit pipe to hand the
+weight to, so its packed layout stays.
