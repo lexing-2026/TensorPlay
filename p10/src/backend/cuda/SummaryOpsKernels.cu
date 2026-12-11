@@ -200,7 +200,8 @@ template <typename T>
 __global__ void median_dim_pick_sorted_kernel(
         int64_t n_slices, int64_t d_size, int64_t inner, const T* sorted,
         T* values, int64_t* indices, bool ignore_nan) {
-    const int64_t si = static_cast<int64_t>(blockIdx.x);
+    const int64_t si =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (si >= n_slices) return;
     const int64_t base = (si / inner) * d_size * inner + (si % inner);
     int64_t head = 0;
@@ -248,18 +249,20 @@ template <typename T>
 __global__ void median_dim_first_match_kernel(
         int64_t n_slices, int64_t d_size, int64_t inner, const T* input,
         const T* values, int64_t* indices) {
-    const int64_t si = static_cast<int64_t>(blockIdx.y);
-    if (si >= n_slices) return;
-    const T selected = values[si];
-    const int64_t base = (si / inner) * d_size * inner + (si % inner);
-    const int64_t stride =
-        static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
-    unsigned long long* slot =
-        reinterpret_cast<unsigned long long*>(indices + si);
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < d_size; i += stride) {
-        if (same_ordered_value(input[base + i * inner], selected)) {
-            tp_atomic_min64(slot, static_cast<unsigned long long>(i));
+    const int64_t stride_y = static_cast<int64_t>(gridDim.y);
+    for (int64_t si = static_cast<int64_t>(blockIdx.y); si < n_slices;
+         si += stride_y) {
+        const T selected = values[si];
+        const int64_t base = (si / inner) * d_size * inner + (si % inner);
+        const int64_t stride =
+            static_cast<int64_t>(blockDim.x) * static_cast<int64_t>(gridDim.x);
+        unsigned long long* slot =
+            reinterpret_cast<unsigned long long*>(indices + si);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < d_size; i += stride) {
+            if (same_ordered_value(input[base + i * inner], selected)) {
+                tp_atomic_min64(slot, static_cast<unsigned long long>(i));
+            }
         }
     }
 }
@@ -1023,13 +1026,34 @@ Tensor nanmedian_cuda(const Tensor& self) {
 
 namespace {
 
-// A single block walks a slice once per radix digit, so one long slice leaves
-// the device idle with one multiprocessor doing all the work.  Past this
-// length, ordering the values with the multi-block radix sort and reading the
-// middle out of the result is the cheaper way to the same answer; shorter
-// slices, and several slices at once, keep the selector, which serves them in
-// parallel and costs less than a whole ordering.
-constexpr int64_t kMedianDimSortLength = int64_t{1} << 17;
+// Both order-statistic routes answer one position per run: the selector walks
+// each run once per radix digit from a single block, while the ordering pass
+// sorts the tensor and reads the position out of the ordered run.  The selector
+// is latency bound on a short run and only fills the device once enough blocks
+// are in flight; the ordering pays a fixed launch cost and then a per-element
+// rate that depends on the element width, and it also has to carry an
+// eight-byte position per element when the answer includes one.  The thresholds
+// below are where the two routes cross, measured on this device.
+inline bool order_statistic_prefer_sorted(int64_t slices, int64_t d_size,
+                                          int64_t itemsize,
+                                          bool carries_position) {
+    if (slices == 1) {
+        // One run: the ordering is a single global pass, so it wins as soon as
+        // the one selector block stops filling the device.  Carrying a position
+        // through the passes doubles the traffic for a wide element, which puts
+        // that case twice as late.
+        const int64_t threshold =
+            (carries_position && itemsize > 2) ? int64_t{65536}
+                                               : int64_t{32768};
+        return d_size >= threshold;
+    }
+    // Several runs: the ordering costs one block per run, which only beats the
+    // selector's own block on a narrow key, and only once the run is long
+    // enough to keep that block busy; a run past the block's capacity has no
+    // ordering route at all.
+    if (d_size < 256 || d_size > 4096) return false;
+    return itemsize == 2;
+}
 
 template <typename T>
 void median_dim_sorted_path_launch(const Tensor& input, int64_t d_size,
@@ -1037,15 +1061,17 @@ void median_dim_sorted_path_launch(const Tensor& input, int64_t d_size,
                                    const Tensor& sorted, Tensor& values,
                                    Tensor& indices, bool ignore_nan) {
     auto stream = getCurrentCUDAStream().stream();
-    median_dim_pick_sorted_kernel<T><<<dim3(static_cast<unsigned>(slices)), 1,
-                                       0, stream>>>(
+    const int64_t pick_blocks = (slices + 127) / 128;
+    median_dim_pick_sorted_kernel<T><<<
+        dim3(static_cast<unsigned>(pick_blocks)), 128, 0, stream>>>(
         slices, d_size, inner, sorted.data_ptr<T>(),
         values.data_ptr<T>(), indices.data_ptr<int64_t>(), ignore_nan);
     const int64_t blocks = std::max<int64_t>(
         1, std::min<int64_t>((d_size + kThreads - 1) / kThreads,
                              static_cast<int64_t>(4096)));
+    const int64_t slice_blocks = std::min<int64_t>(slices, 65535);
     median_dim_first_match_kernel<T><<<
-        dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(slices)),
+        dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(slice_blocks)),
         kThreads, 0, stream>>>(
         slices, d_size, inner, input.data_ptr<T>(), values.data_ptr<T>(),
         indices.data_ptr<int64_t>());
@@ -1055,7 +1081,7 @@ void median_dim_sorted_path_launch(const Tensor& input, int64_t d_size,
 bool median_dim_sorted_path(const Tensor& input, int64_t dim, int64_t d_size,
                             int64_t inner, int64_t slices, bool ignore_nan,
                             Tensor& values, Tensor& indices) {
-    if (d_size < kMedianDimSortLength || slices > 1) {
+    if (!order_statistic_prefer_sorted(slices, d_size, input.itemsize(), false)) {
         return false;
     }
     // The radix sort counts its input in 32 bits, so a buffer that does not fit
@@ -1259,25 +1285,9 @@ std::tuple<Tensor, Tensor> mode_cuda(const Tensor& self, int64_t dim, bool keepd
 }
 
 
-// The selector walks a slice once per radix digit from the single block that
-// owns it, so a long slice leaves the rest of the GPU idle while its last digits
-// are being read; a multi-block sort instead costs a fixed multiple of the whole
-// tensor and answers the k-th value straight from the ordered run.  Both
-// estimates are microseconds measured on this device for a four-byte element:
-// the selector reads ~42us of one slice's 16k elements while up to ~128 slices
-// are in flight, settles at ~0.035us per thousand elements once the blocks fill
-// the GPU, and the sort plus its lookup starts at ~60us of launches and moves
-// ~0.29us per thousand elements.  The element width shifts the two routes about
-// equally, so the comparison is left in element units.
-inline bool kthvalue_prefer_sort(int64_t slices, int64_t d_size) {
-    const double elements =
-        static_cast<double>(slices) * static_cast<double>(d_size);
-    const double waves = static_cast<double>((slices + 127) / 128);
-    double select = 42.0 * (static_cast<double>(d_size) / 16384.0) * waves;
-    const double throughput = 0.035 * elements / 1000.0;
-    if (throughput > select) select = throughput;
-    const double sort = 60.0 + 0.29 * elements / 1000.0;
-    return sort < select;
+inline bool kthvalue_prefer_sort(int64_t slices, int64_t d_size,
+                                 int64_t itemsize) {
+    return order_statistic_prefer_sorted(slices, d_size, itemsize, true);
 }
 
 
@@ -1330,7 +1340,7 @@ std::tuple<Tensor, Tensor> kthvalue_cuda(const Tensor& self, int64_t k, int64_t 
     auto stream = getCurrentCUDAStream().stream();
     // The per-slice selector reads its slice once per radix digit from a single
     // block; the sort route is picked only where that latency outweighs it.
-    if (kthvalue_prefer_sort(slices, d_size)) {
+    if (kthvalue_prefer_sort(slices, d_size, input.itemsize())) {
         Tensor sorted;
         Tensor sorted_indices;
         std::tie(sorted, sorted_indices) = sort_cuda(input, dim, false);

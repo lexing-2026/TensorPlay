@@ -289,6 +289,99 @@ __global__ void sort_block_radix_kernel(
         out_indices, static_cast<int>(d_size));
 }
 
+// One block per slice, ordering the keys alone.  Nothing downstream of a
+// value-only caller needs the permutation, so the pair never enters shared
+// memory and the sorted values are the only thing written out.
+template <typename T, int BlockThreads, int ItemsPerThread>
+__global__ void sort_block_radix_keys_kernel(
+    const T* __restrict__ in, T* __restrict__ vals,
+    int64_t slices, int64_t d_size, int64_t inner) {
+    using Key = SortStoreKey<T>;
+    using LoadValues = cub::BlockLoad<T, BlockThreads, ItemsPerThread,
+                                      cub::BLOCK_LOAD_TRANSPOSE>;
+    using StoreValues = cub::BlockStore<T, BlockThreads, ItemsPerThread,
+                                        cub::BLOCK_STORE_TRANSPOSE>;
+    using Sort = cub::BlockRadixSort<Key, BlockThreads, ItemsPerThread>;
+    __shared__ union {
+        typename LoadValues::TempStorage load_values;
+        typename Sort::TempStorage sort;
+        typename StoreValues::TempStorage store_values;
+    } temp_storage;
+
+    const int64_t slice = static_cast<int64_t>(blockIdx.x);
+    if (slice >= slices) return;
+    const int64_t outer_index = slice / inner;
+    const int64_t inner_index = slice - outer_index * inner;
+    const int64_t base = outer_index * d_size * inner + inner_index;
+
+    T local_values[ItemsPerThread];
+    Key local_keys[ItemsPerThread];
+    const Key end_key = std::numeric_limits<Key>::max();
+    constexpr int capacity = BlockThreads * ItemsPerThread;
+    if (d_size >= capacity) {
+        LoadValues(temp_storage.load_values).Load(
+            topk_detail::TopKStridedReadAccessor<T>{in + base, inner},
+            local_values);
+    } else {
+        LoadValues(temp_storage.load_values).Load(
+            topk_detail::TopKStridedReadAccessor<T>{in + base, inner},
+            local_values, static_cast<int>(d_size), static_cast<T>(0));
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int item = 0; item < ItemsPerThread; ++item) {
+        const int position = threadIdx.x * ItemsPerThread + item;
+        local_keys[item] = position < d_size
+            ? static_cast<Key>(SortRadixTraits<T>::encode(local_values[item]))
+            : end_key;
+    }
+    Sort(temp_storage.sort).Sort(local_keys);
+    __syncthreads();
+    #pragma unroll
+    for (int item = 0; item < ItemsPerThread; ++item) {
+        local_values[item] = SortRadixTraits<T>::deconvert(local_keys[item]);
+    }
+    StoreValues(temp_storage.store_values).Store(
+        topk_detail::TopKStridedWriteAccessor<T>{vals + base, inner},
+        local_values, static_cast<int>(d_size));
+}
+
+template <typename T>
+void launch_sort_block_radix_keys(
+    const Tensor& self_c, Tensor& values, int64_t slices, int64_t d_size,
+    int64_t inner) {
+    auto stream = getCurrentCUDAStream().stream();
+    dim3 grid(static_cast<unsigned>(slices));
+#define TP_SORT_KEYS_BLOCK_CASE(CAP, IPT) \
+    if (d_size <= CAP) { \
+        sort_block_radix_keys_kernel<T, CAP / IPT, IPT> \
+            <<<grid, CAP / IPT, 0, stream>>>( \
+                self_c.data_ptr<T>(), values.data_ptr<T>(), slices, d_size, \
+                inner); \
+        return; \
+    }
+    TP_SORT_KEYS_BLOCK_CASE(256, 4)
+    TP_SORT_KEYS_BLOCK_CASE(512, 8)
+    TP_SORT_KEYS_BLOCK_CASE(1024, 8)
+    TP_SORT_KEYS_BLOCK_CASE(2048, 8)
+    TP_SORT_KEYS_BLOCK_CASE(4096, 8)
+#undef TP_SORT_KEYS_BLOCK_CASE
+}
+
+void sort_block_radix_keys_entry(const Tensor& self_c, Tensor& values,
+                                 int64_t slices, int64_t d_size, int64_t inner) {
+    switch (self_c.dtype()) {
+#define TP_SORT_KEYS_BLOCK_TYPE(ctype, name) \
+    case DType::name: \
+        launch_sort_block_radix_keys<ctype>(self_c, values, slices, d_size, \
+                                            inner); \
+        break;
+        TENSORPLAY_FORALL_SCALAR_TYPES(TP_SORT_KEYS_BLOCK_TYPE)
+#undef TP_SORT_KEYS_BLOCK_TYPE
+        default: TP_THROW(TypeError, "sort: unsupported dtype");
+    }
+}
+
 template <typename T>
 void launch_sort_block_radix(
     const Tensor& self_c, Tensor& values, Tensor& indices,
@@ -981,6 +1074,13 @@ Tensor sort_values_only_cuda(const Tensor& self, int64_t dim) {
     }
     TP_CHECK(self_c.numel() <= std::numeric_limits<int>::max(),
              "sort: input is too large for the radix sort");
+    // One block per slice orders a short run without a segment table: the
+    // keys only cross the block, so nothing is materialised but the values.
+    if (d_size >= 2 && d_size <= 4096 && slices > 1) {
+        sort_block_radix_keys_entry(self_c, values, slices, d_size, inner);
+        CUDA_CHECK(cudaGetLastError());
+        return values;
+    }
     switch (self_c.dtype()) {
 #define TP_SORT_KEYS_CASE(ctype, name) \
     case DType::name: \
