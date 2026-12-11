@@ -26,6 +26,7 @@ storage plus a decode in the kernel.
 |---|---|
 | `d5bf32e8` | wide softmax row reads its row through the caching hint on the first pass; block width chosen by an occupancy probe |
 | `4a6ed1e6` | eight-bit weight-only product gets a tensor-core path for batches of 32 rows and up |
+| `96cb8b51` | fractional-scale nearest upsample covers a four-column packet per thread |
 
 ## Softmax, bf16
 
@@ -111,6 +112,24 @@ The wide path runs at 57.0 TFLOP/s on the 4096-wide weight, which is 86% of the
 packed bf16 product of the same shape (63.9 TFLOP/s) with the tile formation
 inside the same call. The 11008-wide weight loses a few points to the chunk
 boundary and lands at 49–55 TFLOP/s.
+
+## Nearest upsample, bf16
+
+The integer-scale paths write whole runs and stay well ahead. The fractional
+step used to leave one thread per output element: an index computation per
+element, two-byte stores, single-element gathers. A step repeats one input value
+over a run of outputs, so four adjacent outputs span at most four inputs — a
+thread now covers that packet, sizes its gather span once, and stores the packet
+with one 8-byte or 16-byte access. The (row, packet) index is flattened across
+the grid, because at 84 output columns a row holds 21 packets and a per-row
+block would leave four lanes in five idle.
+
+| shape | before | after | reference |
+|---|---|---|---|
+| 64×64×56×56 → 84×84 (fractional) | 312 us = 0.58× | 108 us = 1.68× | 182 us |
+| 8×256×64×64 → 128×128 (integer) | 105 us = 1.46× | unchanged | 154 us |
+| 64×64×32×32 → 64×64 (integer) | 54 us = 1.47× | unchanged | 80 us |
+| 4×512×28×28 → 56×56 (integer) | 24 us = 1.65× | unchanged | 39 us |
 
 ## Open
 
