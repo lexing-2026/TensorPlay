@@ -1031,6 +1031,158 @@ __global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
     }
 }
 
+// A row long enough that one block's memory instructions, rather than the
+// arithmetic, set the time: the walk moves a whole 16-byte packet per thread
+// per pass instead of a single element, so a pass costs one load and one store
+// per thread for sixteen bytes rather than eight of each for the same bytes.
+// The row is walked front to back in packets, prefixes stay in registers, and
+// each pass folds its own total into a block-wide carry, so the accumulation
+// order is the element order the scalar walk uses.
+//
+// A packet holds 16/sizeof(T) elements, so a row whose length is not a whole
+// number of packets keeps the elementwise walk; the caller checks that and the
+// pointer alignment before entering here.
+//
+// The walk stays inside one block, so its ceiling is one processor's share of
+// the memory system: measured on both test cards the packed walk holds the
+// lead up to about thirty-two thousand elements and loses past that, where the
+// three-launch flat route's many blocks read faster than one block can.
+constexpr int64_t kPacketRowLimit = 32768;
+
+__host__ __device__ __forceinline__ bool scan_packet_aligned(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+
+template <typename T>
+constexpr bool scan_packet_type_v =
+    std::is_same_v<T, float> || std::is_same_v<T, double> ||
+    std::is_same_v<T, Half> || std::is_same_v<T, BFloat16> ||
+    std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>;
+
+template <typename T, typename Op, int kBlockThreads, int kPackets>
+__global__ void __launch_bounds__(kBlockThreads)
+scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
+                       T* __restrict__ out, T init_val, Op op) {
+    using AccT = scan_accum_t<T>;
+    constexpr int kCount = static_cast<int>(16 / sizeof(T));
+    constexpr int kWarps = kBlockThreads / 32;
+    constexpr unsigned int kFullMask = 0xffffffffu;
+    __shared__ AccT warp_totals[kWarps];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const AccT identity = static_cast<AccT>(init_val);
+    // Each thread owns kPackets consecutive packets of the pass, so a pass
+    // advances the row by kBlockThreads * kPackets packets.
+    const int64_t span = static_cast<int64_t>(kBlockThreads) * kPackets * kCount;
+    AccT carry = identity;
+
+    for (int64_t tile = 0; tile < d_size; tile += span) {
+        const int64_t base = tile + static_cast<int64_t>(tid) * kPackets * kCount;
+        AccT local_prefix[kPackets * kCount];
+        AccT local_total = identity;
+        bool whole[kPackets];
+        #pragma unroll
+        for (int k = 0; k < kPackets; ++k) {
+            const int64_t eb = base + static_cast<int64_t>(k) * kCount;
+            whole[k] = eb + kCount <= d_size;
+            if (whole[k]) {
+                const uint4 w = *reinterpret_cast<const uint4*>(in + eb);
+                const T* e = reinterpret_cast<const T*>(&w);
+                #pragma unroll
+                for (int j = 0; j < kCount; ++j) {
+                    local_total = scan_combine<T>(
+                        op, local_total, static_cast<AccT>(e[j]));
+                    local_prefix[k * kCount + j] = local_total;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < kCount; ++j) {
+                    if (eb + j < d_size) {
+                        local_total = scan_combine<T>(
+                            op, local_total, static_cast<AccT>(in[eb + j]));
+                        local_prefix[k * kCount + j] = local_total;
+                    } else {
+                        local_prefix[k * kCount + j] = identity;
+                    }
+                }
+            }
+        }
+
+        // The thread totals go through the same two shuffle passes and two
+        // barriers the elementwise walk uses: inside each warp, then the warp
+        // totals by the first warp, whose inclusive result is also the offset.
+        AccT scanned = local_total;
+        #pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const AccT other = __shfl_up_sync(kFullMask, scanned, offset);
+            if (lane >= offset) scanned = scan_combine<T>(op, other, scanned);
+        }
+        const AccT shifted = __shfl_up_sync(kFullMask, scanned, 1);
+        const AccT within_warp = lane == 0 ? identity : shifted;
+        if (lane == 31) warp_totals[warp] = scanned;
+        __syncthreads();
+        if (warp == 0) {
+            AccT warp_scan = lane < kWarps ? warp_totals[lane] : identity;
+            #pragma unroll
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const AccT other = __shfl_up_sync(kFullMask, warp_scan, offset);
+                if (lane >= offset) warp_scan = scan_combine<T>(op, other, warp_scan);
+            }
+            if (lane < kWarps) warp_totals[lane] = warp_scan;
+        }
+        __syncthreads();
+
+        AccT before = carry;
+        if (warp > 0) before = scan_combine<T>(op, before, warp_totals[warp - 1]);
+        before = scan_combine<T>(op, before, within_warp);
+        #pragma unroll
+        for (int k = 0; k < kPackets; ++k) {
+            const int64_t eb = base + static_cast<int64_t>(k) * kCount;
+            if (whole[k]) {
+                __align__(16) T packed[kCount];
+                #pragma unroll
+                for (int j = 0; j < kCount; ++j) {
+                    packed[j] = static_cast<T>(scan_combine<T>(
+                        op, before, local_prefix[k * kCount + j]));
+                }
+                *reinterpret_cast<uint4*>(out + eb) =
+                    *reinterpret_cast<const uint4*>(packed);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < kCount; ++j) {
+                    if (eb + j < d_size) {
+                        out[eb + j] = static_cast<T>(scan_combine<T>(
+                            op, before, local_prefix[k * kCount + j]));
+                    }
+                }
+            }
+        }
+        carry = scan_combine<T>(op, carry, warp_totals[kWarps - 1]);
+        __syncthreads();
+    }
+}
+
+// Host gate for the packet walk: a single row, a packable element type, a
+// length that is a whole number of packets, and 16-byte bases.
+template <typename T, typename Op>
+bool launch_row_packet_scan(int64_t d_size, const T* in, T* out, T init_val,
+                            Op op, cudaStream_t stream) {
+    if constexpr (scan_packet_type_v<T>) {
+        constexpr int kCount = static_cast<int>(16 / sizeof(T));
+        constexpr int kScanBlockThreads = 1024;
+        constexpr int kScanPackets = 2;
+        if (d_size % kCount != 0) return false;
+        if (!scan_packet_aligned(in) || !scan_packet_aligned(out)) return false;
+        scan_row_packet_kernel<T, Op, kScanBlockThreads, kScanPackets>
+            <<<1, kScanBlockThreads, 0, stream>>>(d_size, in, out, init_val, op);
+        return true;
+    } else {
+        return false;
+    }
+}
+
 template <typename T>
 __host__ __device__ __forceinline__ tensorplay::complex<T> logcumsumexp_complex_pair(
         const tensorplay::complex<T>& x, const tensorplay::complex<T>& y) {
@@ -1087,6 +1239,16 @@ void scan_entry_into(const Tensor& self, int64_t dim, T init_val, Op op, Tensor&
     auto stream = getCurrentCUDAStream().stream();
     if (inner == 1 && d_size >= 2 && d_size < 512) {
         launch_short_rows_scan<T>(outer, d_size, self_c.data_ptr<T>(), result.data_ptr<T>(), init_val, op, stream);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    // A packable row is walked sixteen bytes at a time by one block up to the
+    // length where a single processor's share of the memory system, not its
+    // instruction issue, becomes the cost.
+    if (inner == 1 && outer == 1 && d_size >= 512 && d_size <= kPacketRowLimit &&
+        launch_row_packet_scan<T, Op>(d_size, self_c.data_ptr<T>(),
+                                      result.data_ptr<T>(), init_val, op,
+                                      stream)) {
         CUDA_CHECK(cudaGetLastError());
         return;
     }
