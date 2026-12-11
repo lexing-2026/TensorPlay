@@ -592,6 +592,63 @@ __global__ void repeat_rows_vec16_kernel(uint4* __restrict__ dst,
     }
 }
 
+// A copy whose runs are contiguous on both sides and separated by a uniform
+// stride: the shape a slice out of a padded or otherwise wider buffer has, and
+// the shape any view keeps when it leaves the inner dimensions whole.  Each run
+// leaves in one pass of sixteen-byte moves; the strided walker below issues one
+// element-sized store per step for the same layout.
+struct SlabRuns {
+    int64_t inner = 0;       // elements per run
+    int64_t runs = 0;        // runs on each side
+    int64_t src_stride = 0;  // elements between the start of two source runs
+    int64_t dst_stride = 0;  // elements between the start of two destination runs
+};
+
+bool slab_runs_layout(const Tensor& dst, const Tensor& src, SlabRuns& out) {
+    const int64_t rank = dst.dim();
+    if (rank < 1 || dst.numel() == 0) return false;
+    if (src.shape() != dst.shape() || src.dtype() != dst.dtype()) return false;
+    int64_t inner = 1;
+    int64_t d = rank - 1;
+    for (; d >= 0; --d) {
+        if (dst.stride(d) != inner || src.stride(d) != inner) break;
+        inner *= dst.size(d);
+    }
+    if (d >= rank - 1) return false;  // not even the innermost dimension runs
+    if (d < 0) return false;         // both sides are contiguous
+    const int64_t dst_stride = dst.stride(d);
+    const int64_t src_stride = src.stride(d);
+    if (dst_stride < inner || src_stride < inner) return false;
+    int64_t span = 1;
+    for (int64_t q = d; q >= 0; --q) {
+        if (dst.stride(q) != dst_stride * span ||
+            src.stride(q) != src_stride * span) {
+            return false;
+        }
+        span *= dst.size(q);
+    }
+    out.inner = inner;
+    out.runs = span;
+    out.src_stride = src_stride;
+    out.dst_stride = dst_stride;
+    return true;
+}
+
+__global__ void copy_slab_runs_vec16_kernel(uint4* __restrict__ dst,
+                                            const uint4* __restrict__ src,
+                                            int64_t inner_vec,
+                                            int64_t src_stride_vec,
+                                            int64_t dst_stride_vec) {
+    const int64_t run = blockIdx.y;
+    const uint4* from = src + run * src_stride_vec;
+    uint4* to = dst + run * dst_stride_vec;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         c < inner_vec; c += step) {
+        to[c] = from[c];
+    }
+}
+
 }  // namespace
 
 Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
@@ -707,6 +764,38 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
                     static_cast<const uint4*>(src.data_ptr()), inner_vec,
                     static_cast<int>(rows.repeats));
                 checkCuda(cudaGetLastError(), "CUDA repeat-rows copy");
+                return self;
+            }
+        }
+    }
+
+    // Contiguous runs on both sides, separated by a uniform stride: the shape a
+    // slice leaves when it keeps the inner dimensions whole and only its outer
+    // offset differs from a packed layout.  One pass of sixteen-byte moves per
+    // run replaces the iterator's element-wide schedule, which is what makes a
+    // middle-axis pad copy (fill plus interior) land near the bus ceiling.
+    if (src_cuda && self.dtype() == src.dtype()) {
+        SlabRuns slab;
+        if (slab_runs_layout(self, src, slab)) {
+            const int64_t es = self.itemsize();
+            const int64_t inner_bytes = slab.inner * es;
+            // The kernel steps between runs in sixteen-byte units, so both run
+            // strides must be whole ones; a layout whose rows are not is left to
+            // the iterator below, which addresses in elements.
+            if (inner_bytes % 16 == 0 && (slab.src_stride * es) % 16 == 0 &&
+                (slab.dst_stride * es) % 16 == 0 && slab.runs <= 65535 &&
+                ((reinterpret_cast<uintptr_t>(self.data_ptr()) |
+                  reinterpret_cast<uintptr_t>(src.data_ptr())) & 15u) == 0) {
+                constexpr int kThreads = 256;
+                const int64_t inner_vec = inner_bytes / 16;
+                const int64_t chunks = (inner_vec + kThreads - 1) / kThreads;
+                const dim3 grid(static_cast<unsigned>(std::min<int64_t>(chunks, 65535)),
+                                static_cast<unsigned>(slab.runs), 1);
+                copy_slab_runs_vec16_kernel<<<grid, kThreads, 0, stream.stream()>>>(
+                    static_cast<uint4*>(self.data_ptr()),
+                    static_cast<const uint4*>(src.data_ptr()), inner_vec,
+                    slab.src_stride * es / 16, slab.dst_stride * es / 16);
+                checkCuda(cudaGetLastError(), "CUDA slab-run copy");
                 return self;
             }
         }
