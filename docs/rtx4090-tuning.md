@@ -159,6 +159,33 @@ The eight-row row of that table overstates the gap: the wide product picks a
 the 2.11× and 3.77× there are as much the library's shape choice as our work.
 `benchmark/bench_4090_layer.py` reproduces the table.
 
+## Eight-bit rows one to sixteen
+
+The narrow path used to be instantiated at whole row counts only, one, two,
+four, eight and sixteen, and a batch of three took the sixteen-row kernel: five
+times the arithmetic for the same answer, 29.4 us instead of 12.3 us on a 4096
+square.  A shared wider kernel cannot fix that on its own, because the row loop
+inside it is unrolled and a runtime bound in the middle of the unrolled body
+costs the unrolling: the same kernel with a row guard measured 74 us at sixteen
+rows instead of 34 us.  Every count from one to sixteen now has its own kernel,
+so the row bound is a template argument and the guards disappear.
+
+Batch against the same-width library call on a 4096 square, minimum of five
+medians over a hundred repetitions:
+
+| rows | 1 | 3 | 4 | 5 | 6 | 7 | 8 | 16 |
+|---|---|---|---|---|---|---|---|---|
+| this path (us) | 9.9 | 12.3 | 13.3 | 22.3 | 18.0 | 22.8 | 21.7 | 33.8 |
+| library, column-major weight (us) | 17.2 | 17.3 | 18.3 | 18.2 | 18.2 | 18.1 | 18.1 | 18.2 |
+
+Above four rows the product runs out of arithmetic rather than bytes and falls
+behind that column, which is why the row count stops at sixteen.  The column is
+also the friendliest case for the library: a row-major weight, which is what
+this path is handed, is not what the matrix pipe accepts, and the call
+underneath then transposes the operand first -- 37 us at 4096 square and 130 us
+at 14336 before the product starts.  Against that, the row above still wins,
+which is the reason the path keeps taking those batches.
+
 ## Numerics sweep
 
 Both narrow weight paths were swept over a shape grid before being called

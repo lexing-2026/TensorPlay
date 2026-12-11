@@ -427,9 +427,16 @@ bool try_fp8_weight_gemv(const Tensor& self,
     if (mat2.size(0) != reduction) {
         return false;
     }
-    if (rows != 1 && rows != 2 && rows != 4 && rows != 8 && rows != 16) {
+    if (rows < 1 || rows > 16) {
         return false;
     }
+    // The cut stays on the row count, not on the work.  A row-major weight is
+    // not what the matrix pipe accepts, so the library call underneath has to
+    // transpose the whole operand first, and that copy costs more than the
+    // arithmetic this path spends: at 14336 by 4096 the transpose alone is
+    // about 130 us against a library call of 18 us.  Declining on work would
+    // hand those shapes to the transpose, so the narrow path takes every batch
+    // it can hold.
     if (reduction < 256 || out_features < kFp8ColumnsPerBlock) {
         return false;
     }
@@ -508,6 +515,11 @@ bool try_fp8_weight_gemv(const Tensor& self,
     void* out_ptr = out.data_ptr();
     const cudaStream_t stream = getCurrentCUDAStream().stream();
 
+    // Every row count the path accepts is instantiated at its own width.  A
+    // shared wider kernel would either read activation rows the batch does not
+    // have or, with a runtime bound inside the unrolled row loop, lose the
+    // unrolling altogether -- the same kernel measured 74 us instead of 34 us on
+    // a 4096 square.
     switch (rows) {
         case 1:
             launchByDType<1>(activation_ptr, weight_ptr, scale_a_ptr,
@@ -521,8 +533,32 @@ bool try_fp8_weight_gemv(const Tensor& self,
                              out_ptr, partial_ptr, splits, out_dtype, e5m2,
                              reduction, out_features, stream);
             break;
+        case 3:
+            launchByDType<3>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
         case 4:
             launchByDType<4>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 5:
+            launchByDType<5>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 6:
+            launchByDType<6>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 7:
+            launchByDType<7>(activation_ptr, weight_ptr, scale_a_ptr,
                              scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
                              out_ptr, partial_ptr, splits, out_dtype, e5m2,
                              reduction, out_features, stream);
@@ -533,7 +569,49 @@ bool try_fp8_weight_gemv(const Tensor& self,
                              out_ptr, partial_ptr, splits, out_dtype, e5m2,
                              reduction, out_features, stream);
             break;
-        default:
+        case 9:
+            launchByDType<9>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 10:
+            launchByDType<10>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 11:
+            launchByDType<11>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 12:
+            launchByDType<12>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 13:
+            launchByDType<13>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 14:
+            launchByDType<14>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 15:
+            launchByDType<15>(activation_ptr, weight_ptr, scale_a_ptr,
+                             scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
+                             out_ptr, partial_ptr, splits, out_dtype, e5m2,
+                             reduction, out_features, stream);
+            break;
+        case 16:
             launchByDType<16>(activation_ptr, weight_ptr, scale_a_ptr,
                              scale_b_ptr, bias_ptr, bias_kind, result_scale_ptr,
                              out_ptr, partial_ptr, splits, out_dtype, e5m2,
