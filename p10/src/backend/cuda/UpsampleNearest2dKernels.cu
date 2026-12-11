@@ -21,6 +21,40 @@ namespace tensorplay {
 namespace cuda {
 namespace {
 
+// A nearest-neighbour step repeats one input value into a contiguous run of
+// outputs.  Writing that run with one store of the run's own width keeps every
+// cache sector fully covered; a narrow element written one at a time leaves
+// each sector half written, and the cache then fetches the line it is about to
+// overwrite.  Runs whose width has no matching scalar store fall back to the
+// element-by-element form.
+template <typename T, int Count>
+__device__ __forceinline__ void store_splat(T* dst, T value) {
+    T run[Count];
+#pragma unroll
+    for (int i = 0; i < Count; ++i) run[i] = value;
+    constexpr int kBytes = Count * static_cast<int>(sizeof(T));
+    if constexpr (kBytes == 2) {
+        unsigned short bits;
+        __builtin_memcpy(&bits, run, sizeof(bits));
+        *reinterpret_cast<unsigned short*>(dst) = bits;
+    } else if constexpr (kBytes == 4) {
+        unsigned int bits;
+        __builtin_memcpy(&bits, run, sizeof(bits));
+        *reinterpret_cast<unsigned int*>(dst) = bits;
+    } else if constexpr (kBytes == 8) {
+        unsigned long long bits;
+        __builtin_memcpy(&bits, run, sizeof(bits));
+        *reinterpret_cast<unsigned long long*>(dst) = bits;
+    } else if constexpr (kBytes == 16) {
+        uint4 bits;
+        __builtin_memcpy(&bits, run, sizeof(bits));
+        *reinterpret_cast<uint4*>(dst) = bits;
+    } else {
+#pragma unroll
+        for (int i = 0; i < Count; ++i) dst[i] = run[i];
+    }
+}
+
 template <typename scalar_t, int ScaleH, int ScaleW>
 __global__ void upsample_nearest2d_integer_scale_kernel(
     const scalar_t* __restrict__ idata, scalar_t* __restrict__ odata,
@@ -35,9 +69,69 @@ __global__ void upsample_nearest2d_integer_scale_kernel(
     const int64_t w1 = w2 / ScaleW;
     for (int64_t n_c = nc_start; n_c < nc; n_c += nc_stride) {
         const scalar_t value = idata[(n_c * height1 + h1) * width1 + w1];
+        store_splat<scalar_t, ScaleW>(
+            odata + (n_c * height2 + h2) * width2 + w2, value);
+    }
+}
+
+// One thread covers a sixteen-byte run of output: it reads the few input
+// elements that run repeats, expands them in registers, and writes the run with
+// a single store per output row.  Sixteen bytes per thread means a warp covers
+// a contiguous 512-byte span with each store, so no two instructions split a
+// cache sector.  A run that is not a whole divisor of sixteen bytes, or a row
+// whose length is not a whole number of runs, is answered by the per-element
+// form above.
+template <typename scalar_t, int ScaleH, int ScaleW>
+__global__ void upsample_nearest2d_integer_scale_vec_kernel(
+    const scalar_t* __restrict__ idata, scalar_t* __restrict__ odata,
+    const int64_t nc, const int64_t height1, const int64_t width1,
+    const int64_t height2, const int64_t width2, const int64_t groups) {
+    constexpr int kRunBytes = ScaleW * static_cast<int>(sizeof(scalar_t));
+    constexpr int kInputs = kRunBytes <= 16 && 16 % kRunBytes == 0
+                                ? 16 / kRunBytes
+                                : 1;
+    constexpr int kLoadBytes = kInputs * static_cast<int>(sizeof(scalar_t));
+    constexpr int kRunElems = 16 / static_cast<int>(sizeof(scalar_t));
+    const unsigned rows = static_cast<unsigned>(height1) *
+                          static_cast<unsigned>(groups);
+    const unsigned pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= rows) return;
+    const unsigned g = pos % static_cast<unsigned>(groups);
+    const unsigned h1 = pos / static_cast<unsigned>(groups);
+    const int64_t nc_start = static_cast<int64_t>(blockIdx.y);
+    const int64_t nc_stride = static_cast<int64_t>(gridDim.y);
+    for (int64_t n_c = nc_start; n_c < nc; n_c += nc_stride) {
+        const scalar_t* src = idata + (n_c * height1 + h1) * width1 +
+                              static_cast<int64_t>(g) * kInputs;
+        scalar_t values[kInputs];
+        if constexpr (kLoadBytes == 4) {
+            unsigned raw;
+            __builtin_memcpy(&raw, src, sizeof(raw));
+            __builtin_memcpy(values, &raw, sizeof(raw));
+        } else if constexpr (kLoadBytes == 8) {
+            unsigned long long raw;
+            __builtin_memcpy(&raw, src, sizeof(raw));
+            __builtin_memcpy(values, &raw, sizeof(raw));
+        } else {
 #pragma unroll
-        for (int k = 0; k < ScaleW; ++k) {
-            odata[(n_c * height2 + h2) * width2 + w2 + k] = value;
+            for (int i = 0; i < kInputs; ++i) values[i] = src[i];
+        }
+        scalar_t run[kRunElems];
+#pragma unroll
+        for (int i = 0; i < kInputs; ++i) {
+            const scalar_t value = values[i];
+#pragma unroll
+            for (int k = 0; k < ScaleW; ++k) run[i * ScaleW + k] = value;
+        }
+        scalar_t* dst = odata +
+            (n_c * height2 + static_cast<int64_t>(h1) * ScaleH) * width2 +
+            static_cast<int64_t>(g) * kRunElems;
+#pragma unroll
+        for (int r = 0; r < ScaleH; ++r) {
+            uint4 chunk;
+            __builtin_memcpy(&chunk, run, 16);
+            *reinterpret_cast<uint4*>(dst +
+                static_cast<int64_t>(r) * width2) = chunk;
         }
     }
 }
@@ -173,6 +267,27 @@ Tensor upsample_nearest2d_cuda(const Tensor& self, const std::vector<int64_t>& o
             integer_scale_matches(scales_w, W1, W2) &&
             scale_h >= 2 && scale_h <= 4 && scale_w >= 2 && scale_w <= 4) {
             auto launch_integer = [&]<int ScaleH, int ScaleW>() {
+                constexpr int kRunBytes =
+                    ScaleW * static_cast<int>(sizeof(scalar_t));
+                constexpr bool kVector =
+                    kRunBytes <= 16 && 16 % kRunBytes == 0;
+                constexpr int kInputs = kVector ? 16 / kRunBytes : 1;
+                const int64_t groups = W1 / kInputs;
+                if (kVector && W1 % kInputs == 0 && groups > 0) {
+                    constexpr unsigned kThreads = 256;
+                    const int64_t rows = H1 * groups;
+                    const unsigned grid_x = static_cast<unsigned>(
+                        (rows + kThreads - 1) / kThreads);
+                    const unsigned grid_y = static_cast<unsigned>(
+                        std::min<int64_t>(65535, N * C));
+                    upsample_nearest2d_integer_scale_vec_kernel<
+                        scalar_t, ScaleH, ScaleW>
+                        <<<dim3(grid_x, grid_y), kThreads, 0,
+                            getCurrentCUDAStream().stream()>>>(
+                            in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(),
+                            N * C, H1, W1, H2, W2, groups);
+                    return;
+                }
                 const unsigned block_x = static_cast<unsigned>(std::min<int64_t>(
                     32, std::max<int64_t>(1, W2 / ScaleW)));
                 const unsigned block_y = static_cast<unsigned>(std::min<int64_t>(
