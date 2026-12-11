@@ -55,8 +55,11 @@ def pack_weight(weight):
     if source.ndim != 2:
         raise ValueError("pack_weight expects a 2-D weight")
     out_features, reduction = source.shape
-    if reduction % BLOCK != 0:
-        raise ValueError("reduction extent must be a multiple of 16")
+    # The kernel walks the reduction in sixteen-byte spans and reads each row
+    # through a sixteen-byte aligned pointer, so the packed row stride has to
+    # be a whole number of spans.
+    if reduction % (2 * BLOCK) != 0:
+        raise ValueError("reduction extent must be a multiple of 32")
 
     blocks = source.reshape(out_features, reduction // BLOCK, BLOCK)
     block_max = np.max(np.abs(blocks), axis=-1)
