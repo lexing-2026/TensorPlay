@@ -9,6 +9,7 @@
 #include "Quantizer.h"
 #include "CUDARuntime.h"
 #include "CUDALoops.cuh"
+#include "InterleaveRowsCommon.cuh"
 
 #include <cuda_runtime.h>
 
@@ -804,6 +805,59 @@ Tensor pixel_shuffle_cuda(const Tensor& self, int64_t upscale_factor) {
     Tensor sc = self.contiguous();
     const int64_t input_height = self.size(-2);
     const int64_t input_width = self.size(-1);
+    // An output row here is the interleave of r source rows, one plane apart,
+    // so the row-oriented walk below writes whole sixteen-byte packets: the
+    // linear gather needs two quotients per element and issues one store for
+    // each of them.
+    const int64_t itemsize = static_cast<int64_t>(out.itemsize());
+    const int64_t row_bytes = output_width * itemsize;
+    if ((r == 2 || r == 4) && itemsize >= 1 && itemsize <= 8 &&
+        (itemsize & (itemsize - 1)) == 0 && row_bytes % 16 == 0 &&
+        (16 / itemsize) % r == 0) {
+        const int64_t out_rows = out.numel() / output_width;
+        const int64_t row_vec = row_bytes / 16;
+        const int64_t run_stride = input_height * input_width;
+        auto row_base = [=] GPU_LAMBDA(int64_t row) -> int64_t {
+            const int64_t oh = row % output_height;
+            const int64_t rest = row / output_height;
+            const int64_t oc = rest % C;
+            const int64_t base = rest / C;
+            const int64_t ih = oh / r;
+            const int64_t sh = oh - ih * r;
+            return ((base * input_channels + oc * factor_squared + sh * r) *
+                        input_height + ih) * input_width;
+        };
+        constexpr int kThreads = 256;
+        const dim3 grid(interleave_rows_blocks(out_rows, kThreads));
+        const cudaStream_t stream = getCurrentCUDAStream().stream();
+        uint4* dst_packets = static_cast<uint4*>(out.data_ptr());
+#define TP_PS_INTERLEAVE(ctype, runs_) \
+        interleave_rows_kernel<ctype, runs_><<<grid, kThreads, 0, stream>>>( \
+            dst_packets, static_cast<const ctype*>(sc.data_ptr()), row_base, \
+            run_stride, row_vec, out_rows)
+        if (itemsize == 1) {
+            if (r == 2) TP_PS_INTERLEAVE(uint8_t, 2);
+            else TP_PS_INTERLEAVE(uint8_t, 4);
+            CUDA_CHECK(cudaGetLastError());
+            return out;
+        }
+        if (itemsize == 2) {
+            if (r == 2) TP_PS_INTERLEAVE(uint16_t, 2);
+            else TP_PS_INTERLEAVE(uint16_t, 4);
+            CUDA_CHECK(cudaGetLastError());
+            return out;
+        }
+        if (itemsize == 4) {
+            if (r == 2) TP_PS_INTERLEAVE(uint32_t, 2);
+            else TP_PS_INTERLEAVE(uint32_t, 4);
+            CUDA_CHECK(cudaGetLastError());
+            return out;
+        }
+        TP_PS_INTERLEAVE(uint64_t, 2);
+        CUDA_CHECK(cudaGetLastError());
+        return out;
+#undef TP_PS_INTERLEAVE
+    }
 #define TP_PS(ctype, name_) \
     case DType::name_: { \
         const ctype* source = sc.data_ptr<ctype>(); \
