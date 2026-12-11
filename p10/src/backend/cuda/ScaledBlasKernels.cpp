@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -385,6 +386,109 @@ int to_cublaslt_scale_mode(ScalingMode mode) {
 }
 #endif
 
+// The heuristic walks the algorithm table for the descriptors it is handed, and
+// that walk is host work of a few microseconds on every call.  A decoder layer
+// runs the same half dozen products on every step, so the answer is kept per
+// descriptor set: a hit costs a comparison of ten integers, a miss queries once
+// and fills a slot.  Sixty-four slots hold every shape a layer asks for; past
+// that the oldest slot is reused.
+struct AlgoKey {
+    int64_t m = 0;
+    int64_t k = 0;
+    int64_t n = 0;
+    int64_t lda = 0;
+    int64_t ldb = 0;
+    int64_t ldc = 0;
+    int dtype_a = 0;
+    int dtype_b = 0;
+    int dtype_c = 0;
+    int dtype_d = 0;
+    int op_a = 0;
+    int op_b = 0;
+    int scale_a = 0;
+    int scale_b = 0;
+    int bias_dtype = -1;
+    int fast_accum = 0;
+    int scale_result = 0;
+    int scale_a_align = 0;
+    int scale_b_align = 0;
+
+    bool operator==(const AlgoKey& other) const {
+        return m == other.m && k == other.k && n == other.n &&
+               lda == other.lda && ldb == other.ldb && ldc == other.ldc &&
+               dtype_a == other.dtype_a && dtype_b == other.dtype_b &&
+               dtype_c == other.dtype_c && dtype_d == other.dtype_d &&
+               op_a == other.op_a && op_b == other.op_b &&
+               scale_a == other.scale_a && scale_b == other.scale_b &&
+               bias_dtype == other.bias_dtype &&
+               fast_accum == other.fast_accum &&
+               scale_result == other.scale_result &&
+               scale_a_align == other.scale_a_align &&
+               scale_b_align == other.scale_b_align;
+    }
+};
+
+constexpr size_t kAlgoSlots = 64;
+
+struct AlgoEntry {
+    AlgoKey key;
+    cublasLtMatmulAlgo_t algo{};
+};
+
+struct AlgoTable {
+    std::mutex mutex;
+    std::array<AlgoEntry, kAlgoSlots> entries;
+    size_t count = 0;
+    size_t next = 0;
+};
+
+AlgoTable& algo_table() {
+    static auto* table = new AlgoTable();
+    return *table;
+}
+
+// Returns the algorithm for this descriptor set, querying on a miss.  A null
+// return means the pipe offered nothing for these operands.
+const cublasLtMatmulAlgo_t* resolve_fp8_algo(
+    const AlgoKey& key,
+    cublasLtHandle_t handle,
+    cublasLtMatmulDesc_t compute,
+    cublasLtMatrixLayout_t a_layout,
+    cublasLtMatrixLayout_t b_layout,
+    cublasLtMatrixLayout_t c_layout,
+    cublasLtMatrixLayout_t d_layout,
+    cublasLtMatmulPreference_t preference) {
+    AlgoTable& table = algo_table();
+    {
+        std::lock_guard<std::mutex> lock(table.mutex);
+        for (size_t index = 0; index < table.count; ++index) {
+            if (table.entries[index].key == key) {
+                return &table.entries[index].algo;
+            }
+        }
+    }
+    cublasLtMatmulHeuristicResult_t heuristic{};
+    int returned_results = 0;
+    const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
+        handle, compute, a_layout, b_layout, c_layout, d_layout, preference, 1,
+        &heuristic, &returned_results);
+    if (status != CUBLAS_STATUS_SUCCESS || returned_results == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(table.mutex);
+    // Another caller may have filled the slot while this one was querying.
+    for (size_t index = 0; index < table.count; ++index) {
+        if (table.entries[index].key == key) {
+            return &table.entries[index].algo;
+        }
+    }
+    const size_t slot =
+        table.count < kAlgoSlots ? table.count++ : table.next++ % kAlgoSlots;
+    table.entries[slot].key = key;
+    table.entries[slot].algo = heuristic.algo;
+    return &table.entries[slot].algo;
+}
+
 bool can_use_native_cublaslt_fp8(
     DeviceComputeCapability cc,
     const Tensor& mat1,
@@ -570,20 +674,37 @@ bool try_native_cublaslt_fp8(
     pref.set(CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, kWorkspaceBytes);
 
     cublasLtHandle_t handle = CUDAContext::getCublasLtHandle();
-    cublasLtMatmulHeuristicResult_t heuristic{};
-    int returned_results = 0;
-    const cublasStatus_t heuristic_status = cublasLtMatmulAlgoGetHeuristic(
-        handle,
-        compute_desc.get(),
-        a_desc.get(),
-        b_desc.get(),
-        c_desc.get(),
-        d_desc.get(),
-        pref.get(),
-        1,
-        &heuristic,
-        &returned_results);
-    if (heuristic_status != CUBLAS_STATUS_SUCCESS || returned_results == 0) {
+
+    AlgoKey key;
+    key.m = m;
+    key.k = k;
+    key.n = n;
+    key.lda = lda;
+    key.ldb = ldb;
+    key.ldc = ldc;
+    key.dtype_a = static_cast<int>(to_cuda_data_type(mata.dtype()));
+    key.dtype_b = static_cast<int>(to_cuda_data_type(matb.dtype()));
+    key.dtype_c = static_cast<int>(to_cuda_data_type(c_dtype));
+    key.dtype_d = static_cast<int>(to_cuda_data_type(result_mat.dtype()));
+    key.op_a = static_cast<int>(op_a);
+    key.op_b = static_cast<int>(op_b);
+    key.scale_a = static_cast<int>(scaling_mata);
+    key.scale_b = static_cast<int>(scaling_matb);
+    key.bias_dtype =
+        bias.has_value() ? static_cast<int>(to_cuda_data_type(bias->dtype())) : -1;
+    key.fast_accum = fast_accum;
+    key.scale_result = scale_result.has_value() ? 1 : 0;
+    // Some algorithms want the scale words on a sixteen-byte boundary; a view
+    // into a larger buffer can land elsewhere, so the offset class joins the key.
+    key.scale_a_align =
+        static_cast<int>(reinterpret_cast<uintptr_t>(scale_a.data_ptr()) % 16);
+    key.scale_b_align =
+        static_cast<int>(reinterpret_cast<uintptr_t>(scale_b.data_ptr()) % 16);
+
+    const cublasLtMatmulAlgo_t* algo = resolve_fp8_algo(
+        key, handle, compute_desc.get(), a_desc.get(), b_desc.get(),
+        c_desc.get(), d_desc.get(), pref.get());
+    if (algo == nullptr) {
         return false;
     }
 
@@ -606,7 +727,7 @@ bool try_native_cublaslt_fp8(
         c_desc.get(),
         result_mat.data_ptr(),
         d_desc.get(),
-        &heuristic.algo,
+        algo,
         workspace,
         kWorkspaceBytes,
         stream));

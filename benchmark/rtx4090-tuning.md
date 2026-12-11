@@ -479,15 +479,30 @@ The same layer as before, with a fourth weight arrangement:
 | 2048 | 6.374 | 5.539 (1.15×) | 3.824 (1.67×) | 3.424 (1.86×) | — |
 
 So the arrangement to ship is not one arrangement: an output-major weight wins
-from four rows up, and takes the sixteen-row and prefill layers from 1.20× and
-1.21× to 1.73× and 1.68×, while at a single row the narrow product still keeps
-the forty microseconds that the pipe path spends per call on its own bookkeeping
--- six products a layer, about seven microseconds each. Caching that bookkeeping
-per shape would make output-major the only arrangement worth keeping, and would
-retire the narrow weight-only product entirely for eight-bit weights.
+from four rows up, and takes the sixteen-row and prefill layers from 1.20x and
+1.21x to 1.73x and 1.68x. At a single row the narrow weight-only product still
+leads, but by less than the first accounting credited.
 
 The four-bit product is a different story: there is no four-bit pipe to hand the
 weight to, so its packed layout stays.
+
+### The host bill per call
+
+A call repeated inside a loop, no cache flush, twenty repeats, dispatch timed on
+the host without synchronising: 11.8 us for an output-major eight-bit product of
+4096 by 22016, 15.3 us for the reduction-major view of the same bytes, 14.2 us
+for a bf16 product of the same shape. The algorithm lookup is now kept per
+descriptor set -- twenty integers covering the operand strides, both scale modes,
+the epilogue, the accumulate flag and the alignment class of both scale words --
+so the pipe no longer walks its algorithm table on every call. A hit costs one
+comparison chain and no device work; a miss queries once and fills a slot.
+
+What is left is argument marshalling and the descriptor objects, which the bf16
+product pays too, so the single-row deficit was never seven microseconds of pipe
+bookkeeping: the layer at one row reads 0.348 ms before the lookup was kept and
+0.331 to 0.345 ms across repeats after, inside the run-to-run spread. The narrow
+weight-only product therefore keeps a real, if small, lead at one row, and the
+reason is the binding layer rather than the multiply.
 
 ## The lookup and the draw: roof and floor
 
