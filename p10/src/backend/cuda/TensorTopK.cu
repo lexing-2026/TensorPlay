@@ -761,11 +761,21 @@ void launch_sorted_topk(Tensor& values, Tensor& indices, int64_t rows,
 #else
     launch_warp_merge_sort<T, 128>(values, indices, rows, k, inner, largest);
 #endif
+  } else if (padded <= 256) {
+    launch_selected_radix_sort<T, Key, 32, 8>(values, indices, rows, k, inner,
+                                              largest);
+  } else if (padded <= 512) {
+    launch_selected_radix_sort<T, Key, 64, 8>(values, indices, rows, k, inner,
+                                              largest);
   } else if (padded <= 1024) {
-    launch_selected_radix_sort<T, Key, 32, 32>(values, indices, rows, k, inner,
+    // A pair of slots costs twelve bytes of registers per item, so the block
+    // carries eight of them per thread: the same 1024 slots with 32 items per
+    // thread sits past a hundred and fifty registers and spills the block sort
+    // into local memory.
+    launch_selected_radix_sort<T, Key, 128, 8>(values, indices, rows, k, inner,
                                                 largest);
   } else if (padded <= 2048) {
-    launch_selected_radix_sort<T, Key, 64, 32>(values, indices, rows, k, inner,
+    launch_selected_radix_sort<T, Key, 256, 8>(values, indices, rows, k, inner,
                                                 largest);
   } else {
     // A 4096-slot BlockRadixSort TempStorage needs 67584B of static shared
