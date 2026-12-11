@@ -5,6 +5,7 @@
 #include "Exception.h"
 #include "TensorIterator.h"
 #include "CUDALoops.cuh"
+#include "InterleaveRowsCommon.cuh"
 #include "Complex.h"
 #include "Quantizer.h"
 #include <cuda_runtime.h>
@@ -506,27 +507,52 @@ bool transpose_layout_is_strided_outer_4d(const Tensor& self, const Tensor& src)
     return outer_count <= 65535 && self.numel() > 0;
 }
 
-// A broadcast source whose leading dimensions are all stride zero repeats
-// one contiguous block.  Returns that block length in elements, or -1 when
-// the layout is anything else.
-int64_t broadcast_block_repeat(const Tensor& self, const Tensor& src,
-                               const Tensor& src_in) {
-    if (!src_in.is_contiguous() || src_in.numel() == 0 ||
-        src_in.numel() == self.numel()) {
-        return -1;
-    }
+// A broadcast source whose zero stride covers a leading run of dimensions
+// repeats one contiguous block.  Returns that block length in elements, or -1
+// when the layout is anything else.
+int64_t broadcast_block_repeat(const Tensor& dst, const Tensor& src) {
+    if (dst.dim() < 1 || dst.numel() == 0) return -1;
     int64_t block = 1;
     int64_t dim = src.dim() - 1;
     for (; dim >= 0; --dim) {
+        if (src.size(dim) == 1) continue;
         if (src.stride(dim) == 0) break;
         if (src.stride(dim) != block) return -1;
         block *= src.size(dim);
     }
-    if (block != src_in.numel()) return -1;
+    if (dim < 0) return -1;  // nothing repeats
     for (int64_t q = 0; q <= dim; ++q) {
+        if (src.size(q) == 1) continue;
         if (src.stride(q) != 0) return -1;
     }
-    return self.numel() % block == 0 ? block : -1;
+    if (block <= 0 || dst.numel() % block != 0) return -1;
+    return block;
+}
+
+// The other shape of a repeated dimension: it is the innermost one, so the
+// destination is the source with every element written `reps` times in a row
+// and the whole buffer is one flat run.  Returns `reps`, or -1.
+int64_t repeat_element_layout(const Tensor& dst, const Tensor& src) {
+    if (!dst.is_contiguous() || dst.dim() < 1 || dst.numel() == 0) return -1;
+    int64_t repeated = -1;
+    for (int64_t d = 0; d < dst.dim(); ++d) {
+        if (src.size(d) != dst.size(d)) return -1;
+        if (dst.size(d) == 1) continue;
+        if (src.stride(d) == 0) {
+            if (repeated >= 0) return -1;
+            repeated = d;
+            continue;
+        }
+        if (repeated >= 0) return -1;  // the repeated run has to reach the end
+    }
+    if (repeated < 0) return -1;
+    const int64_t reps = dst.size(repeated);
+    if (reps < 2) return -1;
+    for (int64_t d = 0; d < repeated; ++d) {
+        if (dst.size(d) == 1) continue;
+        if (src.stride(d) * reps != dst.stride(d)) return -1;
+    }
+    return reps;
 }
 
 // Writes one contiguous block over and over.  Sixteen bytes per thread per
@@ -725,7 +751,7 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
     // is that block written over and over, so it goes out in sixteen-byte
     // stores instead of the strided walker's scalar ones.
     if (src_cuda && self.dtype() == src.dtype() && self.is_contiguous()) {
-        const int64_t block = broadcast_block_repeat(self, src, src_in);
+        const int64_t block = broadcast_block_repeat(self, src);
         const int64_t block_bytes = block * self.itemsize();
         if (block > 0 && self.numel() > 0 && block_bytes % 16 == 0 &&
             ((reinterpret_cast<uintptr_t>(self.data_ptr()) |
@@ -767,6 +793,45 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
                 checkCuda(cudaGetLastError(), "CUDA repeat-rows copy");
                 return self;
             }
+        }
+    }
+
+    // The repeated dimension innermost instead of in the middle: every element
+    // of the source is written `reps` times in a row, so the whole buffer is a
+    // single flat run and a thread fills one packet from copies of the few
+    // source elements it covers.
+    if (src_cuda && self.dtype() == src.dtype() && self.is_contiguous()) {
+        const int64_t reps = repeat_element_layout(self, src);
+        const int64_t es = self.itemsize();
+        const int64_t packet = 16 / es;
+        if ((reps == 2 || reps == 4) && es >= 1 && es <= 8 &&
+            (es & (es - 1)) == 0 && packet % reps == 0 &&
+            self.numel() % packet == 0 &&
+            ((reinterpret_cast<uintptr_t>(self.data_ptr()) |
+              reinterpret_cast<uintptr_t>(src.data_ptr())) & 15u) == 0) {
+            constexpr int kThreads = 256;
+            const int64_t nvec = self.numel() / packet;
+            const int grid = packet_blocks(nvec, kThreads);
+            uint4* dst_packets = static_cast<uint4*>(self.data_ptr());
+            const void* src_elems = src.data_ptr();
+#define TP_COPY_REPEAT_ELEMENTS(ctype, reps_) \
+            repeat_element_kernel<ctype, reps_><<<grid, kThreads, 0, stream.stream()>>>( \
+                dst_packets, static_cast<const ctype*>(src_elems), nvec)
+            if (es == 1) {
+                if (reps == 2) TP_COPY_REPEAT_ELEMENTS(uint8_t, 2);
+                else TP_COPY_REPEAT_ELEMENTS(uint8_t, 4);
+            } else if (es == 2) {
+                if (reps == 2) TP_COPY_REPEAT_ELEMENTS(uint16_t, 2);
+                else TP_COPY_REPEAT_ELEMENTS(uint16_t, 4);
+            } else if (es == 4) {
+                if (reps == 2) TP_COPY_REPEAT_ELEMENTS(uint32_t, 2);
+                else TP_COPY_REPEAT_ELEMENTS(uint32_t, 4);
+            } else if (reps == 2) {
+                TP_COPY_REPEAT_ELEMENTS(uint64_t, 2);
+            }
+#undef TP_COPY_REPEAT_ELEMENTS
+            checkCuda(cudaGetLastError(), "CUDA repeat-element broadcast copy");
+            return self;
         }
     }
 
