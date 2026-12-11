@@ -88,3 +88,29 @@ def test_interpolate_nearest_reads_a_non_contiguous_plane():
                                        size=(16, 16), mode="nearest")
     want = torch_F.interpolate(full[..., 0], size=(16, 16), mode="nearest")
     check_close(got, want, "non-contiguous")
+
+
+@pytest.mark.parametrize("dtype", DTYPE_PARAMS)
+@pytest.mark.parametrize("scale", (2, 3, 4, 1.5, 2.5))
+def test_interpolate_nearest_with_an_explicit_scale_factor(scale, dtype):
+    """A scale factor must sample the same source pixels as a target size.
+
+    A whole-number factor selects the repeated-run kernels, which only hold
+    when the factor is exactly output/input; a fractional one has to stay on
+    the general path, where the factor is inverted for the source index.
+    """
+    reference = torch.randn(1, 2, 8, 8, dtype=torch.float32).to(dtype)
+    got = tp.nn.functional.interpolate(to_tp(reference), scale_factor=scale,
+                                       mode="nearest")
+    want = torch_F.interpolate(reference, scale_factor=scale, mode="nearest")
+    check_close(got, want, f"scale_factor={scale} {dtype}")
+
+    source = reference.detach().clone().requires_grad_(True)
+    upstream = torch.randn(want.shape, dtype=torch.float32).to(dtype)
+    torch_F.interpolate(source, scale_factor=scale,
+                        mode="nearest").backward(upstream)
+    ours = to_tp(reference)
+    ours.requires_grad_(True)
+    tp.nn.functional.interpolate(ours, scale_factor=scale,
+                                 mode="nearest").backward(to_tp(upstream))
+    check_close(ours.grad, source.grad, f"scale_factor={scale} gradient {dtype}")

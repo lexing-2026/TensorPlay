@@ -53,10 +53,14 @@ inline accscalar_t compute_scales_value_backwards_h(const std::optional<double>&
 }
 
 
+// The frame receives an output/input multiplier, so an integer fast path is
+// only valid when that multiplier is exactly output_size / input_size.  A
+// caller that pairs a size with an unrelated multiplier still has to take the
+// general path, which inverts the multiplier for its source index.
 inline bool integer_scale_matches(const std::optional<double>& scale,
                                   int64_t input_size, int64_t output_size) {
-    if (!scale.has_value() || output_size == 0) return true;
-    const double expected = static_cast<double>(input_size) / output_size;
+    if (!scale.has_value() || input_size == 0) return true;
+    const double expected = static_cast<double>(output_size) / input_size;
     return std::abs(scale.value() - expected) <=
         1e-6 * std::max<double>(1.0, std::abs(expected));
 }
