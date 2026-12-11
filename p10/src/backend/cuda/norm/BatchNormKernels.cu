@@ -101,6 +101,7 @@ struct RememberedStatistics {
     Tensor invstd;
     uint32_t version = 0;
     const void* stream = nullptr;
+    double eps = 0.0;
 };
 
 constexpr size_t kStatisticsSlots = 32;
@@ -120,19 +121,34 @@ inline StatisticsSlots& statistics_slots() {
 }
 
 void remember_batch_statistics(const Tensor& operand, const Tensor& mean,
-                               const Tensor& invstd) {
+                               const Tensor& invstd, double eps) {
     StatisticsSlots& cache = statistics_slots();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    RememberedStatistics& slot =
-        cache.slots[cache.next++ % kStatisticsSlots];
+    // One entry per operand: a second forward of the same tensor replaces the
+    // pair its predecessor left, so a lookup always answers with the most
+    // recent derivation instead of an older one that still matches.
+    RememberedStatistics* found = nullptr;
+    for (RememberedStatistics& candidate : cache.slots) {
+        if (candidate.operand.defined() &&
+            candidate.operand.impl() == operand.impl()) {
+            found = &candidate;
+            break;
+        }
+    }
+    RememberedStatistics& slot = found != nullptr
+        ? *found
+        : cache.slots[cache.next++ % kStatisticsSlots];
     slot.operand = operand;
-    slot.mean = mean;
-    slot.invstd = invstd;
+    // The backward consumes the pair as values the forward derived, not as a
+    // path back to the operand, so it carries no dependency of its own.
+    slot.mean = mean.detach();
+    slot.invstd = invstd.detach();
     slot.version = operand._version();
     slot.stream = getCurrentCUDAStream().stream();
+    slot.eps = eps;
 }
 
-bool recall_batch_statistics(const Tensor& operand, Tensor& mean,
+bool recall_batch_statistics(const Tensor& operand, double eps, Tensor& mean,
                              Tensor& invstd) {
     if (!operand.impl()->version_counter().is_enabled()) return false;
     const void* stream = getCurrentCUDAStream().stream();
@@ -140,7 +156,8 @@ bool recall_batch_statistics(const Tensor& operand, Tensor& mean,
     std::lock_guard<std::mutex> lock(cache.mutex);
     for (RememberedStatistics& slot : cache.slots) {
         if (slot.operand.defined() && slot.operand.impl() == operand.impl() &&
-            slot.version == operand._version() && slot.stream == stream) {
+            slot.version == operand._version() && slot.stream == stream &&
+            slot.eps == eps) {
             mean = slot.mean;
             invstd = slot.invstd;
             return true;
@@ -268,7 +285,8 @@ Tensor batch_norm_cudnn(
     CUDNN_CHECK(cudnnDestroyTensorDescriptor(y_desc));
     CUDNN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
     if (training) {
-        remember_batch_statistics(input_bn, saved_mean, saved_inverse_variance);
+        remember_batch_statistics(input_bn, saved_mean, saved_inverse_variance,
+                                  eps);
     }
     return output;
 }
@@ -317,7 +335,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cudnn(
     if (training) {
         // The forward derived the batch statistics and left them for this
         // call; only a miss falls back to reducing the operand again.
-        if (!recall_batch_statistics(input_bn, saved_mean,
+        if (!recall_batch_statistics(input_bn, eps, saved_mean,
                                      saved_inverse_variance)) {
             std::tie(saved_mean, saved_inverse_variance) =
                 batch_norm::batch_norm_stats_cuda(input_bn, eps);
@@ -1503,6 +1521,9 @@ Tensor batch_norm_cuda(
         std::tie(mean, var) = batch_norm::batch_norm_update_stats_cuda(
             x, running_mean, running_var, momentum);
         invstd = ops::rsqrt(var + Scalar(eps));
+        // The backward asks for the same pair, so leave it keyed on the
+        // operand it belongs to.
+        remember_batch_statistics(x, mean, invstd, eps);
     } else {
         std::tie(mean, invstd) = running_statistics(x, running_mean, running_var, eps);
     }
@@ -1534,7 +1555,11 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cuda(
     Tensor mean;
     Tensor invstd;
     if (training) {
-        std::tie(mean, invstd) = batch_norm::batch_norm_stats_cuda(x, eps);
+        // The forward derived this pair and left it for this call; only a miss
+        // reduces the operand again.
+        if (!recall_batch_statistics(x, eps, mean, invstd)) {
+            std::tie(mean, invstd) = batch_norm::batch_norm_stats_cuda(x, eps);
+        }
     } else {
         std::tie(mean, invstd) = running_statistics(x, running_mean, running_var, eps);
     }

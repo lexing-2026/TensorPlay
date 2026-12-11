@@ -254,8 +254,27 @@ __device__ __forceinline__ T bn_block_reduce(T val, const ReduceOp& op, const T&
 template <typename scalar_t, typename Op, typename PTA>
 __device__ scalar_t bn_reduce(Op op, PTA tensor, int plane) {
     scalar_t sum = static_cast<scalar_t>(0);
+    // Each element is two reads and a multiply that only feeds an addition, so
+    // a group fetched ahead keeps the reads outstanding while the sum folds
+    // them in the same order it would have taken one by one.
+    constexpr int kLoadGroup = 8;
+    const int feature_size = static_cast<int>(tensor.size(2));
+    const int stride = static_cast<int>(blockDim.x);
     for (int batch = threadIdx.y; batch < tensor.size(0); batch += blockDim.y) {
-        for (int x = threadIdx.x; x < tensor.size(2); x += blockDim.x) {
+        int x = threadIdx.x;
+        for (; x + (kLoadGroup - 1) * stride < feature_size;
+             x += stride * kLoadGroup) {
+            scalar_t part[kLoadGroup];
+#pragma unroll
+            for (int u = 0; u < kLoadGroup; ++u) {
+                part[u] = op(batch, plane, x + u * stride);
+            }
+#pragma unroll
+            for (int u = 0; u < kLoadGroup; ++u) {
+                sum += part[u];
+            }
+        }
+        for (; x < feature_size; x += stride) {
             sum += op(batch, plane, x);
         }
     }
