@@ -584,3 +584,39 @@ warp, so atomics only ever collide inside a warp, takes that pass to 63.1 us --
 about 0.84x the reference rather than 0.68x. Fusing the four byte passes into one
 would pay the atomic cost four times over, so the passes stay separate: the wide
 masked draw only passes the reference once the pass count itself comes down.
+
+## What the prefill layer is made of
+
+Two thousand and forty-eight rows, eight-bit weights, output-major, cache of
+four thousand and ninety-six, each stage timed on its own:
+
+| stage | ms | TFLOP/s |
+|---|---|---|
+| q_proj | 0.258 | 266 |
+| k_proj | 0.101 | 170 |
+| v_proj | 0.100 | 171 |
+| o_proj | 0.257 | 267 |
+| gate_up (4096 by 22016) | 1.366 | 270 |
+| down (11008 by 4096) | 0.680 | 272 |
+| attention (bf16, no mask) | 0.941 | 146 |
+| six products | 2.763 | 261 |
+
+The layer reads 3.42 ms end to end, so the products are four fifths of it and
+attention most of the rest; norms and the gated multiply are the loose change.
+
+Two things follow. First, the algorithm space is exhausted: the pipe's first
+suggestion was the fastest of the eight it offers at all three shapes, within
+one percent, so asking for more results and picking by trial buys nothing. The
+absolute rates those suggestions reach are 320 TFLOP/s on the 22016-wide shape
+and 300 on the square one, measured cold; in the warm layer loop the same
+products read 266 to 272. Second, 261 TFLOP/s is forty percent of the dense
+eight-bit peak, and the same shapes in half precision land at forty-three
+percent of the half-precision peak, so the shortfall is the card holding these
+shapes at four tenths of peak rather than a defect of one side.
+
+The narrow products are the exception: at an output width of 1024 the rate drops
+to 170 TFLOP/s, which is two waves of tiles for the whole grid. That is worth
+0.2 ms of the layer at this row count.
+
+So the prefill budget is products first, attention second, and the width-1024
+projections are the only product stage whose rate sits below the rest.
