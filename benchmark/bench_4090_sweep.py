@@ -313,6 +313,180 @@ def family_loss(dtype, budget):
     torch.cuda.empty_cache()
 
 
+def family_sort(dtype, budget):
+    td, pd = DT[dtype][0], DT[dtype][1]()
+    es = torch.tensor([], dtype=td).element_size()
+    rows, hidden = 8192, 4096
+    n = rows * hidden
+    x = torch.randn(rows, hidden, dtype=td, device="cuda")
+    px = to_tp(x, pd)
+    keys = n * (es + 8)
+    case("sort", f"sort dim=-1 {rows}x{hidden}",
+         lambda: tp.sort(px, -1)[0], lambda: torch.sort(x, -1)[0],
+         bw(n, es, 1, 1) + keys, budget=budget)
+    case("sort", f"sort desc {rows}x{hidden}",
+         lambda: tp.sort(px, -1, descending=True)[0],
+         lambda: torch.sort(x, -1, descending=True)[0],
+         bw(n, es, 1, 1) + keys, budget=budget)
+    case("sort", f"argsort {rows}x{hidden}",
+         lambda: tp.argsort(px, -1), lambda: torch.argsort(x, -1),
+         bw(n, es) + keys, budget=budget)
+    case("sort", f"topk k=64 {rows}x{hidden}",
+         lambda: tp.topk(px, 64, -1)[0], lambda: torch.topk(x, 64, -1)[0],
+         bw(n, es) + rows * 64 * (es + 8), budget=budget)
+    case("sort", f"kthvalue k=64 {rows}x{hidden}",
+         lambda: tp.kthvalue(px, 64, -1)[0],
+         lambda: torch.kthvalue(x, 64, -1)[0], bw(n, es, 1, 0), budget=budget)
+    case("sort", f"median dim=-1 {rows}x{hidden}",
+         lambda: tp.median(px, -1)[0], lambda: torch.median(x, -1)[0],
+         bw(n, es, 1, 0), budget=budget)
+    del x, px
+    torch.cuda.empty_cache()
+
+    # A small vocabulary is what a unique call is actually used for; a plane of
+    # random floats makes every element distinct and turns the call into a sort.
+    vocab = torch.randint(0, 4096, (2_000_000,), device="cuda").to(td)
+    pvocab = to_tp(vocab, pd)
+    case("sort", "unique 2M values, 4096 distinct",
+         lambda: tp.unique(pvocab), lambda: torch.unique(vocab),
+         bw(2_000_000, es), budget=budget)
+    del vocab, pvocab
+    torch.cuda.empty_cache()
+
+    small = torch.randint(0, 100000, (1 << 20,), device="cuda")
+    psmall = to_tp(small.float(), tp.int64)
+    sample = torch.sort(small)[0]
+    psample = to_tp(sample.float(), tp.int64)
+    case("sort", "searchsorted 1M into 1M",
+         lambda: tp.searchsorted(psample, psmall), lambda: torch.searchsorted(sample, small),
+         bw(1 << 20, 8, 2, 0), budget=budget)
+    del small, psmall, sample, psample
+    torch.cuda.empty_cache()
+
+    bins = torch.randint(0, 1024, (1 << 20,), device="cuda")
+    pbins = to_tp(bins.float(), tp.int64)
+    case("sort", "bincount 1M, 1024 bins", lambda: tp.bincount(pbins),
+         lambda: torch.bincount(bins), bw(1 << 20, 8), budget=budget)
+    del bins, pbins
+    torch.cuda.empty_cache()
+
+
+def family_mask(dtype, budget):
+    td, pd = DT[dtype][0], DT[dtype][1]()
+    es = torch.tensor([], dtype=td).element_size()
+    rows, hidden = 8192, 4096
+    n = rows * hidden
+    x = torch.randn(rows, hidden, dtype=td, device="cuda")
+    px = to_tp(x, pd)
+    mask = torch.rand(rows, hidden, device="cuda") < 0.5
+    pmask = to_tp(mask.float(), tp.bool)
+    case("mask", f"masked_select 50% {rows}x{hidden}",
+         lambda: px.masked_select(pmask), lambda: x.masked_select(mask),
+         bw(n, es, 1, 0) + n, budget=budget)
+    case("mask", f"where mask {rows}x{hidden}",
+         lambda: tp.where(pmask, px, px), lambda: torch.where(mask, x, x),
+         bw(n, es, 2, 1) + n, budget=budget)
+    case("mask", f"masked_fill {rows}x{hidden}",
+         lambda: px.masked_fill(pmask, 0.0), lambda: x.masked_fill(mask, 0.0),
+         bw(n, es, 1, 1) + n, budget=budget)
+    del mask, pmask
+    torch.cuda.empty_cache()
+
+    touches = rows // 4
+    idx = torch.randint(0, rows, (touches,), device="cuda")
+    pidx = to_tp(idx.float(), tp.int64)
+    src = torch.randn(touches, hidden, dtype=td, device="cuda")
+    psrc = to_tp(src, pd)
+    case("mask", f"index_copy {touches} rows",
+         lambda: px.index_copy(0, pidx, psrc),
+         lambda: x.index_copy(0, idx, src), bw(n, es, 1, 1), budget=budget)
+    case("mask", f"index_add {touches} rows",
+         lambda: px.index_add(0, pidx, psrc), lambda: x.index_add(0, idx, src),
+         bw(n, es, 1, 1), budget=budget)
+    del idx, pidx, src, psrc
+    torch.cuda.empty_cache()
+
+    case("mask", f"roll {rows}x{hidden}", lambda: tp.roll(px, 7, -1),
+         lambda: torch.roll(x, 7, -1), bw(n, es, 1, 1), budget=budget)
+    case("mask", f"flip {rows}x{hidden}", lambda: tp.flip(px, [-1]),
+         lambda: torch.flip(x, [-1]), bw(n, es, 1, 1), budget=budget)
+    case("mask", f"repeat_interleave 2 {rows}x{hidden}",
+         lambda: tp.repeat_interleave(px, 2, 0),
+         lambda: torch.repeat_interleave(x, 2, 0), bw(n, es, 1, 2),
+         budget=budget)
+    case("mask", f"nonzero {rows}x{hidden}",
+         lambda: tp.nonzero(px > 0), lambda: torch.nonzero(x > 0),
+         bw(n, es) , budget=budget)
+    del x, px
+    torch.cuda.empty_cache()
+
+
+def family_pool2(dtype, budget):
+    td, pd = DT[dtype][0], DT[dtype][1]()
+    es = torch.tensor([], dtype=td).element_size()
+    x = torch.randn(16, 128, 56, 56, dtype=td, device="cuda")
+    px = to_tp(x, pd)
+    case("pool2", "avg_pool2d 3x3 s2 16x128x56x56",
+         lambda: pF.avg_pool2d(px, 3, 2), lambda: tF.avg_pool2d(x, 3, 2),
+         bw(x.numel(), es, 1, 0), budget=budget)
+    case("pool2", "adaptive_max_pool2d 16x128x56x56 -> 7x7",
+         lambda: pF.adaptive_max_pool2d(px, (7, 7)),
+         lambda: tF.adaptive_max_pool2d(x, (7, 7)),
+         bw(x.numel(), es, 1, 0), budget=budget)
+    case("pool2", "adaptive_avg_pool2d 16x128x56x56 -> 7x7",
+         lambda: pF.adaptive_avg_pool2d(px, (7, 7)),
+         lambda: tF.adaptive_avg_pool2d(x, (7, 7)),
+         bw(x.numel(), es, 1, 0), budget=budget)
+    case("pool2", "max_pool2d 3x3 s2 16x128x56x56",
+         lambda: pF.max_pool2d(px, 3, 2), lambda: tF.max_pool2d(x, 3, 2),
+         bw(x.numel(), es, 1, 0), budget=budget)
+    del x, px
+    torch.cuda.empty_cache()
+
+    x = torch.randn(16, 128, 56, 56, dtype=td, device="cuda")
+    px = to_tp(x, pd)
+    xf = x.float()
+    pxf = to_tp(xf, tp.float32)
+    case("pool2", "interpolate bilinear 56->112",
+         lambda: pF.interpolate(pxf, size=(112, 112), mode="bilinear"),
+         lambda: tF.interpolate(xf, size=(112, 112), mode="bilinear"),
+         bw(x.numel(), 4, 1, 4), budget=budget)
+    case("pool2", "interpolate nearest 56->112",
+         lambda: pF.interpolate(px, size=(112, 112), mode="nearest"),
+         lambda: tF.interpolate(x, size=(112, 112), mode="nearest"),
+         bw(x.numel(), es, 1, 4), budget=budget)
+    del x, px
+    torch.cuda.empty_cache()
+
+
+def family_reduce2(dtype, budget):
+    td, pd = DT[dtype][0], DT[dtype][1]()
+    es = torch.tensor([], dtype=td).element_size()
+    rows, hidden = 8192, 4096
+    n = rows * hidden
+    x = torch.randn(rows, hidden, dtype=td, device="cuda")
+    px = to_tp(x, pd)
+    case("red2", f"logsumexp dim=-1 {rows}x{hidden}",
+         lambda: tp.logsumexp(px, -1), lambda: torch.logsumexp(x, -1),
+         bw(n, es, 1, 0), budget=budget)
+    case("red2", f"std dim=-1 {rows}x{hidden}", lambda: px.std(-1),
+         lambda: x.std(-1), bw(n, es, 1, 0), budget=budget)
+    case("red2", f"norm all {rows}x{hidden}", lambda: tp.norm(px),
+         lambda: torch.norm(x), bw(n, es, 1, 0), budget=budget)
+    case("red2", f"prod dim=-1 {rows}x{hidden}", lambda: px.prod(-1),
+         lambda: x.prod(-1), bw(n, es, 1, 0), budget=budget)
+    case("red2", f"cumprod dim=-1 {rows}x{hidden}", lambda: tp.cumprod(px, -1),
+         lambda: torch.cumprod(x, -1), bw(n, es, 1, 1), budget=budget)
+    xf = x.float()
+    pxf = to_tp(xf, tp.float32)
+    case("red2", f"quantile q=0.5 {rows}x{hidden}",
+         lambda: tp.quantile(pxf.flatten()[: 1 << 20], 0.5),
+         lambda: torch.quantile(xf.flatten()[: 1 << 20], 0.5),
+         bw(1 << 20, 4, 1, 0), budget=budget)
+    del x, px
+    torch.cuda.empty_cache()
+
+
 def family_bmm(dtype, budget):
     td, pd = DT[dtype][0], DT[dtype][1]()
     for b, m, n, k in ((8, 1, 4096, 4096), (32, 128, 128, 128),
@@ -334,6 +508,10 @@ FAMILIES = {
     "index": family_index,
     "move": family_move,
     "loss": family_loss,
+    "sort": family_sort,
+    "mask": family_mask,
+    "pool2": family_pool2,
+    "red2": family_reduce2,
     "bmm": family_bmm,
 }
 
