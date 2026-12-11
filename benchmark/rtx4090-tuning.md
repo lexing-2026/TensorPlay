@@ -620,3 +620,31 @@ to 170 TFLOP/s, which is two waves of tiles for the whole grid. That is worth
 
 So the prefill budget is products first, attention second, and the width-1024
 projections are the only product stage whose rate sits below the rest.
+
+### Attention does not care which route it is given
+
+The tiled four-warp schedule is gated on half precision and on a query block
+that is a multiple of sixty-four, which suggested that opening the gate would
+hand bf16 the fused path. It does not: every arrangement lands on the same rate.
+
+| query x context | precision | grouping | ms | TFLOP/s |
+|---|---|---|---|---|
+| 2048 x 4096 | bf16 | 32 over 8 | 0.943 | 145.7 |
+| 2048 x 4096 | bf16 | none | 0.951 | 144.5 |
+| 2048 x 4096 | fp16 | 32 over 8 | 0.944 | 145.6 |
+| 2048 x 4096 | fp16 | none | 0.952 | 144.3 |
+| 2048 square | fp16 | none | 0.487 | 141.0 |
+| 4096 square | bf16 | none | 1.848 | 148.7 |
+| 4096 square | fp16 | none | 1.851 | 148.5 |
+
+The last four rows are the gate-open cases, and they are no faster than the ones
+the gate rejects, so precision and grouping are not what holds attention back.
+
+The shape of the shared buffer is: 72.75 kB, which is three quarters of the
+hundred kilobytes one block may claim, so a second block never fits and the
+multiprocessor runs one block of four warps -- a hundred and twenty-eight
+threads of a possible fifteen hundred and thirty-six. The tensor cores are then
+issue-starved no matter how the tiles are cut. Splitting the key tile between two
+warp groups inside one block keeps the same footprint and doubles the warps that
+can reach the cores, which is the next move here; nothing about the element type
+or the grouping has to change.
