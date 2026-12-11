@@ -11,6 +11,7 @@ python benchmark/bench_4090_llm.py --dtype bf16 --budget 0.03
 python benchmark/bench_4090_sweep.py
 python benchmark/bench_4090_fp8.py
 python benchmark/bench_4090_nvfp4.py --rows 1,2,4,8,16
+python benchmark/bench_4090_sample.py
 ```
 
 ## What the card actually delivers
@@ -44,6 +45,10 @@ bytes moved, not arithmetic.
 | `ecd2572d` | plane-wide pool and reduced squared loss fold in one block at the caller's width |
 | `1fedd477` | nearest upsampling reads an explicit scale factor as output over input, so a repeated-run call keeps the widened store |
 | `9e649eb7` | `roi_align` addresses the element table and its taps with 32-bit indices |
+| `ef130904` | the top-p mask keeps the nucleus instead of its complement; the odd-k selection scratch sits on an eight-byte boundary |
+| `b59889c6` | the sampler's prefix sum is scanned across the block instead of by thread zero |
+| `cef7ed1c` | an unmasked draw spreads one row over many blocks through per-chunk statistics |
+| `3d4ae3da` | the top-k and top-p boundaries come from replayed byte histograms instead of rescanning the row |
 
 ## bf16, operator level
 
@@ -483,3 +488,84 @@ retire the narrow weight-only product entirely for eight-bit weights.
 
 The four-bit product is a different story: there is no four-bit pipe to hand the
 weight to, so its packed layout stays.
+
+## The lookup and the draw: roof and floor
+
+Two operators in the decoding loop move one row of bytes per call and nothing
+else: the embedding lookup gathers a row of the table per index, and the sampler
+reads one row of logits per draw. Neither can be made faster than the bytes it
+touches, so both are measured against the copy roof (917 GB/s on this card) and
+against the launch floor -- 3.7 us for a bare kernel, 6.4 us for the smallest
+call the binding can issue.
+
+### The lookup is finished
+
+bf16 table, 128256 x 4096 (1 GiB), indices drawn fresh in every round so a round
+reads rows the previous one never touched:
+
+| rows | MB | tp | GB/s | reference | GB/s |
+|---|---|---|---|---|---|
+| 1 | 0 | 9.5 us | — | 12.3 us | — |
+| 256 | 2 | 9.2 us | 228 | 16.2 us | 130 |
+| 4096 | 34 | 29.2 us | 1150 | 30.4 us | 1103 |
+| 16384 | 134 | 294.7 us | 455 | 297.3 us | 451 |
+
+Three regimes, and the operator is at the edge of all three. A single row is
+floor-bound: the gather itself is under a microsecond and the call costs what
+the launch costs. Two megabytes fit in L2, so the 4096-row gather runs at 1.15
+TB/s, past the copy roof because it only reads. The 134 MB set leaves L2 and
+lands on 455 GB/s -- half the copy roof, which is what random 8 KB rows out of a
+1 GiB table are worth on this card -- and the reference lands on the same number
+to within 1%. There is no headroom left in the lookup at any size.
+
+### The draw was not, and now mostly is
+
+The sampler used to run one block per row. The renormalization walked the row
+with thread zero carrying the running sum and every element divided in place; a
+128k draw cost 1.06 ms, 89% of it in that serial pass. Both masks were worse:
+the exact top-k rescanned the row once per selected entry and the top-p walk
+once per value tier, so a 128k draw with top_k=50 cost 3.92 ms.
+
+The row is now cut into 2048-element chunks. An unmasked draw takes two passes:
+one records each chunk's maximum and exponential sum, the second rebuilds the
+row normalizer from those records, normalizes, prefix-sums and lets the one
+block whose interval contains the draw write the index. A masked draw finds the
+boundary with four byte passes over the ordered float key -- rank counts for
+top-k, exponential mass for top-p -- and every block replays the recorded
+histograms, so the passes share no mutable state and the tighter of the two
+budgets wins once their buckets differ.
+
+| case | rows | vocab | tp | reference | ratio |
+|---|---|---|---|---|---|
+| plain | 1 | 128256 | 14.6 us | 107.7 us | 7.36x |
+| plain | 64 | 128256 | 34.5 | 213.0 | 6.17x |
+| plain | 256 | 128256 | 285.8 | 1525.0 | 5.34x |
+| top_k=5 | 1 | 128256 | 44.0 | 198.0 | 4.51x |
+| top_k=50 | 1 | 4096 | 41.8 | 134.5 | 3.21x |
+| top_k=50 | 1 | 32000 | 42.5 | 192.8 | 4.54x |
+| top_k=50 | 1 | 128256 | 43.9 | 194.0 | 4.42x |
+| top_k=50 | 8 | 128256 | 53.9 | 189.6 | 3.52x |
+| top_k=50 | 64 | 128256 | 280.6 | 190.0 | 0.68x |
+| top_p=0.9 | 1 | 128256 | 44.6 | 233.1 | 5.23x |
+| top_p=0.9 | 64 | 128256 | 287.3 | 1943.0 | 6.76x |
+| k50+p0.9 | 1 | 128256 | 51.8 | 192.5 | 3.72x |
+| k50+p0.9 | 64 | 128256 | 353.7 | 188.9 | 0.53x |
+
+A single draw is 4 to 7 times the reference everywhere. The 1x128256 masked draw
+spends 42.5 us of its 43.9 us in seven launches: the first byte pass 16.3 us,
+the sum 5.7, the three narrower byte passes 5.1/4.5/4.4, the draw itself 3.2,
+the statistics 2.1 and the uniform 1.3 -- three launches of floor would already
+be 11 us, so the remaining room is the histogram, not the parallelism.
+
+Wide batches are where it loses. At 64 rows the same seven passes cost 138.9 +
+37.9 + 32.8 + 30.9 + 24.8 + 21.4 + 13.0 us, and the first byte pass alone is
+138.9 us for a 33 MB read. Measured in isolation on the same shape, the read is
+9.9 us, the read plus a shared-memory histogram is 142.1 us, and the same
+histogram aimed at global memory instead is 442.4 us: one shared-memory atomic
+per element costs fourteen reads on this card, because the top byte of a logit
+lands in only a few bins and those bins serialise. A copy of the histogram per
+warp, so atomics only ever collide inside a warp, takes that pass to 63.1 us --
+2.25x cheaper and still six reads -- which would put the 64-row masked draw at
+about 0.84x the reference rather than 0.68x. Fusing the four byte passes into one
+would pay the atomic cost four times over, so the passes stay separate: the wide
+masked draw only passes the reference once the pass count itself comes down.
