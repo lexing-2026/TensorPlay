@@ -59,19 +59,39 @@ The fused gated activation sits at the copy-bandwidth roof (918 GB/s measured,
 
 ## Eight-bit weight, narrow batch
 
-| k, n | rows | narrow | wide bf16 | ratio |
-|---|---|---|---|---|
-| 4096, 4096 | 1 / 2 / 4 / 8 | 15.7 / 15.6 / 16.3 / 22.1 µs | 12.2 / 21.2 / 22.0 / 22.4 µs | 0.78× / 1.36× / 1.35× / 1.02× |
-| 4096, 16384 | 1 / 2 / 4 / 8 | 20.9 / 23.0 / 42.6 / 57.0 µs | 145 µs | 6.93× / 6.34× / 3.43× / 2.57× |
-| 11008, 4096 | 1 / 2 / 4 / 8 | 15.6 / 16.1 / 29.1 / 38.4 µs | 100–103 µs | 6.62× / 6.20× / 3.45× / 2.62× |
-| 4096, 4096 prefill | 512 / 1024 / 4096 | 82.8 / 125.3 / 439.7 µs (312 TF/s) | 0.10 / 0.20 / 0.88 ms | 1.24× / 1.59× / 1.99× |
-| 4096, 4096 prefill | 64 / 128 | 35.4 / 39.2 µs | 21 / 28 µs | 0.60× / 0.88× |
+Two weight layouts reach `_scaled_mm`, and they measure differently. Every ratio
+below is against the library on the same shape: the library's own eight-bit entry point for a
+like-for-like call, and a wide bf16 product for what a caller without
+an eight-bit weight would pay.
 
-Decode through a narrow weight is 2.6–6.9× where the shape is memory bound. The
-two remaining cells under parity are the ones where the call is short of weight
-bytes: at 16 MB of weight the whole tensor lives in L2 and the wide product
-already runs at 1.37 TB/s, and at 64–128 rows the multiply outruns what one
-FFMA stream per lane can issue.
+Weight stored reduction-major (`mat2` row-major, four columns per load):
+
+| k, n | rows | ours | eight-bit library | bf16 | ratio |
+|---|---|---|---|---|---|
+| 4096, 4096 | 1 / 2 / 4 | 10.6 / 10.7 / 15.9 µs | 17.4 / 17.3 / 17.5 µs | 25.2 / 19.7 / 19.7 µs | 1.64× / 1.61× / 1.10× |
+| 11008, 4096 | 1 / 2 | 14.0 / 15.7 µs | 19.5 / 19.7 µs | 97.7 / 99.4 µs | 1.39× / 1.26× |
+
+Weight stored output-major (`mat2` column-major, the `x @ w.t()` call that a
+transposed linear layer makes):
+
+| k, n | rows | ours | eight-bit library | bf16 | ratio |
+|---|---|---|---|---|---|
+| 4096, 4096 | 1 / 8 / 32 / 128 | 17.4 / 17.4 / 15.5 / 20.0 µs | 17.5 / 17.4 / 17.8 / 19.3 µs | 18.0 / 20.2 / 18.8 / 35.3 µs | 1.01× / 1.00× / 1.15× / 0.97× |
+| 4096, 16384 | 1 / 32 / 128 | 17.9 / 28.1 / 62.2 µs | 17.7 / 26.1 / 54.7 µs | 143 / 160 / 171 µs | 0.99× / 0.93× / 0.88× |
+| 11008, 4096 | 1 / 16 / 128 | 18.1 / 18.2 / 44.2 µs | 19.9 / 20.1 / 43.4 µs | 97.7 / 101 / 113 µs | 1.10× / 1.11× / 0.98× |
+
+The sixteen-mebibyte weight is the whole story there: 16 MiB in 17.4 µs is
+940 GB/s, which is the copy roof measured below, so at that size nobody has
+room left and the two calls sit within noise of each other. Against a bf16
+weight the eight-bit path is 1.0× at that size and 1.8× to 8× larger, because
+halving the bytes is the only thing that pays once the tensor stops fitting in
+cache.
+
+Where the narrow channel does win is a reduction-major weight at a batch of four
+rows or less: one product per lane per weight byte, no decode round trip, and
+940 to 1500 GB/s out of cache. Beyond that the channel stops paying and the call
+hands over to the library, which is why the row cap in `try_fp8_weight_gemv`
+sits at sixteen rows and why a wider cap measured slower.
 
 ## Four-bit weight with block scales
 
@@ -85,13 +105,21 @@ of the output, which is the four-bit quantization level, not a kernel defect.
 
 ## Open
 
-* Eight-bit, 16 to 128 rows (0.60×–0.88×). A single-issue FFMA stream cannot
-  carry 16 or more products per weight byte, and the library's own eight-bit
-  kernel is also below its wide product in this band. Closing it needs a
-  tensor-core pass: `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`,
-  output columns tiled by 128, reduction split across blocks with the partial
-  sums combined afterwards. Register budget for the accumulators is the reason
-  the current passes stop at sixteen rows.
+* Eight-bit between sixteen and a hundred and twenty-eight rows. A tensor-core
+  pass was written and measured: `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`,
+  a block per activation batch, sixty-four output columns staged column-major in
+  shared memory, reduction split across blocks with the partial sums combined
+  afterwards. It is numerically right (0.0017 relative, round-off level) and
+  slower: 39 to 69 µs against the library's 17 to 19 µs on a 4096 square, i.e.
+  0.27× to 0.46×. Two reasons, both structural. `ldmatrix` has no eight-bit form
+  on sm_89, so every fragment element is a scalar shared store, sixteen per
+  sixteen-byte global load; and the warp budget caps a block at sixty-four
+  columns, so the activation batch is dragged through memory once per strip.
+  Beating the library here needs a 128×128 tiled warp-specialised kernel with a
+  swizzled shared layout and pipelined copies, and the library is already at
+  940 GB/s on the shapes that matter, so the ceiling for such a rewrite is
+  matching the library, not beating it.
+
 * Four-bit above sixteen rows, and the prefill side in general. The path there
   is decode to eight-bit, then a tensor-core product; the decode has to land in
   shared memory rather than registers.
