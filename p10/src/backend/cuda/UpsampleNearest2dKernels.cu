@@ -16,10 +16,17 @@
 #include "Atomic.cuh"
 #include "OutWrite.h"
 #include <cmath>
+#include <limits>
 
 namespace tensorplay {
 namespace cuda {
 namespace {
+
+// A plane addressed by a 32-bit offset covers every element of one spatial
+// plane; the plane stack itself is still stepped with 64-bit pointers.
+inline bool plane_fits_narrow_index(int64_t height, int64_t width) {
+    return height * width <= std::numeric_limits<int>::max();
+}
 
 // A nearest-neighbour step repeats one input value into a contiguous run of
 // outputs.  Writing that run with one store of the run's own width keeps every
@@ -188,30 +195,42 @@ __global__ void upsample_nearest2d_rational_backward_out_frame(
     grad_i[index] = static_cast<scalar_t>(grad);
 }
 
-template <typename scalar_t>
+// A thread covers one output element and walks the plane stack.  The offset
+// inside a plane is carried in the narrow width; a plane wider than that keeps
+// the wide form.  The running pointers mean the plane stack costs an add per
+// step instead of a full index product.
+template <typename scalar_t, typename intra_t>
 __global__ void upsample_nearest2d_out_frame(
     const scalar_t* idata, scalar_t* odata,
-    const int64_t nc, const int64_t height1, const int64_t width1,
-    const int64_t height2, const int64_t width2,
+    const int64_t nc, const int height1, const int width1,
+    const int height2, const int width2,
     float height_scale, float width_scale) {
-    const int64_t w2 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t h2 = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int w2 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int h2 = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
     if (w2 >= width2 || h2 >= height2) return;
 
     const int h1 = height1 == height2
-        ? static_cast<int>(h2)
-        : nearest_neighbor_compute_source_index(
-              height_scale, static_cast<int>(h2), static_cast<int>(height1));
+        ? h2
+        : nearest_neighbor_compute_source_index(height_scale, h2, height1);
     const int w1 = width1 == width2
-        ? static_cast<int>(w2)
-        : nearest_neighbor_compute_source_index(
-              width_scale, static_cast<int>(w2), static_cast<int>(width1));
-    const int64_t nc_start =
-        static_cast<int64_t>(blockIdx.z) * blockDim.z + threadIdx.z;
+        ? w2
+        : nearest_neighbor_compute_source_index(width_scale, w2, width1);
+    const int64_t src_plane = static_cast<int64_t>(height1) * width1;
+    const int64_t dst_plane = static_cast<int64_t>(height2) * width2;
+    const int64_t nc_start = static_cast<int64_t>(blockIdx.z);
     const int64_t nc_stride = static_cast<int64_t>(blockDim.z) * gridDim.z;
+    const int64_t src_step = nc_stride * src_plane;
+    const int64_t dst_step = nc_stride * dst_plane;
+    const scalar_t* src = idata + nc_start * src_plane +
+                          (static_cast<intra_t>(h1) * static_cast<intra_t>(width1) +
+                           static_cast<intra_t>(w1));
+    scalar_t* dst = odata + nc_start * dst_plane +
+                    (static_cast<intra_t>(h2) * static_cast<intra_t>(width2) +
+                     static_cast<intra_t>(w2));
     for (int64_t n_c = nc_start; n_c < nc; n_c += nc_stride) {
-        odata[(n_c * height2 + h2) * width2 + w2] =
-            idata[(n_c * height1 + h1) * width1 + w1];
+        *dst = *src;
+        src += src_step;
+        dst += dst_step;
     }
 }
 
@@ -333,9 +352,19 @@ Tensor upsample_nearest2d_cuda(const Tensor& self, const std::vector<int64_t>& o
             65535, N * C));
         dim3 block(block_x, block_y, 1);
         dim3 grid(grid_x, grid_y, grid_z);
-        upsample_nearest2d_out_frame<scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
-            in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C, H1, W1, H2, W2,
-            compute_scales_value_h<accscalar_t>(scales_h, H1, H2), compute_scales_value_h<accscalar_t>(scales_w, W1, W2));
+        const float h_scale = compute_scales_value_h<accscalar_t>(scales_h, H1, H2);
+        const float w_scale = compute_scales_value_h<accscalar_t>(scales_w, W1, W2);
+        if (plane_fits_narrow_index(H1, W1)) {
+            upsample_nearest2d_out_frame<scalar_t, int><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+                in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C,
+                static_cast<int>(H1), static_cast<int>(W1),
+                static_cast<int>(H2), static_cast<int>(W2), h_scale, w_scale);
+        } else {
+            upsample_nearest2d_out_frame<scalar_t, int64_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
+                in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C,
+                static_cast<int>(H1), static_cast<int>(W1),
+                static_cast<int>(H2), static_cast<int>(W2), h_scale, w_scale);
+        }
     });
     CUDA_CHECK(cudaGetLastError());
     return result;
@@ -405,20 +434,35 @@ Tensor upsample_nearest2d_backward_cuda(const Tensor& grad_output, const std::ve
     return grad_input;
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename intra_t>
 __global__ void upsample_nearest_exact2d_out_frame(
     const scalar_t* idata, scalar_t* odata,
-    const int64_t nc, const int64_t height1, const int64_t width1,
-    const int64_t height2, const int64_t width2,
+    const int64_t nc, const int height1, const int width1,
+    const int height2, const int width2,
     const float height_scale, const float width_scale) {
-    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= nc * height2 * width2) return;
-    const int64_t w2 = index % width2;
-    const int64_t h2 = (index / width2) % height2;
-    const int64_t c = index / (width2 * height2);
-    const int64_t h1 = nearest_exact_source_index_h(height_scale, h2, height1);
-    const int64_t w1 = nearest_exact_source_index_h(width_scale, w2, width1);
-    odata[index] = idata[(c * height1 + h1) * width1 + w1];
+    const int w2 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int h2 = static_cast<int>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (w2 >= width2 || h2 >= height2) return;
+    const int h1 = static_cast<int>(
+        nearest_exact_source_index_h(height_scale, h2, height1));
+    const int w1 = static_cast<int>(
+        nearest_exact_source_index_h(width_scale, w2, width1));
+    const int64_t src_plane = static_cast<int64_t>(height1) * width1;
+    const int64_t dst_plane = static_cast<int64_t>(height2) * width2;
+    const int64_t nc_stride = static_cast<int64_t>(gridDim.z);
+    const int64_t src_step = nc_stride * src_plane;
+    const int64_t dst_step = nc_stride * dst_plane;
+    const scalar_t* src = idata + static_cast<int64_t>(blockIdx.z) * src_plane +
+                          (static_cast<intra_t>(h1) * static_cast<intra_t>(width1) +
+                           static_cast<intra_t>(w1));
+    scalar_t* dst = odata + static_cast<int64_t>(blockIdx.z) * dst_plane +
+                    (static_cast<intra_t>(h2) * static_cast<intra_t>(width2) +
+                     static_cast<intra_t>(w2));
+    for (int64_t n_c = blockIdx.z; n_c < nc; n_c += nc_stride) {
+        *dst = *src;
+        src += src_step;
+        dst += dst_step;
+    }
 }
 
 template <typename scalar_t>
@@ -447,11 +491,24 @@ Tensor _upsample_nearest_exact2d_cuda(const Tensor& self, const std::vector<int6
     const int64_t H2 = output_size[0], W2 = output_size[1];
     if (in.numel() == 0 || H2 == 0 || W2 == 0) return result;
     UP_DISPATCH(in, {
-        dim3 block, grid;
-        launch_dims(N * C * H2 * W2, block, grid);
-        upsample_nearest_exact2d_out_frame<scalar_t><<<grid, block, 0, getCurrentCUDAStream().stream()>>>(
-            in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C, H1, W1, H2, W2,
-            nearest_exact_scale_h(H1, H2, scales_h), nearest_exact_scale_h(W1, W2, scales_w));
+        const float scale_h = nearest_exact_scale_h(H1, H2, scales_h);
+        const float scale_w = nearest_exact_scale_h(W1, W2, scales_w);
+        dim3 nblock(static_cast<unsigned>(std::min<int64_t>(32, std::max<int64_t>(1, W2))),
+                    static_cast<unsigned>(std::min<int64_t>(8, std::max<int64_t>(1, H2))), 1);
+        dim3 ngrid(static_cast<unsigned>((W2 + nblock.x - 1) / nblock.x),
+                   static_cast<unsigned>((H2 + nblock.y - 1) / nblock.y),
+                   static_cast<unsigned>(std::min<int64_t>(65535, N * C)));
+        if (plane_fits_narrow_index(H1, W1)) {
+            upsample_nearest_exact2d_out_frame<scalar_t, int><<<ngrid, nblock, 0, getCurrentCUDAStream().stream()>>>(
+                in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C,
+                static_cast<int>(H1), static_cast<int>(W1),
+                static_cast<int>(H2), static_cast<int>(W2), scale_h, scale_w);
+        } else {
+            upsample_nearest_exact2d_out_frame<scalar_t, int64_t><<<ngrid, nblock, 0, getCurrentCUDAStream().stream()>>>(
+                in.data_ptr<scalar_t>(), result.data_ptr<scalar_t>(), N * C,
+                static_cast<int>(H1), static_cast<int>(W1),
+                static_cast<int>(H2), static_cast<int>(W2), scale_h, scale_w);
+        }
     });
     CUDA_CHECK(cudaGetLastError());
     return result;

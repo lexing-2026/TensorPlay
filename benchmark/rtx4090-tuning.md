@@ -42,6 +42,8 @@ bytes moved, not arithmetic.
 | `4a724868` | eight-bit weight-only product for batches of one to eight rows |
 | `86caa8aa` | both narrow weight passes carry sixteen activation rows |
 | `ecd2572d` | plane-wide pool and reduced squared loss fold in one block at the caller's width |
+| `1fedd477` | nearest upsampling reads an explicit scale factor as output over input, so a repeated-run call keeps the widened store |
+| `9e649eb7` | `roi_align` addresses the element table and its taps with 32-bit indices |
 
 ## bf16, operator level
 
@@ -86,6 +88,52 @@ launch; a plane past 32768 elements is cut into stretches so that one or two
 large planes cannot leave the machine with nothing to run. The split adds a
 launch and a partial buffer, so it only turns on where the plane is long enough
 to pay for both.
+
+## Nearest upsampling
+
+An explicit `scale_factor` arrives as a multiplier while the repeated-run path
+compared it against a ratio of input over output, so every scaled call missed
+the widened store and fell back to one element per thread. Comparing the factor
+with output over input keeps a repeated run on the wide path: a bf16
+16×128×56×56 plane to 112 takes 26 µs instead of 150 µs.
+
+| case | tp | reference | ratio |
+|---|---|---|---|
+| bf16 56→112, ×2 | 26 µs | 39 µs | 1.54× |
+| bf16 64→128, ×2 | 92 µs | 107 µs | 1.16× |
+| bf16 56→224, ×4 | 254 µs | 297 µs | 1.17× |
+| bf16 28→84, ×3 | 20 µs | 28 µs | 1.37× |
+| bf16 56→84, ×1.5 | 86 µs | 29 µs | 0.34× |
+| bf16 56→84, ×1.5 | 64 µs | 29 µs | 0.46× |
+| f32 56→112 / 56→224 | 146 / 508 µs | 147 / 507 µs | 1.01× / 1.00× |
+
+The fractional factor has no whole run to write, so it drops to one element per
+thread; carrying the plane offset in 32 bits took that case from 86 µs to 64 µs
+and the float32 one to parity, but the store count is still one per element.
+
+## Aligned region sampling
+
+`roi_align` walked the output element table with 64-bit arithmetic throughout:
+the four coordinates were peeled off with 64-bit division, and each of the four
+bilinear taps multiplied a 64-bit row index. An index multiply is one
+instruction at 32 bits and several at 64, and the card runs the wide form at a
+quarter rate, so a 1024-box pooling over 64 channels took 6.0 ms where the
+reference took 2.3 ms. The element table and the tap offsets now use 32-bit
+indices, the plane offset stays 64-bit, and a tensor whose dimensions or element
+count do not fit that width keeps the wide form. The bin count is also rounded in
+the operand's own width now rather than in double.
+
+| case | before | after | reference | ratio after |
+|---|---|---|---|---|
+| 16×64×64×64, 192 boxes, 7×7, sampling 2 | 85 µs | 13 µs | 25 µs | 1.94× |
+| 16×64×64×64, 1024 boxes, 7×7, sampling 2 | 398 µs | 55 µs | 64 µs | 1.17× |
+| 8×256×64×64, 1024 boxes, 14×14, sampling 2 | 6040 µs | 847 µs | 1050 µs | 1.24× |
+| 8×256×32×32, 512 boxes, 7×7, sampling 0 | 1165 µs | 91 µs | 106 µs | 1.16× |
+| 4×32×16×16, 64 boxes, 7×7, sampling 0 | — | 7 µs | 27 µs | 4.01× |
+
+Forward is bit-identical in single and double precision across sampling ratios
+0 and 2 and both alignment modes; the backward pass agrees to round-off, since
+it scatters through atomics.
 
 ## Eight-bit weight, narrow batch
 
@@ -292,6 +340,18 @@ kernel tweak.
 * Four-bit above sixteen rows, and the prefill side in general. The path there
   is decode to eight-bit, then a tensor-core product; the decode has to land in
   shared memory rather than registers.
+* Nearest upsampling at a fractional factor. It has no whole run of identical
+  outputs to store, so it writes one element per thread: a bf16 16×128×56×56
+  plane to 84 takes 86 µs against the reference's 29 µs. A thread that covered a
+  sixteen-byte run of the output row, gathering the six or so source elements
+  that run repeats, would cut the store count by eight. Worth doing only where
+  such a factor actually shows up, which is rare.
+* The full sweep reports the bf16 nearest case at 0.74× and the same case
+  measures 1.64× when its family is run alone. Measuring seventy-nine families
+  back to back leaves the allocator holding a different output block for every
+  iteration of the last cases, so those rows quote a cold output buffer while
+  the reference's caching allocator hands back the block it just wrote. Read the
+  worst-first tail of a full sweep with that in mind.
 * `bench_4090_llm.py` still reports the decomposed `silu(a) * b * u` chain as
   `swiglu`; the fused operator has its own row. The chain is three kernels by
   construction, so that row measures the decomposition, not the operator.

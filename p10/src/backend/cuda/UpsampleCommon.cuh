@@ -41,8 +41,8 @@ inline accscalar_t compute_scales_value_h(const std::optional<double>& scale,
         : static_cast<accscalar_t>(static_cast<double>(input_size) / output_size);
 }
 
-// math wants the output/input ratio, and an explicit scale_factor is used
-// as-is (not inverted like in the forward).
+// The backward pass consumes the output/input ratio directly, so an explicit
+// scale_factor is used as-is rather than inverted.
 
 template <typename accscalar_t>
 inline accscalar_t compute_scales_value_backwards_h(const std::optional<double>& scale,
@@ -96,7 +96,8 @@ __host__ __device__ inline accscalar_t area_pixel_compute_source_index(
         : src_idx;
 }
 
-// UpSample.h nearest_neighbor_compute_source_index (OpenCV INTER_NEAREST BC).
+// Forward nearest index: the scaled coordinate rounded down, clamped to the
+// last row or column.
 
 __host__ __device__ inline int nearest_neighbor_compute_source_index(float scale, int dst_index,
                                                                      int input_size) {
@@ -105,7 +106,8 @@ __host__ __device__ inline int nearest_neighbor_compute_source_index(float scale
     return src_index < 0 ? 0 : src_index;
 }
 
-// UpSample.cuh nearest_neighbor_bw_compute_source_index.
+// Backward nearest index: the first output coordinate whose scaled position
+// reaches this input, clamped to the plane size.
 
 __host__ __device__ inline int nearest_neighbor_bw_compute_source_index(float scale, int dst_index,
                                                                         int output_size) {
@@ -114,7 +116,7 @@ __host__ __device__ inline int nearest_neighbor_bw_compute_source_index(float sc
     return src_index;
 }
 
-// UpSample.h cubic machinery (A = -0.75).
+// Cubic coefficients for the A = -0.75 kernel.
 template <typename scalar_t>
 
 __host__ __device__ inline scalar_t cubic_convolution1(scalar_t x, scalar_t A) {
