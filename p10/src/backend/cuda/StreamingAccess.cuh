@@ -20,6 +20,18 @@ __device__ __forceinline__ T tp_ldcs(const T* p) {
 #endif
 }
 
+// Keeps a line in the L2 slice while skipping the L1 the reader does not have
+// room for.  A pass that will revisit the same bytes prefers this to the
+// streaming hint above.
+template <typename T>
+__device__ __forceinline__ T tp_ldcg(const T* p) {
+#if defined(USE_ROCM) || defined(USE_COREX)
+    return *p;
+#else
+    return __ldcg(p);
+#endif
+}
+
 template <typename T, typename V>
 __device__ __forceinline__ void tp_stcs(T* p, const V& value) {
 #if defined(USE_ROCM) || defined(USE_COREX)

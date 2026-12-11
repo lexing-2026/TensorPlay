@@ -225,6 +225,9 @@ inline int softmax_log2_ceil(int value) {
 // (2048-wide rows measure 0.9x reference on it vs 1.1x on the wave tier).
 constexpr int kWaveLanes = TP_WARP_SIZE;
 constexpr int kWaveElemsPerLane = 32;
+// Narrowest block the row kernels fall back to when the widest block the
+// heuristic asks for does not fit the compiled register count.
+constexpr int kSoftmaxMinThreads = 128;
 
 inline int softmax_wave_size() {
   static int wave = []() {
@@ -542,10 +545,13 @@ struct alignas(sizeof(T) * V) SoftmaxPack {
   T v[V];
 };
 
-// Row data moves exactly once in each direction and is never revisited, so
-// the streaming hints keep it out of the L2 working set of other blocks.  The
-// hint is advisory: a toolchain without the cache-hint intrinsics copies
-// plainly, with the same result.
+// A row that fits in registers is read once and never revisited, so the
+// streaming hints keep it out of the L2 working set of other blocks.  A row too
+// long for registers is read twice -- once for the moments, once to write -- and
+// the two reads want opposite hints: the first has to leave the row where the
+// second can find it, and only the second may stream.  The hint is advisory: a
+// toolchain without the cache-hint intrinsics copies plainly, with the same
+// result.
 template <typename T, int V>
 __device__ __forceinline__ SoftmaxPack<T, V> softmax_load_stream(
     const SoftmaxPack<T, V>* p) {
@@ -555,6 +561,22 @@ __device__ __forceinline__ SoftmaxPack<T, V> softmax_load_stream(
 #else
   *reinterpret_cast<uint4*>(&r) =
       tp_ldcs(reinterpret_cast<const uint4*>(p));
+#endif
+  return r;
+}
+
+// Keeps the row in the cache hierarchy: the wide row kernel reads the same
+// bytes again for the output pass, and a streaming first read leaves the second
+// pass to fetch them from memory a second time.
+template <typename T, int V>
+__device__ __forceinline__ SoftmaxPack<T, V> softmax_load_cached(
+    const SoftmaxPack<T, V>* p) {
+  SoftmaxPack<T, V> r;
+#if defined(USE_ROCM)
+  r = *p;
+#else
+  *reinterpret_cast<uint4*>(&r) =
+      tp_ldcg(reinterpret_cast<const uint4*>(p));
 #endif
   return r;
 }
@@ -973,7 +995,7 @@ __global__ void softmax_wide_kernel(out_t* __restrict__ out,
     for (int c = 0; c < kChunkPackets; ++c) {
       const int slot = base + c * static_cast<int>(blockDim.x);
       vc[c] = slot < packets
-          ? softmax_load_stream(src + slot)
+          ? softmax_load_cached(src + slot)
           : SoftmaxPack<scalar_t, kPack>{};
       if (slot >= packets) {
 #pragma unroll
@@ -1085,12 +1107,30 @@ bool try_wide_softmax(const Tensor& self, Tensor& result,
     CUDA_CHECK(cudaGetDeviceProperties(&properties, current));
     queried_device = current;
   }
-  const int threads =
-      rows * 2 < properties.multiProcessorCount ? 1024 : 512;
-  softmax_wide_kernel<scalar_t, compute_t, LOG_MODE, out_t>
-      <<<static_cast<unsigned>(rows), threads, 0,
-         getCurrentCUDAStream().stream()>>>(out, in,
-                                            static_cast<int>(softmax_size));
+  // A wide block puts more loads in flight per SM, which is what feeds a pure
+  // streaming kernel, but the instantiation has to fit the per-block register
+  // budget at that width.  An accumulation in double spends enough registers
+  // over the moments pass that the widest blocks are refused, so the choice
+  // walks down from the widest block the compiled kernel can actually launch.
+  const auto kernel = softmax_wide_kernel<scalar_t, compute_t, LOG_MODE, out_t>;
+  static thread_local int fit_width = 0;
+  static thread_local int fit_device = -1;
+  if (fit_device != current) {
+    fit_width = 0;
+    fit_device = current;
+  }
+  if (fit_width == 0) {
+    int probe = 1024;
+    while (probe > kSoftmaxMinThreads && !softmax_launch_feasible(kernel, probe))
+      probe /= 2;
+    fit_width = probe;
+  }
+  const int threads = rows * 2 < properties.multiProcessorCount
+                          ? fit_width
+                          : (fit_width < 512 ? fit_width : 512);
+  kernel<<<static_cast<unsigned>(rows), threads, 0,
+           getCurrentCUDAStream().stream()>>>(out, in,
+                                             static_cast<int>(softmax_size));
   CUDA_CHECK(cudaGetLastError());
   return true;
 }
@@ -1711,7 +1751,7 @@ __global__ void softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
         const int slot = base + c * static_cast<int>(blockDim.x);
         if (slot < packets) {
           const SoftmaxPack<scalar_t, kPack> vg =
-              softmax_load_stream(src_g + slot);
+              softmax_load_cached(src_g + slot);
           if constexpr (LOG_MODE) {
 #pragma unroll
             for (int k = 0; k < kPack; ++k) {
@@ -1719,7 +1759,7 @@ __global__ void softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
             }
           } else {
             const SoftmaxPack<scalar_t, kPack> vo =
-                softmax_load_stream(src_o + slot);
+                softmax_load_cached(src_o + slot);
 #pragma unroll
             for (int k = 0; k < kPack; ++k) {
               thread_sum += static_cast<compute_t>(vg.v[k]) *
@@ -1740,6 +1780,8 @@ __global__ void softmax_bwd_wide_kernel(scalar_t* __restrict__ grad_in,
         : g * static_cast<compute_t>(row_out[logical]);
   }
   thread_sum = softmax_block_reduce<compute_t, false>(thread_sum, reduce);
+  // The write pass below walks the same rows again, so the sum pass above
+  // reads them through the caching hint rather than the streaming one.
   const compute_t factor = thread_sum;
 
   if (packed) {
@@ -1787,8 +1829,27 @@ bool try_softmax_bwd_wide(scalar_t* grad_in, const scalar_t* grad,
     CUDA_CHECK(cudaGetDeviceProperties(&properties, current));
     queried_device = current;
   }
-  const int threads =
-      rows * 2 < properties.multiProcessorCount ? 1024 : 512;
+  // Same width search as the forward row kernel: the widest block the
+  // compiled instantiation can launch, starting from the heuristic's choice.
+  const auto log_kernel = softmax_bwd_wide_kernel<scalar_t, compute_t, true>;
+  const auto plain_kernel = softmax_bwd_wide_kernel<scalar_t, compute_t, false>;
+  static thread_local int fit_width[2] = {0, 0};
+  static thread_local int fit_device[2] = {-1, -1};
+  const int slot = log_mode ? 1 : 0;
+  if (fit_device[slot] != current) {
+    fit_width[slot] = 0;
+    fit_device[slot] = current;
+  }
+  if (fit_width[slot] == 0) {
+    const auto fitted = log_mode ? log_kernel : plain_kernel;
+    int probe = 1024;
+    while (probe > kSoftmaxMinThreads && !softmax_launch_feasible(fitted, probe))
+      probe /= 2;
+    fit_width[slot] = probe;
+  }
+  const int threads = rows * 2 < properties.multiProcessorCount
+                          ? fit_width[slot]
+                          : (fit_width[slot] < 512 ? fit_width[slot] : 512);
   if (log_mode) {
     softmax_bwd_wide_kernel<scalar_t, compute_t, true>
         <<<static_cast<unsigned>(rows), threads, 0, stream>>>(
