@@ -140,6 +140,32 @@ block would leave four lanes in five idle.
 | 64×64×32×32 → 64×64 (integer) | 54 us = 1.47× | unchanged | 80 us |
 | 4×512×28×28 → 56×56 (integer) | 24 us = 1.65× | unchanged | 39 us |
 
+## Bin histogram
+
+A count histogram over a narrow bin space spends its time on same-bin
+collisions: a warp's lanes keep hitting one address and the on-chip adds
+serialize. Each warp now owns a private replica of the bins, and inside a warp
+the lanes holding the same bin are collapsed by a lane match, so one add per
+distinct bin per step replaces up to a full warp of them. The replicas stay on
+chip and only the folded per-bin totals reach global memory. A wide bin space is
+left on the single-replica path — over a few thousand bins the match costs more
+than the collisions it removes, and replicas there would only add clearing and
+folding work. The pass also no longer launches one block per 256 elements: the
+adds are atomic-bound, not bandwidth-bound, so two blocks per SM saturate them
+while paying a fraction of the histogram clearing.
+
+| case | before | after | reference |
+|---|---|---|---|
+| 2M elements, 8 bins | 114 us = 0.80× | 58 us = 2.24× | 131 us |
+| 2M elements, 1000 bins | 68 us = 1.03× | 67 us = 1.02× | 68 us |
+| 2M elements, 4000 bins | 85 us = 1.11× | 86 us = 1.03× | 88 us |
+| 8M elements, 1000 bins | 183 us = 1.05× | 186 us = 1.01× | 188 us |
+| 0.5M elements, 1000 bins | 39 us = 1.00× | 31 us = 1.27× | 39 us |
+
+Exact bin agreement with the reference holds on every case above, including the
+zero-length input, a single-valued input, a bin at the top of the range, and
+both weight precisions.
+
 ## Open
 
 - One-row cross entropy over the vocabulary is at 1.49×; the residual is the
