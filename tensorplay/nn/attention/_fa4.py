@@ -25,7 +25,17 @@ __all__ = [
 ]
 
 
-_FA4_MODULE_PATH: str | None = None
+_FA4_FWD: Any = None
+_FA4_BWD: Any = None
+
+
+def _fa4_reset_kernels() -> None:
+    """Forget the kernels a failed or restored activation had resolved."""
+
+    global _FA4_FWD, _FA4_BWD
+    _FA4_FWD = None
+    _FA4_BWD = None
+    _fa4_import_module.cache_clear()
 
 
 @dataclass
@@ -35,6 +45,7 @@ class _FA4Handle:
     def remove(self) -> None:
         self.library = None
         tensorplay._C._set_sdp_use_fa4(False)
+        _fa4_reset_kernels()
 
 
 @cache
@@ -52,10 +63,16 @@ def register_flash_attention_fa4(
     Args:
         module_path: Python module path to the FA4 implementation.
     """
-    global _FA4_MODULE_PATH
     _ = _fa4_import_module(module_path)
-    _FA4_MODULE_PATH = module_path
-    handle = _FA4Handle(_fa4_register_kernels())
+    try:
+        library = _fa4_register_kernels()
+    except RuntimeError as exc:
+        _fa4_reset_kernels()
+        translated = _registry._native_override_error(exc)
+        if translated is not None:
+            raise translated from exc
+        raise
+    handle = _FA4Handle(library)
     tensorplay._C._set_sdp_use_fa4(True)
     return handle
 
@@ -63,8 +80,23 @@ def register_flash_attention_fa4(
 @cache
 def _fa4_import_module(module_path: str) -> ModuleType:
     module = importlib.import_module(module_path)
-    if not hasattr(module, "_flash_attn_fwd") or not hasattr(module, "_flash_attn_bwd"):
-        raise RuntimeError(f"Module '{module_path}' does not expose FA4 kernels")
+    fwd = getattr(module, "_flash_attn_fwd", None)
+    bwd = getattr(module, "_flash_attn_bwd", None)
+    if fwd is None or bwd is None:
+        namespace = getattr(tensorplay.ops, "flash_attn_4", None)
+        fwd = getattr(namespace, "fwd", None) if namespace is not None else None
+        bwd = getattr(namespace, "bwd", None) if namespace is not None else None
+    if fwd is None or bwd is None:
+        missing = "forward" if fwd is None else "backward"
+        raise RuntimeError(
+            f"Module '{module_path}' does not expose the FA4 {missing} kernel; "
+            "expected attributes _flash_attn_fwd/_flash_attn_bwd (or fwd/bwd), "
+            "or tensorplay.ops.flash_attn_4.fwd/bwd registered with "
+            'tensorplay.library.custom_op("flash_attn_4::fwd")'
+        )
+    global _FA4_FWD, _FA4_BWD
+    _FA4_FWD = fwd
+    _FA4_BWD = bwd
     return module
 
 
@@ -210,9 +242,8 @@ def _fa4_run_forward(
     block_table: tensorplay.Tensor | None = None,
     num_splits: int | None = None,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor]:
-    if _FA4_MODULE_PATH is None:
+    if _FA4_FWD is None:
         raise RuntimeError("FA4 not registered")
-    module = _fa4_import_module(_FA4_MODULE_PATH)
 
     kwargs: dict[str, Any] = {
         "softmax_scale": scale,
@@ -229,7 +260,7 @@ def _fa4_run_forward(
         "num_splits": num_splits or 1,
         "out": out,
     }
-    out, lse, *_ = module._flash_attn_fwd(query, key, value, **kwargs)
+    out, lse, *_ = _FA4_FWD(query, key, value, **kwargs)
     return out, lse.contiguous()
 
 
@@ -248,10 +279,9 @@ def _fa4_run_backward(
     window_size_right: int | None,
     deterministic: bool = False,
 ) -> tuple[tensorplay.Tensor, tensorplay.Tensor, tensorplay.Tensor]:
-    if _FA4_MODULE_PATH is None:
+    if _FA4_BWD is None:
         raise RuntimeError("FA4 not registered")
-    module = _fa4_import_module(_FA4_MODULE_PATH)
-    dq, dk, dv = module._flash_attn_bwd(
+    dq, dk, dv = _FA4_BWD(
         query,
         key,
         value,

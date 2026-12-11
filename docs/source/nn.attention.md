@@ -36,17 +36,24 @@ The backend names are {class}`tensorplay.nn.attention.SDPBackend` members:
 `MATH` (the reference implementation), `FLASH_ATTENTION`, `EFFICIENT_ATTENTION`, and
 `CUDNN_ATTENTION`.
 
-The registry functions manage which flash-attention implementation backs the
-`FLASH_ATTENTION` route. {func}`tensorplay.nn.attention.list_flash_attention_impls`
-reports the implementations this build knows about (`"FA3"` and `"FA4"`).
-{func}`tensorplay.nn.attention.activate_flash_attention_impl` switches to one of them
-and returns a handle; {func}`tensorplay.nn.attention.restore_flash_attention_impl`
-returns to the previous state. Activating an implementation requires its kernel package
-to be importable — the loader raises `ModuleNotFoundError` naming the missing module
-when it is not. {func}`tensorplay.nn.attention.register_flash_attention_impl` registers
-a custom implementation under a new name, which is how additional flash-attention
-backends plug in. By default no implementation is active:
-{func}`tensorplay.nn.attention.current_flash_attention_impl` reports `None`.
+The registry functions describe the flash-attention implementations this build
+knows about. {func}`tensorplay.nn.attention.list_flash_attention_impls` reports
+`"FA3"` and `"FA4"`, and
+{func}`tensorplay.nn.attention.register_flash_attention_impl` is the extension
+point a provider uses to add another name.
+
+Installing one of them is not possible from Python in this build:
+{func}`tensorplay.nn.attention.activate_flash_attention_impl` first imports the
+provider module — raising `ModuleNotFoundError` naming it when it is missing —
+and then raises `NotImplementedError`, because
+`scaled_dot_product_attention` is dispatched by native C++ kernels and
+`tensorplay.library` registers Python operators only, so a Python module cannot
+replace `_flash_attention_forward` or
+`_scaled_dot_product_flash_attention`. A native plugin bridge is required before
+FA3/FA4 can be activated. By default no implementation is active:
+{func}`tensorplay.nn.attention.current_flash_attention_impl` reports `None`, and
+{func}`tensorplay.nn.attention.restore_flash_attention_impl` clears the state a
+previous activation left behind.
 
 ## Utils
 

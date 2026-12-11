@@ -35,8 +35,16 @@ __all__ = [
 # ``None`` when they are absent, which no real dtype ever equals.
 float8_e4m3fn = getattr(tensorplay, "float8_e4m3fn", None)
 
-_FA3_CUDA_FWD: Callable | None = None  # Cache for tensorplay.ops.flash_attn_3.fwd
-_FA3_CUDA_BWD: Callable | None = None  # Cache for tensorplay.ops.flash_attn_3.bwd
+_FA3_CUDA_FWD: Callable | None = None  # Raw FA3 forward entry
+_FA3_CUDA_BWD: Callable | None = None  # Raw FA3 backward entry
+
+
+def _fa3_reset_kernels() -> None:
+    """Forget the kernels a failed or restored activation had resolved."""
+
+    global _FA3_CUDA_FWD, _FA3_CUDA_BWD
+    _FA3_CUDA_FWD = None
+    _FA3_CUDA_BWD = None
 
 
 @dataclass
@@ -47,6 +55,7 @@ class _FA3Handle:
         self.library = None
         # Clear the backend flag
         tensorplay._C._set_sdp_use_fa3(False)
+        _fa3_reset_kernels()
 
 
 @cache
@@ -66,27 +75,63 @@ def register_flash_attention_fa3(
     """
     _fa3_import_module(module_path)
 
+    try:
+        library = _fa3_register_kernels()
+    except RuntimeError as exc:
+        _fa3_reset_kernels()
+        translated = _registry._native_override_error(exc)
+        if translated is not None:
+            raise translated from exc
+        raise
+
     # Expose FA3 registration status to the backend selection state
     tensorplay._C._set_sdp_use_fa3(True)
 
-    return _FA3Handle(_fa3_register_kernels())
+    return _FA3Handle(library)
 
 
 def _fa3_import_module(module_path: str) -> None:
-    importlib.import_module(module_path)
-    if not hasattr(tensorplay.ops, "flash_attn_3"):
-        raise RuntimeError(f"Module '{module_path}' does not expose FA3 kernels")
-    if not hasattr(tensorplay.ops.flash_attn_3, "fwd"):
-        raise RuntimeError(
-            f"Module '{module_path}' does not expose FA3 forward kernels"
-        )
-    if not hasattr(tensorplay.ops.flash_attn_3, "bwd"):
-        raise RuntimeError(
-            f"Module '{module_path}' does not expose FA3 backward kernels"
-        )
+    module = importlib.import_module(module_path)
+    fwd, bwd = _fa3_resolve_kernels(module, module_path)
     global _FA3_CUDA_FWD, _FA3_CUDA_BWD
-    _FA3_CUDA_FWD = tensorplay.ops.flash_attn_3.fwd
-    _FA3_CUDA_BWD = tensorplay.ops.flash_attn_3.bwd
+    _FA3_CUDA_FWD = fwd
+    _FA3_CUDA_BWD = bwd
+
+
+def _fa3_resolve_kernels(module, module_path: str):
+    """Find the raw forward/backward entries the FA3 schedule calls.
+
+    Two shapes are accepted, because a provider may either register this
+    tree's own operators or carry the kernels on the module it exposes:
+
+    * ``tensorplay.ops.flash_attn_3.fwd`` / ``.bwd`` -- registered with
+      ``tensorplay.library.custom_op("flash_attn_3::fwd")``.
+    * an attribute on the imported module: the raw names the FA3 Python
+      package uses (``_flash_attn_forward`` / ``_flash_attn_backward``) or
+      the short pair (``fwd`` / ``bwd``).
+
+    Resolving in one place keeps the error a provider sees in terms of every
+    form that would have worked, rather than the first one that did not.
+    """
+
+    namespace = getattr(tensorplay.ops, "flash_attn_3", None)
+    fwd = getattr(namespace, "fwd", None) if namespace is not None else None
+    bwd = getattr(namespace, "bwd", None) if namespace is not None else None
+    if fwd is None or bwd is None:
+        fwd = getattr(module, "_flash_attn_forward", None)
+        bwd = getattr(module, "_flash_attn_backward", None)
+    if fwd is None or bwd is None:
+        fwd = getattr(module, "fwd", None)
+        bwd = getattr(module, "bwd", None)
+    if fwd is None or bwd is None:
+        missing = "forward" if fwd is None else "backward"
+        raise RuntimeError(
+            f"Module '{module_path}' does not expose the FA3 {missing} kernel; "
+            "expected tensorplay.ops.flash_attn_3.fwd/bwd registered with "
+            'tensorplay.library.custom_op("flash_attn_3::fwd"), or module '
+            "attributes _flash_attn_forward/_flash_attn_backward (or fwd/bwd)"
+        )
+    return fwd, bwd
 
 
 def _fa3_register_kernels() -> Library:

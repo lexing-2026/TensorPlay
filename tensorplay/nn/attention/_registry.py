@@ -135,3 +135,28 @@ def restore_flash_attention_impl(_raise_warn: bool = True) -> None:
         )
 
     _FLASH_ATTENTION_ACTIVE = None  # default
+
+
+def _native_override_error(exc: BaseException) -> NotImplementedError | None:
+    """Turn a registry miss on a native operator into an actionable error.
+
+    The attention entries an FA3/FA4 implementation replaces are native C++
+    operators.  ``Library("tp", "IMPL")`` only knows operators that were
+    created from Python, so the first such registration is reported as an
+    unknown ``"tp::"`` operator.  That text reads like a broken provider while
+    the real reason is that this build dispatches attention natively; say so,
+    and keep the original message at the end because it still names the first
+    entry that could not be installed.
+    """
+
+    text = str(exc)
+    if "unknown operator 'tp::" not in text:
+        return None
+    return NotImplementedError(
+        "cannot install a Python flash-attention implementation: this build "
+        "dispatches scaled_dot_product_attention through native C++ kernels, "
+        "and tensorplay.library registers Python operators only, so a Python "
+        "module cannot replace _flash_attention_forward or "
+        "_scaled_dot_product_flash_attention. A native plugin bridge is "
+        f"required before FA3/FA4 can be activated. ({text})"
+    )
