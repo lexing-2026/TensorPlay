@@ -33,6 +33,12 @@ namespace {
 
 constexpr int kThreads = 256;
 
+// Rows up to this length are scanned by one block: one launch beats the wide
+// route's three even though only one multiprocessor is busy.  Past it the
+// single processor's instruction throughput sets the time and the wide route
+// wins even with its two casts.
+constexpr int64_t kOneBlockRowLimit = 16384;
+
 inline int64_t wrap_dim(int64_t dim, int64_t ndim) {
     if (dim < 0) dim += ndim;
     if (dim < 0 || dim >= ndim) {
@@ -857,10 +863,13 @@ __global__ void scan_single_row_block_kernel(int64_t n_rows, int64_t d_size,
     }
 }
 
+// Raking fallback: every thread publishes its tile total into shared memory
+// and a log-step pass over the block folds the offsets.  Used for the element
+// types that a shuffle cannot carry.
 template <typename T, typename Op, int kBlockThreads, int kItemsPerThread>
-__global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
-                                            const T* in, T* out,
-                                            T init_val, Op op) {
+__device__ void scan_register_block_raking(int64_t n_rows, int64_t d_size,
+                                           const T* in, T* out, T init_val,
+                                           Op op) {
     using AccT = scan_accum_t<T>;
     alignas(sizeof(double)) extern __shared__ unsigned char raw[];
     AccT* totals = reinterpret_cast<AccT*>(raw);
@@ -912,6 +921,112 @@ __global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
             }
             carry = scan_combine<T>(op, carry, totals[kBlockThreads - 1]);
             __syncthreads();
+        }
+    }
+}
+
+template <typename AccT>
+constexpr bool scan_shuffle_carries_v =
+    std::is_arithmetic_v<AccT> && sizeof(AccT) <= 8;
+
+template <typename T, typename Op, int kBlockThreads, int kItemsPerThread>
+__global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
+                                            const T* in, T* out,
+                                            T init_val, Op op) {
+    using AccT = scan_accum_t<T>;
+    if constexpr (!scan_shuffle_carries_v<AccT>) {
+        scan_register_block_raking<T, Op, kBlockThreads, kItemsPerThread>(
+            n_rows, d_size, in, out, init_val, op);
+        return;
+    } else {
+        static_assert(kBlockThreads % 32 == 0, "a block is whole warps");
+        constexpr int kWarps = kBlockThreads / 32;
+        constexpr unsigned int kFullMask = 0xffffffffu;
+        __shared__ AccT warp_totals[kWarps];
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const AccT identity = static_cast<AccT>(init_val);
+
+        for (int64_t row = static_cast<int64_t>(blockIdx.x); row < n_rows;
+             row += static_cast<int64_t>(gridDim.x)) {
+            const T* row_in = in + row * d_size;
+            T* row_out = out + row * d_size;
+            AccT carry = identity;
+
+            for (int64_t tile = 0; tile < d_size;
+                 tile += static_cast<int64_t>(kBlockThreads) * kItemsPerThread) {
+                // A whole tile keeps the thread's running prefixes in
+                // registers; only the last, partial tile takes the predicated
+                // path, which would otherwise cost every element a spill.
+                AccT local_prefix[kItemsPerThread];
+                AccT local_total = identity;
+                const int64_t base = tile + static_cast<int64_t>(tid) * kItemsPerThread;
+                if (base + kItemsPerThread <= d_size) {
+                    #pragma unroll
+                    for (int j = 0; j < kItemsPerThread; ++j) {
+                        local_total = scan_combine<T>(
+                            op, local_total, static_cast<AccT>(row_in[base + j]));
+                        local_prefix[j] = local_total;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < kItemsPerThread; ++j) {
+                        if (base + j < d_size) {
+                            local_total = scan_combine<T>(
+                                op, local_total, static_cast<AccT>(row_in[base + j]));
+                            local_prefix[j] = local_total;
+                        } else {
+                            local_prefix[j] = identity;
+                        }
+                    }
+                }
+
+                // Two shuffle passes and two barriers per tile: the thread
+                // totals inside each warp, then the sixteen warp totals by the
+                // first warp, whose inclusive result doubles as the offset.
+                AccT scanned = local_total;
+                #pragma unroll
+                for (int offset = 1; offset < 32; offset <<= 1) {
+                    const AccT other = __shfl_up_sync(kFullMask, scanned, offset);
+                    if (lane >= offset) scanned = scan_combine<T>(op, other, scanned);
+                }
+                const AccT shifted = __shfl_up_sync(kFullMask, scanned, 1);
+                const AccT within_warp = lane == 0 ? identity : shifted;
+                if (lane == 31) warp_totals[warp] = scanned;
+                __syncthreads();
+                if (warp == 0) {
+                    AccT warp_scan = lane < kWarps ? warp_totals[lane] : identity;
+                    #pragma unroll
+                    for (int offset = 1; offset < 32; offset <<= 1) {
+                        const AccT other = __shfl_up_sync(kFullMask, warp_scan, offset);
+                        if (lane >= offset) warp_scan = scan_combine<T>(op, other, warp_scan);
+                    }
+                    if (lane < kWarps) warp_totals[lane] = warp_scan;
+                }
+                __syncthreads();
+
+                AccT before = carry;
+                if (warp > 0) before = scan_combine<T>(op, before, warp_totals[warp - 1]);
+                before = scan_combine<T>(op, before, within_warp);
+                if (base + kItemsPerThread <= d_size) {
+                    #pragma unroll
+                    for (int j = 0; j < kItemsPerThread; ++j) {
+                        row_out[base + j] = static_cast<T>(
+                            scan_combine<T>(op, before, local_prefix[j]));
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < kItemsPerThread; ++j) {
+                        if (base + j < d_size) {
+                            row_out[base + j] = static_cast<T>(
+                                scan_combine<T>(op, before, local_prefix[j]));
+                        }
+                    }
+                }
+                carry = scan_combine<T>(op, carry, warp_totals[kWarps - 1]);
+                __syncthreads();
+            }
         }
     }
 }
@@ -975,31 +1090,14 @@ void scan_entry_into(const Tensor& self, int64_t dim, T init_val, Op op, Tensor&
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (inner == 1 && outer == 1 && d_size >= 512 && d_size <= 8192) {
-        if constexpr (std::is_same_v<Op, scan_arithmetic_op<T, false>>) {
-            if (globalContext().deterministicAlgorithms() &&
-                (std::is_same_v<T, float> ||
-                 std::is_same_v<T, double> ||
-                 std::is_same_v<T, Half> ||
-                 std::is_same_v<T, BFloat16>)) {
-                if (scan_flat_deterministic<T>(self_c, result, stream)) {
-                    return;
-                }
-            }
-            if (scan_flat_try_cub_arithmetic<T, false>(self_c, result,
-                                                       stream)) {
-                return;
-            }
-        } else if constexpr (std::is_same_v<Op, scan_arithmetic_op<T, true>>) {
-            if (scan_flat_try_cub_arithmetic<T, true>(self_c, result,
-                                                      stream)) {
-                return;
-            }
-        } else if (scan_flat_try_cub<T>(self_c, result, op, stream)) {
-            return;
-        }
+    if (inner == 1 && outer == 1 && d_size >= 512 && d_size <= kOneBlockRowLimit) {
+        // One block is one launch, and at this length the launch is what the
+        // call costs; the wide route would spend three of them on a half
+        // precision source, one cast either side of the scan.
         constexpr int kScanBlockThreads = 512;
-        scan_register_block_kernel<T, Op, kScanBlockThreads, 4><<<
+        constexpr int kScanItemsPerThread = 8;
+        scan_register_block_kernel<T, Op, kScanBlockThreads,
+                                   kScanItemsPerThread><<<
             1, kScanBlockThreads,
             kScanBlockThreads * sizeof(scan_accum_t<T>), stream>>>(
             1, d_size, self_c.data_ptr<T>(), result.data_ptr<T>(), init_val, op);
