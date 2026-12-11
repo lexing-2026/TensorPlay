@@ -204,6 +204,98 @@ void pad_mode_check(const char* name, const Tensor& self, const std::vector<int6
     }
 }
 
+// Two padded dimensions are the whole shape of an image pad: an output row is
+// one source row chosen by the row map, and its interior is a shifted copy of
+// that row.  A thread fills one sixteen-byte packet of the output, so the
+// quotients that place a packet cost one each instead of one per element, and
+// the store leaves at full width.  A packet that runs past the end of its row
+// takes the next row for its tail, which keeps the walk free of any alignment
+// requirement on the row length.
+template <typename T>
+__global__ void pad_last_two_dim_plan_kernel(const T* __restrict__ src,
+                                            T* __restrict__ dst,
+                                            int64_t total, unsigned w_out,
+                                            unsigned h_out, unsigned w_in,
+                                            unsigned h_in, int left_w,
+                                            int left_h, int mode) {
+    constexpr int kPacket = 16 / sizeof(T);
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t packets = (total + kPacket - 1) / kPacket;
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < packets; k += step) {
+        const unsigned first = static_cast<unsigned>(k * kPacket);
+        const int64_t remain = total - static_cast<int64_t>(first);
+        if (remain <= 0) continue;
+        const int keep = remain < kPacket ? static_cast<int>(remain) : kPacket;
+        const unsigned col_start = first - (first / w_out) * w_out;
+        unsigned row_index = first / w_out;
+        const auto row_at = [&](unsigned idx) {
+            const unsigned oh = idx % h_out;
+            return src + (static_cast<int64_t>(idx / h_out) * h_in +
+                          pad_map_coord(oh, left_h, h_in, mode)) *
+                             w_in;
+        };
+        const T* row = row_at(row_index);
+        __align__(16) T packet[kPacket];
+        unsigned col = col_start;
+        int t = 0;
+        while (t < keep) {
+            if (col == w_out) {
+                ++row_index;
+                row = row_at(row_index);
+                col = 0;
+            }
+            packet[t++] = row[pad_map_coord(col, left_w, w_in, mode)];
+            ++col;
+        }
+        if (keep == kPacket) {
+            *reinterpret_cast<uint4*>(dst + first) =
+                *reinterpret_cast<const uint4*>(packet);
+        } else {
+            for (int q = 0; q < keep; ++q) dst[first + q] = packet[q];
+        }
+    }
+}
+
+bool pad_last_two_dims(const Tensor& src, Tensor& out, const PadPlan& p,
+                       int mode) {
+    if (p.ndim < 2 || !src.is_contiguous() || !out.is_contiguous()) return false;
+    // A pad on any dimension outside the last two shifts whole rows of rows,
+    // which the row map below does not express.
+    for (int i = 2; i < p.k_padded; ++i) {
+        if (p.pad_pairs[2 * i] != 0 || p.pad_pairs[2 * i + 1] != 0) return false;
+    }
+    // The walk keeps its flat index in thirty-two bits, so the whole output and
+    // every extent it divides by have to fit in one.
+    if (out.numel() >= (int64_t(1) << 31)) return false;
+    const int64_t es = static_cast<int64_t>(src.itemsize());
+    if (es != 1 && es != 2 && es != 4 && es != 8) return false;
+    const int64_t total = out.numel();
+    const int64_t packets = (total + 16 / es - 1) / (16 / es);
+    constexpr int kThreads = 256;
+    const int64_t blocks = (packets + kThreads - 1) / kThreads;
+    const unsigned grid = static_cast<unsigned>(std::min<int64_t>(blocks, 65535));
+    const unsigned w_out = static_cast<unsigned>(p.dst_sizes[p.ndim - 1]);
+    const unsigned h_out = static_cast<unsigned>(p.dst_sizes[p.ndim - 2]);
+    const unsigned w_in = static_cast<unsigned>(p.src_sizes[p.ndim - 1]);
+    const unsigned h_in = static_cast<unsigned>(p.src_sizes[p.ndim - 2]);
+    const int left_w = p.pad_pairs[0];
+    const int left_h = p.k_padded >= 2 ? p.pad_pairs[2] : 0;
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+#define TP_PAD_TWO_DIMS(ctype) \
+    pad_last_two_dim_plan_kernel<ctype><<<grid, kThreads, 0, stream>>>( \
+        static_cast<const ctype*>(src.data_ptr()), static_cast<ctype*>(out.data_ptr()), \
+        total, w_out, h_out, w_in, h_in, left_w, left_h, mode)
+    switch (es) {
+        case 1: TP_PAD_TWO_DIMS(uint8_t); break;
+        case 2: TP_PAD_TWO_DIMS(uint16_t); break;
+        case 4: TP_PAD_TWO_DIMS(uint32_t); break;
+        default: TP_PAD_TWO_DIMS(uint64_t); break;
+    }
+#undef TP_PAD_TWO_DIMS
+    return cudaGetLastError() == cudaSuccess;
+}
+
 Tensor pad_mode_forward(const Tensor& self, const std::vector<int64_t>& pad, int mode) {
     CUDAGuard guard(self.device());
     Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -218,9 +310,10 @@ Tensor pad_mode_forward(const Tensor& self, const std::vector<int64_t>& pad, int
     const int threads = 256;
     const int blocks = static_cast<int>((total + threads - 1) / threads);
     if (total == 0) return out;
+    const auto stream = getCurrentCUDAStream().stream();
+    if (pad_last_two_dims(src, out, p, mode)) return out;
     // Padding moves element bit patterns without arithmetic. Dispatch by
     // storage width to preserve integer codes and floating payloads exactly.
-    const auto stream = getCurrentCUDAStream().stream();
     switch (elementSize(src.dtype())) {
         case 1: pad_gather_kernel<uint8_t><<<blocks,threads,0,stream>>>(static_cast<const uint8_t*>(src.data_ptr()),static_cast<uint8_t*>(out.data_ptr()),p,mode); break;
         case 2: pad_gather_kernel<uint16_t><<<blocks,threads,0,stream>>>(static_cast<const uint16_t*>(src.data_ptr()),static_cast<uint16_t*>(out.data_ptr()),p,mode); break;
