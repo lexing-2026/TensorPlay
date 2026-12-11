@@ -221,6 +221,57 @@ pair only when at most one operand is e5m2, so the sweep covers the two mixed
 pairs instead. Speed is unchanged by these fixes: a 4096 square at batch 1 still
 measures 10.0 µs against the library's 17.0 µs.
 
+## What the cold cache changes
+
+A sixteen-megabyte weight fits in the seventy-two megabyte L2, so a benchmark
+that repeats one call measures the cache, not the card: the 4096 square reads at
+9.9 us there, which is 1.7 TB/s and above the memory roof.  The layer benchmark
+is unaffected -- it streams a hundred and eighty megabytes of weights per call --
+but the per-operator table above is quoted from that warm regime and flatters
+both sides.  Repeating the measurement with a three-hundred-megabyte write
+between iterations, one call timed with events, minimum of fifteen:
+
+| shape (rows x out x reduction) | weight | this path | rate | library | ratio |
+|---|---|---|---|---|---|
+| 1 x 4096 x 4096 | 16.8 MB | 39.9 us | 420 GB/s | 50.1 us | 1.25x |
+| 1 x 1024 x 4096 | 4.2 MB | 24.6 us | 171 GB/s | 38.9 us | 1.58x |
+| 1 x 11008 x 4096 | 45.1 MB | 82.9 us | 544 GB/s | 92.2 us | 1.11x |
+| 1 x 4096 x 11008 | 45.1 MB | 81.9 us | 550 GB/s | 93.2 us | 1.14x |
+| 1 x 22016 x 4096 | 90.2 MB | 148.5 us | 607 GB/s | 158.7 us | 1.07x |
+
+Fitting those five points gives a fixed cost near fifteen microseconds and a
+marginal rate of 688 GB/s, which is three quarters of the copy roof.  Both sides
+are latency bound at the small end -- the library reads 16.8 MB at 335 GB/s
+there -- so the ratio holds even though the small shapes look slow in absolute
+terms.  The four-bit path and the whole layer are quoted from streaming
+measurements and were never cache-resident.
+
+### Tuning that did not work
+
+* Sixteen reduction steps in flight per warp instead of eight: the 4096 square
+  went 39.9 to 36.9 us cold, but the sixteen-row kernel spilled and went 33.8 to
+  68.8 us.  Reverted.
+* Twice the target block count: same trade, the sixteen-row kernel went 33.8 to
+  46.2 us while the single row gained three microseconds.  Reverted.
+* Fewer splits for a wide batch, on the theory that the batch already fills the
+  machine: sixteen rows fell to 154 us, because a 4096-wide output is only
+  thirty-two column blocks and thirty-two blocks cannot fill a hundred and
+  twenty-eight multiprocessors however much work each of them carries.  Reverted.
+* The same doubling restricted to batches of two or less: the warm single row
+  went 9.9 to 11.6 us and the layer 0.305 to 0.311 ms.  Reverted.
+
+What is left is structural rather than a constant: a block reads a hundred and
+twenty-eight contiguous bytes per reduction step and then jumps a whole row
+width, so a wider strip -- eight columns per lane, two hundred and fifty-six
+bytes per step -- is the next attempt, at the cost of eight accumulators per row
+and the register pressure that comes with it.
+
+An eight-bit key and value cache for the decode step needs a new operator, and a
+new operator means an entry in `config/native_functions.yaml`, which regenerates
+every dispatch unit and rebuilds the whole tree -- about two and a half hours of
+machine time.  That is a scheduled change, not an experiment to run alongside a
+kernel tweak.
+
 ## Open
 
 * Eight-bit between sixteen and a hundred and twenty-eight rows. A tensor-core
