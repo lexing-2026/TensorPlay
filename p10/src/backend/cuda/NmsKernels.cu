@@ -9,6 +9,7 @@
 #include "CUDARuntime.h"
 #include "Atomic.cuh"
 #include "Half.h"
+#include "tensorplay/ops/TPXOpsGenerated.h"
 #include <cuda_runtime.h>
 #include <vector>
 #include <numeric>
@@ -57,13 +58,29 @@ __global__ void nms_suppression_mask_kernel(
         const T* bi = sorted_boxes + i * 4;
         const int64_t j_begin = word * 64;
         const int64_t j_end = min(j_begin + 64, n);
-        for (int64_t j = j_begin; j < j_end; ++j) {
+        // The walk only reads entries past the current row, so the words that
+        // lie entirely before it are left clear.
+        if (j_end <= i + 1) {
+            mask[index] = 0;
+            continue;
+        }
+        for (int64_t j = max(j_begin, i + 1); j < j_end; ++j) {
             if (iou_single_cuda(bi, sorted_boxes + j * 4) > T(iou_threshold)) {
                 bits |= (uint64_t(1) << (j - j_begin));
             }
         }
         mask[index] = bits;
     }
+}
+
+// Gather whole rows of a packed (rows, 4) box table through an index list.
+template <typename T>
+__global__ void gather_rows_kernel(const T* __restrict__ src,
+                                   const int64_t* __restrict__ rows,
+                                   T* __restrict__ dst, int64_t n) {
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= n * 4) return;
+    dst[index] = src[rows[index / 4] * 4 + index % 4];
 }
 
 template <typename T>
@@ -96,53 +113,30 @@ Tensor nms_cuda(const Tensor& boxes, const Tensor& scores, double iou_threshold)
     if (n == 0) {
         return Tensor::empty({0}, DType::Int64, bc.device());
     }
-    // Host-side ranking: copy the scores down, stable-sort by descending
-    // score, then reorder the boxes on the host and push them back up so the
-    // suppression mask rows follow the greedy walk.
+    // Rank on the device: a stable descending sort of the scores supplies the
+    // greedy walk's order, and the boxes are gathered through that order, so
+    // neither operand has to round-trip through the host.
     if (bc.dtype() != sc.dtype()) {
         TP_THROW(RuntimeError, "nms: boxes and scores must have the same dtype");
     }
-    std::vector<float> host_scores(n);
-    std::vector<double> host_scores_f64;
-    bool is_f32 = bc.dtype() == DType::Float32;
-    if (is_f32) {
-        cudaMemcpy(host_scores.data(), sc.data_ptr<float>(), sizeof(float) * n,
-                   cudaMemcpyDeviceToHost);
-    } else {
-        host_scores_f64.resize(n);
-        cudaMemcpy(host_scores_f64.data(), sc.data_ptr<double>(), sizeof(double) * n,
-                   cudaMemcpyDeviceToHost);
-    }
-    std::vector<int64_t> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    if (is_f32) {
-        std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-            return host_scores[a] > host_scores[b];
-        });
-    } else {
-        std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-            return host_scores_f64[a] > host_scores_f64[b];
-        });
-    }
+    const bool is_f32 = bc.dtype() == DType::Float32;
+    const auto ranked = tpx::ops::sort(sc, /*stable=*/true, /*dim=*/0,
+                                       /*descending=*/true);
+    const Tensor order = std::get<1>(ranked);
     Tensor sorted_boxes = Tensor::empty({n, 4}, bc.dtype(), bc.device());
-    if (is_f32) {
-        std::vector<float> host_boxes(n * 4), sorted(n * 4);
-        cudaMemcpy(host_boxes.data(), bc.data_ptr<float>(), sizeof(float) * n * 4,
-                   cudaMemcpyDeviceToHost);
-        for (int64_t r = 0; r < n; ++r) {
-            for (int64_t k = 0; k < 4; ++k) sorted[r * 4 + k] = host_boxes[order[r] * 4 + k];
+    {
+        dim3 block(kThreads);
+        dim3 grid_dim(ceil_div_blocks(n * 4, kThreads));
+        auto stream = getCurrentCUDAStream().stream();
+        if (is_f32) {
+            gather_rows_kernel<float><<<grid_dim, block, 0, stream>>>(
+                bc.data_ptr<float>(), order.data_ptr<int64_t>(),
+                sorted_boxes.data_ptr<float>(), n);
+        } else {
+            gather_rows_kernel<double><<<grid_dim, block, 0, stream>>>(
+                bc.data_ptr<double>(), order.data_ptr<int64_t>(),
+                sorted_boxes.data_ptr<double>(), n);
         }
-        cudaMemcpy(sorted_boxes.data_ptr<float>(), sorted.data(), sizeof(float) * n * 4,
-                   cudaMemcpyHostToDevice);
-    } else {
-        std::vector<double> host_boxes(n * 4), sorted(n * 4);
-        cudaMemcpy(host_boxes.data(), bc.data_ptr<double>(), sizeof(double) * n * 4,
-                   cudaMemcpyDeviceToHost);
-        for (int64_t r = 0; r < n; ++r) {
-            for (int64_t k = 0; k < 4; ++k) sorted[r * 4 + k] = host_boxes[order[r] * 4 + k];
-        }
-        cudaMemcpy(sorted_boxes.data_ptr<double>(), sorted.data(), sizeof(double) * n * 4,
-                   cudaMemcpyHostToDevice);
     }
     const int64_t words_per_row = (n + 63) / 64;
     Tensor mask = Tensor::empty({n * words_per_row}, DType::Int64, bc.device());
@@ -164,16 +158,30 @@ Tensor nms_cuda(const Tensor& boxes, const Tensor& scores, double iou_threshold)
     std::vector<uint64_t> host_mask(n * words_per_row);
     cudaMemcpy(host_mask.data(), mask.data_ptr<int64_t>(),
                sizeof(uint64_t) * host_mask.size(), cudaMemcpyDeviceToHost);
-    std::vector<bool> suppressed(n, false);
+    std::vector<int64_t> host_order(n);
+    cudaMemcpy(host_order.data(), order.data_ptr<int64_t>(), sizeof(int64_t) * n,
+               cudaMemcpyDeviceToHost);
+    // Greedy walk: the surviving set is one bit per box, and a row clears the
+    // words it covers, so a step costs a word per sixty-four candidates
+    // instead of a test per candidate.
+    std::vector<uint64_t> alive(words_per_row, ~uint64_t(0));
+    if (n % 64 != 0) {
+        alive.back() = (uint64_t(1) << (n % 64)) - 1;
+    }
     std::vector<int64_t> keep;
     keep.reserve(n);
     for (int64_t i = 0; i < n; ++i) {
-        if (suppressed[i]) continue;
-        keep.push_back(order[i]);
+        if (((alive[i >> 6] >> (i & 63)) & 1) == 0) continue;
+        keep.push_back(host_order[i]);
         const uint64_t* row = host_mask.data() + i * words_per_row;
-        for (int64_t j = i + 1; j < n; ++j) {
-            if (suppressed[j]) continue;
-            if ((row[j / 64] >> (j % 64)) & 1) suppressed[j] = true;
+        // Bits below i + 1 in the word that holds i describe boxes already
+        // decided; the walk leaves them alone.
+        const uint64_t after = ~uint64_t(0) << ((i + 1) & 63);
+        const int64_t first = (i + 1) >> 6;
+        for (int64_t w = first; w < words_per_row; ++w) {
+            uint64_t bits = row[w] & alive[w];
+            if (w == (i >> 6)) bits &= after;
+            alive[w] &= ~bits;
         }
     }
     Tensor out = Tensor::empty({static_cast<int64_t>(keep.size())}, DType::Int64, bc.device());
