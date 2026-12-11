@@ -57,6 +57,14 @@ inline void outer_inner(const std::vector<int64_t>& shape, int64_t dim,
 template <typename T>
 struct SortRadixTraits : topk_detail::TopKRadixTraits<T> {};
 
+// The radix passes move the key and the paired index through shared memory once
+// per pass, so the key is held at the narrowest width its encoding needs: a
+// sixteen-bit encoding sorts in half the passes a thirty-two-bit one does.
+template <typename T>
+using SortStoreKey =
+    std::conditional_t<(SortRadixTraits<T>::bit_count <= 16), uint16_t,
+                       typename SortRadixTraits<T>::key_type>;
+
 template <>
 struct SortRadixTraits<bool> {
     using key_type = uint32_t;
@@ -211,7 +219,7 @@ template <typename T, int BlockThreads, int ItemsPerThread>
 __global__ void sort_block_radix_kernel(
     const T* __restrict__ in, T* __restrict__ vals, int64_t* __restrict__ idxs,
     int64_t slices, int64_t d_size, int64_t inner, bool descending) {
-    using Key = typename SortRadixTraits<T>::key_type;
+    using Key = SortStoreKey<T>;
     using LoadValues = cub::BlockLoad<T, BlockThreads, ItemsPerThread,
                                       cub::BLOCK_LOAD_TRANSPOSE>;
     using StoreValues = cub::BlockStore<T, BlockThreads, ItemsPerThread,
@@ -254,7 +262,7 @@ __global__ void sort_block_radix_kernel(
         const bool valid = position < d_size;
         local_indices[item] = valid ? static_cast<int32_t>(position) : -1;
         local_keys[item] = valid
-            ? SortRadixTraits<T>::encode(local_values[item])
+            ? static_cast<Key>(SortRadixTraits<T>::encode(local_values[item]))
             : end_key;
     }
     if (descending) {
