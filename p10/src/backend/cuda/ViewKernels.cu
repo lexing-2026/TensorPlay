@@ -824,6 +824,38 @@ void launch_cat_flat(char* out, const CatFlatMeta& meta, int n_inputs,
                                            chunks_per_row, total);
 }
 
+// Distance in bytes between the starts of two consecutive runs of one input.
+// A join keeps the axes past `dim` whole, so an input contributes one
+// contiguous run per outer position; what varies between inputs is the step to
+// the next position.  A packed input steps by exactly one run, and a view whose
+// outer axes carry a uniform stride steps by more — the run itself still leaves
+// in vector units on both sides.  Returns -1 for a layout the flat copy cannot
+// describe (overlapping or expanded outer axes, or a non-packed inner block).
+int64_t cat_input_outer_bytes(const Tensor& t, const Tensor& out, int64_t dim,
+                              int64_t inner) {
+    const int64_t itemsize = out.itemsize();
+    const int64_t row_elems = out.size(dim) * inner;
+    // The run itself has to be packed: the axes past `dim` are whole, and the
+    // join axis continues them one element at a time.
+    if (t.stride(dim) != inner) return -1;
+    int64_t span = 1;
+    for (int64_t q = out.dim() - 1; q > dim; --q) {
+        if (t.stride(q) != span) return -1;
+        span *= out.size(q);
+    }
+    // Nothing before the join axis means a single outer position: the step is
+    // never dereferenced, so any run-aligned value describes it.
+    if (dim == 0) return row_elems * itemsize;
+    const int64_t step = t.stride(dim - 1);
+    if (step < t.size(dim) * inner) return -1;
+    int64_t mult = 1;
+    for (int64_t q = dim - 1; q >= 0; --q) {
+        if (t.stride(q) != step * mult) return -1;
+        mult *= out.size(q);
+    }
+    return step * itemsize;
+}
+
 // Returns false when the layout or the alignment rules out the flat copy, in
 // which case the caller keeps the general batched path.
 bool try_cat_flat(const std::vector<const Tensor*>& inputs, int64_t dim,
@@ -838,10 +870,13 @@ bool try_cat_flat(const std::vector<const Tensor*>& inputs, int64_t dim,
     // inner axis alone: a join along a middle axis has one-element rows but
     // multi-hundred-byte runs.
     int64_t run_bytes[kCatFlatBatch] = {0};
+    int64_t src_outer[kCatFlatBatch] = {0};
     int64_t dst_base[kCatFlatBatch] = {0};
     int64_t dim_offset = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
         run_bytes[i] = inputs[i]->size(dim) * inner_bytes;
+        src_outer[i] = cat_input_outer_bytes(*inputs[i], out, dim, inner);
+        if (src_outer[i] < run_bytes[i]) return false;
         dst_base[i] = dim_offset * inner_bytes;
         dim_offset += inputs[i]->size(dim);
     }
@@ -850,6 +885,9 @@ bool try_cat_flat(const std::vector<const Tensor*>& inputs, int64_t dim,
         if (reinterpret_cast<uintptr_t>(out.data_ptr()) % c != 0) return false;
         for (size_t i = 0; i < inputs.size(); ++i) {
             if (run_bytes[i] % c != 0 || dst_base[i] % c != 0) return false;
+            // The run start moves by the outer step, so the step has to keep
+            // the same alignment as the first run for the vector load.
+            if (src_outer[i] % c != 0) return false;
             if (reinterpret_cast<uintptr_t>(inputs[i]->data_ptr()) % c != 0) return false;
         }
         return true;
@@ -861,7 +899,7 @@ bool try_cat_flat(const std::vector<const Tensor*>& inputs, int64_t dim,
     for (size_t i = 0; i < inputs.size(); ++i) {
         const Tensor& t = *inputs[i];
         meta.src[i] = static_cast<const char*>(t.data_ptr());
-        meta.src_outer[i] = static_cast<uint64_t>(run_bytes[i]);
+        meta.src_outer[i] = static_cast<uint64_t>(src_outer[i]);
         meta.dst_base[i] = static_cast<uint64_t>(dst_base[i]);
         meta.chunks[i] = static_cast<uint64_t>(run_bytes[i] / chunk);
         chunks_per_row += run_bytes[i] / chunk;
@@ -1049,14 +1087,15 @@ Tensor cat_kernel_cuda(const std::vector<Tensor>& tensors, int64_t dim) {
             break;
     }
 
-    // Inputs that are all contiguous with the output dtype need no per-element
-    // coordinate math: the copy is a list of flat runs.
+    // Inputs that all carry the output dtype need no per-element conversion:
+    // the join is then a list of runs, one per input per outer position, which
+    // the flat copy issues in vector units whatever the outer stride.
     bool flat_ok = true;
     std::vector<const Tensor*> flat_inputs;
     for (const auto& t : tensors) {
         if (join_detail::should_skip(t)) continue;
         flat_inputs.push_back(&t);
-        flat_ok = flat_ok && t.is_contiguous() && t.dtype() == out_dtype;
+        flat_ok = flat_ok && t.dtype() == out_dtype;
     }
     if (flat_ok && flat_inputs.size() > 1) {
         int64_t outer = 1, inner = 1;
