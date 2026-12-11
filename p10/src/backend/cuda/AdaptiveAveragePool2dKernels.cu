@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -91,6 +92,120 @@ __global__ void adaptive_avg_pool2d_forward_kernel(
     }
 }
 
+// Fold of one sixteen-byte span into the carry type.  The span holds ordinary
+// elements of the plane, so a wide load is just a cheaper way to read them.
+template <typename T, typename M>
+__device__ __forceinline__ M span_sum(const uint4& raw) {
+    const T* values = reinterpret_cast<const T*>(&raw);
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    M sum = M(0);
+#pragma unroll
+    for (int i = 0; i < kSpan; ++i) {
+        sum += static_cast<M>(values[i]);
+    }
+    return sum;
+}
+
+// One slice of one plane folded into a single value.  Every input position
+// feeds the one output, so the parallelism has to come from the window instead
+// of from the output count: a block owns a contiguous stretch of the plane,
+// threads walk it with wide loads and fold their lanes once at the end.
+// Handing one thread a plane would leave all but a handful of the machine's
+// lanes idle, and tying a block to a whole plane would do the same for inputs
+// with few large planes.  When the plane is split, the block writes into the
+// partial buffer; when it is not, the block is the whole answer and writes
+// straight to the output.
+template <typename T, typename M>
+__global__ void adaptive_avg_pool2d_slice_kernel(const T* __restrict__ input,
+                                                 T* __restrict__ direct,
+                                                 M* __restrict__ partials,
+                                                 int64_t count,
+                                                 int64_t chunk,
+                                                 int64_t slices) {
+    const int64_t plane = blockIdx.x / slices;
+    const int64_t slice = blockIdx.x - plane * slices;
+    const T* src = input + plane * count;
+    const int64_t begin = slice * chunk;
+    const int64_t end = begin + chunk < count ? begin + chunk : count;
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    M sum = M(0);
+    if ((reinterpret_cast<uintptr_t>(src) & 15) == 0) {
+        const int64_t spans = (end / kSpan) - (begin / kSpan);
+        const uint4* packs = reinterpret_cast<const uint4*>(src);
+        const int64_t first = begin / kSpan;
+        for (int64_t i = threadIdx.x; i < spans; i += blockDim.x) {
+            sum += span_sum<T, M>(packs[first + i]);
+        }
+        for (int64_t i = begin + (spans * kSpan) + threadIdx.x; i < end;
+             i += blockDim.x) {
+            sum += static_cast<M>(src[i]);
+        }
+    } else {
+        for (int64_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
+            sum += static_cast<M>(src[i]);
+        }
+    }
+
+    __shared__ M warp_sums[32];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        const int warps = (blockDim.x + 31) >> 5;
+        M total = (lane < warps) ? warp_sums[lane] : M(0);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, offset);
+        }
+        if (lane == 0) {
+            if (partials != nullptr) {
+                partials[blockIdx.x] = total;
+            } else {
+                direct[plane] = static_cast<T>(total / static_cast<M>(count));
+            }
+        }
+    }
+}
+
+// Combine the slice partials of every plane.  The order is fixed by the slice
+// index, so the answer does not depend on how the machine scheduled the blocks.
+template <typename T, typename M>
+__global__ void adaptive_avg_pool2d_fold_kernel(const M* __restrict__ partials,
+                                                T* __restrict__ output,
+                                                int64_t slices,
+                                                int64_t count) {
+    const M* base = partials + static_cast<int64_t>(blockIdx.x) * slices;
+    M sum = M(0);
+    for (int64_t i = threadIdx.x; i < slices; i += blockDim.x) {
+        sum += base[i];
+    }
+    __shared__ M warp_sums[32];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        const int warps = (blockDim.x + 31) >> 5;
+        M total = (lane < warps) ? warp_sums[lane] : M(0);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            total += __shfl_down_sync(0xffffffffu, total, offset);
+        }
+        if (lane == 0) {
+            output[blockIdx.x] = static_cast<T>(total / static_cast<M>(count));
+        }
+    }
+}
+
 template <typename T, typename M>
 __global__ void adaptive_avg_pool2d_backward_kernel(
     const T* grad_output,
@@ -127,6 +242,54 @@ __global__ void adaptive_avg_pool2d_backward_kernel(
     grad_input[input_index] = static_cast<T>(value);
 }
 
+// Split every plane across enough blocks to keep the machine fed.  A small
+// plane stays one block, which keeps the common global-pool shape at a single
+// launch; a long plane is cut into fixed-size stretches and folded afterwards.
+template <typename T, typename M>
+void launch_plane_pool(const Tensor& input, Tensor& output, int64_t planes,
+                       int64_t count, cudaStream_t stream) {
+    constexpr int64_t kSpan = static_cast<int64_t>(16 / sizeof(T));
+    // A plane shorter than this already gives every block enough work that a
+    // second launch to fold partials would cost more than it recovers, so it
+    // stays one block.  A longer plane is cut into equal stretches so that a
+    // few large planes cannot leave the machine with almost nothing to run.
+    constexpr int64_t kSplitFrom = 32768;
+    constexpr int64_t kPerBlock = 8192;
+    constexpr int64_t kMaxBlocks = 8192;
+    int64_t chunk = count >= kSplitFrom ? kPerBlock : count;
+    chunk = ((chunk + kSpan - 1) / kSpan) * kSpan;
+    int64_t slices = (count + chunk - 1) / chunk;
+    if (planes * slices > kMaxBlocks) {
+        slices = kMaxBlocks / planes;
+        if (slices < 1) slices = 1;
+        chunk = ((count + slices - 1) / slices + kSpan - 1) / kSpan * kSpan;
+        slices = (count + chunk - 1) / chunk;
+    }
+    const unsigned blocks = static_cast<unsigned>(planes * slices);
+    // A plane that does not fill a block gets a narrower one, so a long grid of
+    // tiny planes does not pay for warps with nothing to read.
+    const unsigned threads =
+        slices > 1 || count >= 256
+            ? 256u
+            : static_cast<unsigned>(((count + 31) / 32) * 32);
+    if (slices == 1) {
+        adaptive_avg_pool2d_slice_kernel<T, M><<<blocks, threads, 0, stream>>>(
+            input.data_ptr<T>(), output.data_ptr<T>(), nullptr, count, chunk,
+            slices);
+        return;
+    }
+    Tensor partials = Tensor::empty(
+        {planes * slices},
+        std::is_same<M, double>::value ? DType::Float64 : DType::Float32,
+        output.device());
+    adaptive_avg_pool2d_slice_kernel<T, M><<<blocks, threads, 0, stream>>>(
+        input.data_ptr<T>(), nullptr, partials.data_ptr<M>(), count, chunk,
+        slices);
+    adaptive_avg_pool2d_fold_kernel<T, M>
+        <<<static_cast<unsigned>(planes), 256, 0, stream>>>(
+            partials.data_ptr<M>(), output.data_ptr<T>(), slices, count);
+}
+
 Tensor adaptive_avg_pool2d_cuda(const Tensor& input,
                                  const std::vector<int64_t>& output_size) {
     if (isQuantizedType(input.dtype())) return quant::pool_cuda(input, output_size, {}, {}, {}, false, false, {}, 1);
@@ -151,6 +314,42 @@ Tensor adaptive_avg_pool2d_cuda(const Tensor& input,
         {input.size(0), input.size(1), H_out, W_out}, input.dtype(), input.device());
     int64_t elements = output.numel();
     if (elements == 0) return output;
+    const cudaStream_t stream = getCurrentCUDAStream().stream();
+    if (H_out == 1 && W_out == 1) {
+        // One output per plane, so the whole plane is the window and the
+        // reduction has to carry the parallelism.
+        const int64_t planes = input.size(0) * input.size(1);
+        const int64_t isizeH = input.size(2);
+        const int64_t isizeW = input.size(3);
+        switch (input.dtype()) {
+            case DType::Float32:
+                launch_plane_pool<float, float>(input_contig, output, planes,
+                                                isizeH * isizeW, stream);
+                break;
+            case DType::Float64:
+                launch_plane_pool<double, double>(input_contig, output, planes,
+                                                  isizeH * isizeW, stream);
+                break;
+            case DType::Float16:
+                launch_plane_pool<tensorplay::Half, float>(
+                    input_contig, output, planes, isizeH * isizeW, stream);
+                break;
+            case DType::BFloat16:
+                launch_plane_pool<tensorplay::BFloat16, float>(
+                    input_contig, output, planes, isizeH * isizeW, stream);
+                break;
+            default:
+                TP_THROW(NotImplementedError,
+                         "adaptive_avg_pool2d CUDA supports Float32/Float64/Float16/BFloat16 only");
+        }
+        cudaError_t plane_error = cudaGetLastError();
+        if (plane_error != cudaSuccess) {
+            TP_THROW(RuntimeError,
+                     std::string("adaptive_avg_pool2d CUDA: ") +
+                         cudaGetErrorString(plane_error));
+        }
+        return output;
+    }
     dim3 threads(32, 8);
     int64_t planes = input.size(0) * input.size(1);
     int64_t h_blocks = (H_out + static_cast<int64_t>(threads.y) - 1) / threads.y;

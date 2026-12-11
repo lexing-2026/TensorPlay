@@ -150,6 +150,79 @@ __global__ void loss_sq_diff_partial_kernel(int64_t n, const T* x, const T* t,
     }
 }
 
+// Squared difference of one sixteen-byte span.  A narrow element makes a
+// scalar load cheap to issue but expensive per byte, so the fold walks the
+// operands a span at a time and keeps the difference in the carry type.
+template <typename T, typename A>
+__device__ __forceinline__ A sq_diff_span(const uint4& px, const uint4& pt) {
+    const T* xv = reinterpret_cast<const T*>(&px);
+    const T* tv = reinterpret_cast<const T*>(&pt);
+    constexpr int kSpan = static_cast<int>(16 / sizeof(T));
+    A acc = A(0);
+#pragma unroll
+    for (int i = 0; i < kSpan; ++i) {
+        const A d = static_cast<A>(xv[i]) - static_cast<A>(tv[i]);
+        acc += d * d;
+    }
+    return acc;
+}
+
+// Same fold, but the operands keep the width the caller handed in and only the
+// carry is widened.  Promoting a reduced loss's inputs first would write and
+// read a pair of carry-width buffers that nothing else ever looks at.
+template <typename T, typename A>
+__global__ void loss_sq_diff_native_partial_kernel(int64_t n, const T* x,
+                                                   const T* t, A* partials) {
+    __shared__ A warp_partials[kLossReduceBlock / 32];
+    const int64_t stride = static_cast<int64_t>(kLossReduceBlock) * gridDim.x;
+    constexpr int64_t kSpan = static_cast<int64_t>(16 / sizeof(T));
+    A acc = A(0);
+    const bool wide =
+        sizeof(T) < 4 &&
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(t)) & 15)
+            == 0;
+    if (wide) {
+        const int64_t spans = n / kSpan;
+        const uint4* xs = reinterpret_cast<const uint4*>(x);
+        const uint4* ts = reinterpret_cast<const uint4*>(t);
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < spans; i += stride) {
+            acc += sq_diff_span<T, A>(xs[i], ts[i]);
+        }
+        for (int64_t i = spans * kSpan +
+                         static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < n; i += stride) {
+            const A d = static_cast<A>(x[i]) - static_cast<A>(t[i]);
+            acc += d * d;
+        }
+    } else {
+        for (int64_t i = static_cast<int64_t>(blockIdx.x) * kLossReduceBlock +
+                         threadIdx.x;
+             i < n; i += stride) {
+            const A d = static_cast<A>(x[i]) - static_cast<A>(t[i]);
+            acc += d * d;
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_down_sync(0xffffffffull, acc, offset);
+    }
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_partials[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        A total = (lane < kLossReduceBlock / 32) ? warp_partials[lane] : A(0);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            total += __shfl_down_sync(0xffffffffull, total, offset);
+        }
+        if (lane == 0) partials[blockIdx.x] = total;
+    }
+}
+
 template <typename T>
 __global__ void loss_finish_partials_kernel(int64_t count, const T* partials,
                                             T* out, double scale) {
@@ -624,7 +697,25 @@ Tensor mse_loss_cuda(const Tensor& input, const Tensor& target,
         TP_THROW(ValueError, "Invalid reduction mode");
     }
     const DType acc = loss_accumulate_dtype(input.dtype());
-    auto pr = pair_dev(input, target, acc);
+    // A reduced loss ends in a single number, so the operands are folded at the
+    // width the caller handed in and only the carry is widened.  The unreduced
+    // form has to produce a tensor of differences anyway, so it keeps the
+    // elementwise path below.
+    const bool native_fold =
+        reduction != 0 && input.dtype() == target.dtype() &&
+        (input.dtype() == DType::Float32 || input.dtype() == DType::Float16 ||
+         input.dtype() == DType::BFloat16) &&
+        static_cast<std::vector<int64_t>>(input.shape()) ==
+            static_cast<std::vector<int64_t>>(target.shape());
+    Tensor native_x;
+    Tensor native_t;
+    if (native_fold) {
+        native_x = input.is_contiguous() ? input : input.contiguous();
+        native_t = target.is_contiguous() ? target : target.contiguous();
+    }
+    const std::pair<Tensor, Tensor> pr =
+        native_fold ? std::pair<Tensor, Tensor>{native_x, native_t}
+                    : pair_dev(input, target, acc);
     const int64_t n = pr.first.numel();
     if (reduction != 0) {
         // A reduced loss wants one number, so the squared difference is never
@@ -663,6 +754,36 @@ Tensor mse_loss_cuda(const Tensor& input, const Tensor& target,
                 (n + kLossReduceBlock - 1) / kLossReduceBlock,
                 kLossReduceMaxBlocks);
             Tensor partials = Tensor::empty({blocks}, acc, input.device());
+            if (native_fold) {
+                const cudaStream_t stream = getCurrentCUDAStream().stream();
+                if (input.dtype() == DType::Float32) {
+                    loss_sq_diff_native_partial_kernel<float, float>
+                        <<<static_cast<unsigned>(blocks), kLossReduceBlock, 0,
+                           stream>>>(n, native_x.data_ptr<float>(),
+                                     native_t.data_ptr<float>(),
+                                     partials.data_ptr<float>());
+                } else if (input.dtype() == DType::Float16) {
+                    loss_sq_diff_native_partial_kernel<tensorplay::Half, float>
+                        <<<static_cast<unsigned>(blocks), kLossReduceBlock, 0,
+                           stream>>>(n, native_x.data_ptr<tensorplay::Half>(),
+                                     native_t.data_ptr<tensorplay::Half>(),
+                                     partials.data_ptr<float>());
+                } else {
+                    loss_sq_diff_native_partial_kernel<tensorplay::BFloat16, float>
+                        <<<static_cast<unsigned>(blocks), kLossReduceBlock, 0,
+                           stream>>>(n,
+                                     native_x.data_ptr<tensorplay::BFloat16>(),
+                                     native_t.data_ptr<tensorplay::BFloat16>(),
+                                     partials.data_ptr<float>());
+                }
+                CUDA_CHECK(cudaGetLastError());
+                loss_finish_partials_kernel<float>
+                    <<<1, kLossReduceBlock, 0, stream>>>(
+                        blocks, partials.data_ptr<float>(),
+                        result.data_ptr<float>(), scale);
+                CUDA_CHECK(cudaGetLastError());
+                return result.to(input.dtype());
+            }
             if (acc == DType::Float64) {
                 loss_sq_diff_partial_kernel<double>
                     <<<static_cast<unsigned>(blocks), kLossReduceBlock, 0,
