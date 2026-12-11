@@ -53,6 +53,8 @@ bytes moved, not arithmetic.
 | `30ab3f72` | the normalization backward reads the statistics the forward derived; its per-channel accumulate prefetches a group of elements |
 | `e3ea10d2` | the global norm reads a sixteen-byte span per thread and fills the grid |
 | `60d6e2ce` | an interleaved repeat writes whole destination rows with sixteen-byte moves instead of one element per step |
+| `acc5a54c` | a copy whose runs are contiguous on both sides and separated by a uniform stride moves sixteen bytes per step |
+| `e202b882` | a zero pad fills only the gaps between runs and copies the interior as one span per run |
 
 ## bf16, operator level
 
@@ -183,6 +185,40 @@ The float32 rows were already at the copy roof (835 GB/s against the reference's
 820) and do not move. A larger repetition makes the pass more store-bound, so
 the reference's repeated reads of the same source row cost it relatively more and
 the gain grows with `repeats` rather than with the shape.
+
+## Padding
+
+A zero pad used to write the whole output in one walk that recomputed the source
+coordinate for every destination element. That costs about four times the traffic
+it needs: everything outside the outermost padded dimension is untouched, so the
+output is the source's inner block repeated at a fixed stride, and only the gaps
+between the runs need zeros.
+
+The fill is now the gaps alone, and the interior is copied as one run per piece.
+The run form keeps sixteen-byte moves: a middle-axis pad on a bfloat16 plane used
+to spend 2.15 ms against the reference's 0.96 ms and now takes 0.64 ms, which is
+the copy roof for the bytes it moves. A pad that adds a second padded dimension
+inside the run leaves a gap in the middle of the interior, so it still fills and
+copies; that case reaches parity in float32 and stays below it in bfloat16.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| bf16 64×2048×1024, pad middle axis | 2.15 ms (250 GB/s) | 0.64 ms (838 GB/s) | 0.96 ms | 0.45× / 1.51× |
+| f32 64×2048×1024, pad middle axis | 2.27 ms (473 GB/s) | 1.28 ms (842 GB/s) | 1.87 ms | 0.82× / 1.46× |
+| bf16 8192×4096, pad last axis | 165 µs (816 GB/s) | unchanged | 238 µs | 1.45× |
+| bf16 2×8192×2048, pad first axis | 240 µs (840 GB/s) | unchanged | 313 µs | 1.31× |
+| bf16 4096×4096, pad both axes | 199 µs | 175 µs | 125 µs | 0.63× / 0.72× |
+
+The interior move is what made this worth doing twice: a slice out of a wider
+buffer — the exact layout a pad leaves behind — is contiguous on both sides but
+separated by a uniform stride, and the element iterator served it one element per
+step. Runs of that shape now leave in sixteen-byte moves too, which also covers a
+plain `copy_` between two views of a padded buffer: 1.07 ms before, 0.64 ms after,
+against the reference's 0.67 ms.
+
+Correctness holds for every rank from one to three, both endiannesses of the pad
+list, non-zero fill values, negative pads that slice the input, and empty
+sources; 516 shape and pad combinations compare equal to the reference.
 
 ## Nearest upsampling
 
@@ -441,6 +477,12 @@ kernel tweak.
   sixteen-byte run of the output row, gathering the six or so source elements
   that run repeats, would cut the store count by eight. Worth doing only where
   such a factor actually shows up, which is rare.
+* A zero pad with two padded axes leaves a gap in the middle of the interior
+  run, so it falls back to filling the whole output and copying the interior
+  over it: a bf16 4096 square takes 175 µs against the reference's 125 µs
+  (0.72×, parity in float32). Zeroing the border instead of the whole output
+  would need a second stride level, which is the only case in the sweep that
+  still sits under the reference after the run path.
 * The full sweep reports the bf16 nearest case at 0.74× and the same case
   measures 1.64× when its family is run alone. Measuring seventy-nine families
   back to back leaves the allocator holding a different output block for every
