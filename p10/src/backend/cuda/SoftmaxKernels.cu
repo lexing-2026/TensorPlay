@@ -946,6 +946,176 @@ bool try_reg_softmax(const Tensor& self, Tensor& result,
   return true;
 }
 
+// A single row over a vocabulary is one block draining one SM: the row is read
+// twice and written once, and a single SM's share of the memory bandwidth is
+// the whole cost.  With few rows the machine is idle, so the row is cut into
+// tiles over blocks.  Two launches carry it: the first folds each tile's online
+// pair and leaves the tile's unnormalized values in the output, the second
+// re-reads the tiles' pairs (a few hundred bytes, from cache), folds them into
+// the row pair, and rescales each tile by its own factor.  Every block sees the
+// same folded pair, so no barrier between blocks is needed.
+template <typename scalar_t, typename compute_t, bool LOG_MODE, typename out_t>
+__global__ void softmax_split_moments_kernel(out_t* __restrict__ out,
+                                             const scalar_t* __restrict__ in,
+                                             int classes, int packets,
+                                             int per_tile,
+                                             float* __restrict__ partials,
+                                             int tiles) {
+  constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
+  __shared__ SoftmaxMS<compute_t> scratch[TP_WARP_SIZE];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tile = static_cast<int>(blockIdx.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const int64_t first = static_cast<int64_t>(row) * classes / kPack;
+  const SoftmaxPack<scalar_t, kPack>* src =
+      reinterpret_cast<const SoftmaxPack<scalar_t, kPack>*>(in) + first;
+  const int p0 = tile * per_tile;
+  const int p1 = (p0 + per_tile) < packets ? (p0 + per_tile) : packets;
+  const compute_t neg_inf = -std::numeric_limits<compute_t>::infinity();
+  SoftmaxMS<compute_t> acc{neg_inf, compute_t(0)};
+  for (int p = p0 + tid; p < p1; p += static_cast<int>(blockDim.x)) {
+    const SoftmaxPack<scalar_t, kPack> v = softmax_load_cached(src + p);
+    compute_t chunk_max = neg_inf;
+#pragma unroll
+    for (int k = 0; k < kPack; ++k) {
+      const compute_t x = static_cast<compute_t>(v.v[k]);
+      chunk_max = x > chunk_max ? x : chunk_max;
+    }
+    compute_t chunk_sum = compute_t(0);
+#pragma unroll
+    for (int k = 0; k < kPack; ++k) {
+      const compute_t x = static_cast<compute_t>(v.v[k]);
+      chunk_sum += x == neg_inf ? compute_t(0) : std::exp(x - chunk_max);
+    }
+    acc = softmax_ms_combine(acc, SoftmaxMS<compute_t>{chunk_max, chunk_sum});
+  }
+  const SoftmaxMS<compute_t> ms =
+      softmax_block_reduce_ms<compute_t>(acc, scratch);
+  if (tid == 0) {
+    partials[(static_cast<int64_t>(row) * tiles + tile) * 2] =
+        static_cast<float>(ms.m);
+    partials[(static_cast<int64_t>(row) * tiles + tile) * 2 + 1] =
+        static_cast<float>(ms.s);
+  }
+  // The tile keeps its own scale for now: the row pair is not known yet.
+  auto* dst = reinterpret_cast<SoftmaxPack<out_t, kPack>*>(out) + first;
+  for (int p = p0 + tid; p < p1; p += static_cast<int>(blockDim.x)) {
+    const SoftmaxPack<scalar_t, kPack> v = softmax_load_cached(src + p);
+    SoftmaxPack<out_t, kPack> r;
+#pragma unroll
+    for (int k = 0; k < kPack; ++k) {
+      const compute_t x = static_cast<compute_t>(v.v[k]);
+      r.v[k] = static_cast<out_t>(LOG_MODE ? x
+                                           : (x == neg_inf ? compute_t(0)
+                                                           : std::exp(x - ms.m)));
+    }
+    softmax_store_stream(dst + p, r);
+  }
+}
+
+// Every block folds the same handful of tile pairs, so the row pair is reached
+// identically everywhere and no cross-block handshake is needed.
+template <typename scalar_t, typename compute_t, bool LOG_MODE>
+__global__ void softmax_split_rescale_kernel(scalar_t* __restrict__ out,
+                                             int classes, int packets,
+                                             int per_tile,
+                                             const float* __restrict__ partials,
+                                             int tiles) {
+  constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tile = static_cast<int>(blockIdx.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const float* row_partials =
+      partials + static_cast<int64_t>(row) * tiles * 2;
+  SoftmaxMS<compute_t> acc{-std::numeric_limits<compute_t>::infinity(),
+                           compute_t(0)};
+  for (int t = 0; t < tiles; ++t) {
+    acc = softmax_ms_combine(
+        acc, SoftmaxMS<compute_t>{static_cast<compute_t>(row_partials[t * 2]),
+                                  static_cast<compute_t>(row_partials[t * 2 + 1])});
+  }
+  const compute_t tile_m = static_cast<compute_t>(row_partials[tile * 2]);
+  const int64_t first = static_cast<int64_t>(row) * classes / kPack;
+  auto* dst = reinterpret_cast<SoftmaxPack<scalar_t, kPack>*>(out) + first;
+  const int p0 = tile * per_tile;
+  const int p1 = (p0 + per_tile) < packets ? (p0 + per_tile) : packets;
+  if constexpr (LOG_MODE) {
+    const compute_t shift = -(acc.m + std::log(acc.s));
+    for (int p = p0 + tid; p < p1; p += static_cast<int>(blockDim.x)) {
+      const SoftmaxPack<scalar_t, kPack> v = softmax_load_stream(dst + p);
+      SoftmaxPack<scalar_t, kPack> r;
+#pragma unroll
+      for (int k = 0; k < kPack; ++k)
+        r.v[k] = static_cast<scalar_t>(static_cast<compute_t>(v.v[k]) + shift);
+      softmax_store_stream(dst + p, r);
+    }
+  } else {
+    const compute_t factor = std::exp(tile_m - acc.m) / acc.s;
+    for (int p = p0 + tid; p < p1; p += static_cast<int>(blockDim.x)) {
+      const SoftmaxPack<scalar_t, kPack> v = softmax_load_stream(dst + p);
+      SoftmaxPack<scalar_t, kPack> r;
+#pragma unroll
+      for (int k = 0; k < kPack; ++k)
+        r.v[k] = static_cast<scalar_t>(static_cast<compute_t>(v.v[k]) * factor);
+      softmax_store_stream(dst + p, r);
+    }
+  }
+}
+
+template <typename scalar_t, typename compute_t, bool LOG_MODE,
+          typename out_t>
+bool try_split_softmax(const Tensor& self, Tensor& result, int64_t softmax_size,
+                       int64_t rows) {
+  // A pair of float tile statistics carries the row; an accumulation in double
+  // would not fit that narrow form, and the widths this path serves are already
+  // covered by the caller's other tiers.
+  if constexpr (!std::is_same_v<out_t, scalar_t> || sizeof(compute_t) != 4)
+    return false;
+  constexpr int kPack = 16 / static_cast<int>(sizeof(scalar_t));
+  constexpr int kThreads = 128;
+  if (rows <= 0 || rows > 8) return false;
+  // Below this the row fits one SM's share of the bandwidth anyway and the
+  // extra launch would cost more than it saves.
+  if (softmax_size * static_cast<int64_t>(sizeof(scalar_t)) < 131072)
+    return false;
+  if (softmax_size > INT32_MAX) return false;
+  if (softmax_size % kPack != 0) return false;
+  if (!self.is_contiguous() || !result.is_contiguous()) return false;
+  const scalar_t* in = self.data_ptr<scalar_t>();
+  out_t* out = result.data_ptr<out_t>();
+  if (reinterpret_cast<uintptr_t>(in) % 16 != 0 ||
+      reinterpret_cast<uintptr_t>(out) % 16 != 0)
+    return false;
+  const int64_t packets = softmax_size / kPack;
+  // Enough tiles to fill the machine, few enough that a tile stays a handful of
+  // packets per lane.
+  int64_t tiles = 256 / rows;
+  if (tiles > 32) tiles = 32;
+  if (tiles > packets / 8) tiles = packets / 8;
+  if (tiles < 1) return false;
+  const int64_t per_tile = (packets + tiles - 1) / tiles;
+  const int64_t row_first = 0;
+  (void)row_first;
+  Tensor partials = Tensor::empty({rows * tiles * 2}, DType::Float32,
+                                  self.device());
+  auto stream = getCurrentCUDAStream().stream();
+  const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(rows));
+  softmax_split_moments_kernel<scalar_t, compute_t, LOG_MODE, out_t>
+      <<<grid, kThreads, 0, stream>>>(out, in, static_cast<int>(softmax_size),
+                                      static_cast<int>(packets),
+                                      static_cast<int>(per_tile),
+                                      static_cast<float*>(partials.data_ptr()),
+                                      static_cast<int>(tiles));
+  softmax_split_rescale_kernel<scalar_t, compute_t, LOG_MODE>
+      <<<grid, kThreads, 0, stream>>>(
+          reinterpret_cast<scalar_t*>(out), static_cast<int>(softmax_size),
+          static_cast<int>(packets), static_cast<int>(per_tile),
+          static_cast<const float*>(partials.data_ptr()),
+          static_cast<int>(tiles));
+  CUDA_CHECK(cudaGetLastError());
+  return true;
+}
+
 // Rows too long to stay in registers: one block per row makes two vector
 // passes over memory. The first folds every chunk into an online (max,
 // sum-of-exponentials) pair — each chunk's partial sum is rescaled onto the
@@ -1361,6 +1531,14 @@ void softmax_dim_dispatch(const Tensor& self, Tensor& result, int64_t dim,
   for (int64_t i = dim + 1; i < self.dim(); ++i) inner_size *= self.size(i);
   const int64_t softmax_size = self.size(dim);
   if (inner_size == 1) {
+    // Few rows over a wide vocabulary: the row is cut across blocks so the
+    // whole machine carries it instead of one block per row.
+    const bool split = log_mode
+        ? try_split_softmax<scalar_t, compute_t, true, out_t>(self, result,
+                                                              softmax_size, rows)
+        : try_split_softmax<scalar_t, compute_t, false, out_t>(self, result,
+                                                               softmax_size, rows);
+    if (split) return;
     // Fast dimension: wave-resident kernel, one hardware wave per row.
     const bool wave = log_mode
         ? try_wave_softmax<scalar_t, compute_t, true, out_t>(self, result,
