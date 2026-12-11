@@ -541,6 +541,57 @@ __global__ void repeat_block_vec16_kernel(uint4* __restrict__ dst,
     }
 }
 
+// A broadcast source whose zero stride sits inside the shape instead of in
+// front of it repeats whole rows rather than one block: the destination is the
+// source's rows written `repeats` times in a row (an interleaved repeat).
+struct RowRepeat {
+    int64_t inner = 0;    // elements per row
+    int64_t outer = 0;    // rows in the source
+    int64_t repeats = 0;  // times each row is written
+};
+
+bool repeat_rows_layout(const Tensor& self, const Tensor& src, RowRepeat& out) {
+    if (!self.is_contiguous() || self.dim() < 1) return false;
+    int64_t broadcast_dim = -1;
+    for (int64_t d = 0; d < self.dim(); ++d) {
+        if (src.size(d) != self.size(d)) return false;
+        if (src.stride(d) != 0) continue;
+        if (self.size(d) == 1) continue;
+        if (broadcast_dim >= 0) return false;
+        broadcast_dim = d;
+    }
+    if (broadcast_dim < 0) return false;
+    int64_t expected = 1;
+    for (int64_t d = self.dim() - 1; d >= 0; --d) {
+        if (d == broadcast_dim) continue;
+        if (self.size(d) == 1) continue;
+        if (src.stride(d) != expected) return false;
+        expected *= self.size(d);
+    }
+    int64_t inner = 1;
+    for (int64_t d = broadcast_dim + 1; d < self.dim(); ++d) inner *= self.size(d);
+    int64_t outer = 1;
+    for (int64_t d = 0; d < broadcast_dim; ++d) outer *= self.size(d);
+    out.inner = inner;
+    out.outer = outer;
+    out.repeats = self.size(broadcast_dim);
+    return out.outer > 1 && out.inner > 0 && out.repeats > 1;
+}
+
+// One block row at a time, sixteen bytes per move.
+__global__ void repeat_rows_vec16_kernel(uint4* __restrict__ dst,
+                                         const uint4* __restrict__ src,
+                                         int64_t inner_vec, int repeats) {
+    const int64_t out_row = blockIdx.y;
+    const uint4* from = src + (out_row / repeats) * inner_vec;
+    uint4* to = dst + out_row * inner_vec;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         c < inner_vec; c += step) {
+        to[c] = from[c];
+    }
+}
+
 }  // namespace
 
 Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
@@ -632,6 +683,32 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
                 static_cast<const uint4*>(src.data_ptr()), nvec, block_vec);
             checkCuda(cudaGetLastError(), "CUDA repeat-block broadcast copy");
             return self;
+        }
+    }
+
+    // The same idea with the zero stride inside the shape: whole rows repeat,
+    // so one block row leaves in a single pass of sixteen-byte moves instead of
+    // the strided walker's element-at-a-time stores.
+    if (src_cuda && self.dtype() == src.dtype() && self.is_contiguous()) {
+        RowRepeat rows;
+        if (repeat_rows_layout(self, src, rows)) {
+            const int64_t row_bytes = rows.inner * self.itemsize();
+            const int64_t out_rows = rows.outer * rows.repeats;
+            if (row_bytes % 16 == 0 && out_rows <= 65535 &&
+                ((reinterpret_cast<uintptr_t>(self.data_ptr()) |
+                  reinterpret_cast<uintptr_t>(src.data_ptr())) & 15u) == 0) {
+                constexpr int kThreads = 256;
+                const int64_t inner_vec = row_bytes / 16;
+                const int64_t chunks = (inner_vec + kThreads - 1) / kThreads;
+                const dim3 grid(static_cast<unsigned>(std::min<int64_t>(chunks, 65535)),
+                                static_cast<unsigned>(out_rows), 1);
+                repeat_rows_vec16_kernel<<<grid, kThreads, 0, stream.stream()>>>(
+                    static_cast<uint4*>(self.data_ptr()),
+                    static_cast<const uint4*>(src.data_ptr()), inner_vec,
+                    static_cast<int>(rows.repeats));
+                checkCuda(cudaGetLastError(), "CUDA repeat-rows copy");
+                return self;
+            }
         }
     }
 
