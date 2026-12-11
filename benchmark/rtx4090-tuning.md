@@ -51,6 +51,8 @@ bytes moved, not arithmetic.
 | `3d4ae3da` | the top-k and top-p boundaries come from replayed byte histograms instead of rescanning the row |
 | `e71ca15c` | a short scan runs in one block with a warp-shuffle tree instead of a cast-scan-cast chain |
 | `30ab3f72` | the normalization backward reads the statistics the forward derived; its per-channel accumulate prefetches a group of elements |
+| `e3ea10d2` | the global norm reads a sixteen-byte span per thread and fills the grid |
+| `60d6e2ce` | an interleaved repeat writes whole destination rows with sixteen-byte moves instead of one element per step |
 
 ## bf16, operator level
 
@@ -132,6 +134,55 @@ backward agrees to round-off. The forward is the part still behind on this
 shape, where it spends its time in the Welford pass: the plane is 3136 elements
 wide, which is shorter than one prefetch group per thread at the block width the
 pass uses, so nothing is fetched ahead of the recurrence yet.
+
+## Global norm
+
+A whole-tensor L2 norm is the step an optimizer of the Muon kind runs on every
+matrix it normalizes, so the matrix it reads was just written by the step before
+and sits in cache. The pass used to read four elements per thread as four narrow
+loads and stop its grid at 256 blocks, which leaves the multiprocessors half
+occupied. A thread now reads one sixteen-byte span when the base allows it, the
+first thread folds whatever a whole number of spans cannot cover, and an
+unaligned view keeps the element-at-a-time walk. The grid fills the machine.
+
+| case | before | after | reference | ratio |
+|---|---|---|---|---|
+| bf16 4096², resident | 14.6 µs | 13.3 µs | 13.0 µs | 0.98× |
+| bf16 8192×4096, resident | 23.1 µs | 21.1 µs | 19.8 µs | 0.94× |
+| bf16 8192², 128 MB | 148 µs (906 GB/s) | 145 µs (923 GB/s) | 146 µs | 1.00× |
+| f32 16384×8192, 512 MB | 566 µs (948 GB/s) | 565 µs (950 GB/s) | 566 µs | 1.00× |
+
+Everything that does not fit in cache was already at the memory roof, and the
+work only moved the resident case; the row of a full sweep that reports 0.81× is
+the 8192×4096 matrix quoted against a reference that had its block in cache,
+which is the same cold-output effect the tail of the sweep shows elsewhere.
+
+## Interleaved repeat
+
+Repeating every element of an axis builds its answer as an unsqueeze, an expand
+of the new axis and a copy out of the expanded view. The view's zero stride sits
+between the outer axes and the inner row, not in front of the whole shape, so the
+existing "one block written over and over" route did not recognize it and the
+generic walker took over with one scalar store per element. On a bfloat16
+tensor that is a two-byte store per loop step, and it ran at 398 GB/s
+where the card copies at 838 GB/s.
+
+The copy now treats the same layout as a row written `repeats` times, one block
+row of the destination at a time and sixteen bytes per move. The order matches
+the interleaved repeat exactly: destination row `i` reads source row `i /
+repeats`.
+
+| case (3090, bf16) | before | after | reference | before / after |
+|---|---|---|---|---|
+| repeat ×2, 8192×4096 | 505 µs (398 GB/s) | 241 µs (834 GB/s) | 300 µs | 0.60× / 1.24× |
+| repeat ×2, 4096×4096 | 253 µs (397 GB/s) | 122 µs (827 GB/s) | 152 µs | 0.60× / 1.25× |
+| repeat ×3, 2048×8192 | 369 µs (364 GB/s) | 162 µs (829 GB/s) | 219 µs | 0.60× / 1.35× |
+| repeat ×4, 8192×4096 | 972 µs (345 GB/s) | 406 µs (827 GB/s) | 585 µs | 0.60× / 1.44× |
+
+The float32 rows were already at the copy roof (835 GB/s against the reference's
+820) and do not move. A larger repetition makes the pass more store-bound, so
+the reference's repeated reads of the same source row cost it relatively more and
+the gain grows with `repeats` rather than with the shape.
 
 ## Nearest upsampling
 
