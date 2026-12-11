@@ -62,6 +62,8 @@ bytes moved, not arithmetic.
 | `719f5573` | the float tile transpose only takes a source of the same width and dtype |
 | `293d31e1` | a caller that wants only the order of one run skips the position array, and `quantile` orders through it |
 | `b29c7214` | asking every slot of a run from `topk` takes the ordering route instead of selecting then ordering the selection |
+| `2ed2a15c` | `atan2` walks the packed body instead of a per-element iterator |
+| `166464a9` | a remainder or `fmod` divisor is folded into the launch in either direction |
 
 ## bf16, operator level
 
@@ -590,6 +592,29 @@ and alpha is folded inside the pack.
 |---|---|---|---|---|
 | bf16 8192×4096 `add scalar` | 0.173 ms | 0.161 ms | 0.162 ms | 0.94× / 1.01× |
 | f32 8192×4096 `add scalar` | 0.319 ms | 0.319 ms | 0.319 ms | 1.00× / 1.00× |
+
+The same folded walk now carries the divisor of a remainder or a `fmod`, in
+either direction: a one-element operand is no longer built, and the sign fix
+runs in the compute width. The result buffer is still the input's extent, so a
+divisor that promotes the pair to a wider type falls back to the tensor walk.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| bf16 8192×4096 `remainder` by 3.0 | 0.285 ms | 0.161 ms | 0.163 ms | 0.57× / 1.01× |
+| bf16 8192×4096 `fmod` by 3.0 | 0.278 ms | 0.162 ms | 0.163 ms | 0.59× / 1.01× |
+
+### The angle of a pair
+
+`atan2` was the last two-operand math call still walking a `TensorIterator`:
+correct, but at bfloat16 it ran a per-element offset walk where the packed body
+would do. Nothing about the angle needs to know where the element lives, so the
+pair goes through the same packed path as `hypot` and `lerp`, with the float
+wide form for every narrower or integral pair and the double form only when both
+sides are double.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| bf16 8192×4096 `atan2`, one buffer twice | 0.259 ms | 0.162 ms | 0.162 ms | 0.63× / 1.00× |
 
 ## Open
 
