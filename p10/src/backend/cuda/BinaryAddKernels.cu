@@ -378,6 +378,11 @@ Tensor add_scalar_kernel(const Tensor& self, const Scalar& other, const Scalar& 
         default:
             TP_THROW(NotImplementedError, "CUDA add_scalar: unsupported dtype");
     }
+    if (try_binary_value(result.numel(), a, result, alpha, other,
+                         BinaryAddVecOp{})) {
+        CUDA_CHECK(cudaGetLastError());
+        return result;
+    }
     TensorIterator iter = make_scalar_iter(result, a, other);
     run_binary_iter<IterAddFunctor>(iter, alpha);
     CUDA_CHECK(cudaGetLastError());
@@ -417,6 +422,11 @@ Tensor& add_scalar_inplace_kernel(Tensor& self, const Scalar& other, const Scala
             break;
         default:
             TP_THROW(NotImplementedError, "CUDA add_scalar_: unsupported dtype");
+    }
+    if (try_binary_value(self.numel(), self, self, alpha, other,
+                         BinaryAddVecOp{})) {
+        CUDA_CHECK(cudaGetLastError());
+        return self;
     }
     TensorIterator iter = make_scalar_iter(self, self, other);
     run_binary_iter<IterAddFunctor>(iter, alpha);

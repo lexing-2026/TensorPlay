@@ -691,6 +691,108 @@ inline bool try_binary_vectorized(
     }
 }
 
+// --- A scalar operand folded into the launch ---
+//
+// When the other side of a binary op is a number rather than a tensor, the
+// value can ride in the kernel arguments: no one-element operand is staged on
+// the device, and the run becomes one pack in and one pack out per thread --
+// the copy pattern.  A CPU scalar is already a value at this point, so nothing
+// has to be copied to use this.  Non-contiguous or short shapes keep the
+// general iterator.
+
+template <typename T, int VecSize, typename Op, bool Streaming>
+__global__ void binary_value_vectorized_kernel(
+    int n, const T* __restrict__ a, T* __restrict__ y,
+    typename BinaryOpMath<T>::type alpha,
+    typename BinaryOpMath<T>::type value, Op op) {
+    using M = typename BinaryOpMath<T>::type;
+    using PackT = TPVecPack<T, VecSize>;
+    const int vec_n = n / VecSize;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = tid; i < vec_n; i += stride) {
+        const PackT* sa = reinterpret_cast<const PackT*>(a + i * VecSize);
+        const PackT pa = Streaming ? load_vec_streaming(sa) : *sa;
+        PackT po;
+#pragma unroll
+        for (int v = 0; v < VecSize; ++v)
+            po.v[v] = static_cast<T>(op(static_cast<M>(pa.v[v]), value, alpha));
+        store_pack_streaming(reinterpret_cast<PackT*>(y + i * VecSize), po);
+    }
+    // Elements past the last full pack, one per thread.
+    for (int j = vec_n * VecSize + tid; j < n; j += stride) {
+        y[j] = static_cast<T>(op(static_cast<M>(a[j]), value, alpha));
+    }
+}
+
+template <typename T, typename Op>
+inline bool launch_binary_value(
+    int64_t count, const Tensor& a, Tensor& y,
+    typename BinaryOpMath<T>::type alpha,
+    typename BinaryOpMath<T>::type value, Op op, cudaStream_t stream) {
+    if (count > std::numeric_limits<int>::max()) return false;
+    if (!a.is_contiguous() || !y.is_contiguous()) return false;
+    if (a.numel() != count || y.numel() != count) return false;
+    const int n = static_cast<int>(count);
+    constexpr int kVec = 16 / sizeof(T);
+    const uintptr_t align_mask = sizeof(T) * kVec - 1;
+    const T* pa = a.data_ptr<T>();
+    T* py = y.data_ptr<T>();
+    if ((reinterpret_cast<uintptr_t>(pa) | reinterpret_cast<uintptr_t>(py)) &
+        align_mask) {
+        return false;
+    }
+    const int vec_n = n / kVec;
+    dim3 block(128);
+    const int want = (vec_n + static_cast<int>(block.x) - 1) /
+                     static_cast<int>(block.x);
+    dim3 grid(static_cast<unsigned>(want < 1 ? 1 : want));
+    const CUDAStream launch_stream = getCurrentCUDAStream();
+    const int64_t l2_bytes = loop_l2_cache_bytes(launch_stream.device_index());
+    const bool streaming =
+        l2_bytes > 0 &&
+        static_cast<int64_t>(n) * (2 * static_cast<int64_t>(sizeof(T))) >=
+            kStreamL2Factor * l2_bytes;
+    if (streaming) {
+        binary_value_vectorized_kernel<T, kVec, Op, true>
+            <<<grid, block, 0, stream>>>(n, pa, py, alpha, value, op);
+    } else {
+        binary_value_vectorized_kernel<T, kVec, Op, false>
+            <<<grid, block, 0, stream>>>(n, pa, py, alpha, value, op);
+    }
+    return true;
+}
+
+template <typename Op>
+inline bool try_binary_value(int64_t n, const Tensor& a, Tensor& y,
+                             const Scalar& alpha, const Scalar& value, Op op) {
+    constexpr int64_t kMinElems = 4096;
+    if (n < kMinElems) return false;
+    const auto stream = getCurrentCUDAStream().stream();
+    switch (y.dtype()) {
+        case DType::Float32:
+            return launch_binary_value<float>(n, a, y, alpha.to<float>(),
+                                              value.to<float>(), op, stream);
+        case DType::Float64:
+            return launch_binary_value<double>(n, a, y, alpha.to<double>(),
+                                               value.to<double>(), op, stream);
+        case DType::Float16:
+            return launch_binary_value<tensorplay::Half>(
+                n, a, y, alpha.to<float>(), value.to<float>(), op, stream);
+        case DType::BFloat16:
+            return launch_binary_value<tensorplay::BFloat16>(
+                n, a, y, alpha.to<float>(), value.to<float>(), op, stream);
+        case DType::Int32:
+            return launch_binary_value<int>(n, a, y, alpha.to<int>(),
+                                            value.to<int>(), op, stream);
+        case DType::Int64:
+            return launch_binary_value<int64_t>(n, a, y, alpha.to<int64_t>(),
+                                                value.to<int64_t>(), op, stream);
+        default:
+            return false;
+    }
+}
+
 // --- Three-operand (addc) fast path ---
 //
 // The addc family reads three inputs and writes one output, so the two-operand
