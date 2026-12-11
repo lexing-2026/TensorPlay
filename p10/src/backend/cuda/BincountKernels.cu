@@ -203,9 +203,82 @@ __global__ void bincount_shared_kernel(int64_t n, const T* x, const B* wp,
     }
 }
 
+// A count histogram also spends its time on same-bin collisions: with few
+// bins a warp's lanes keep hitting one address and the shared-memory adds
+// serialize.  Each warp gets its own replica of the bins, and inside a warp the
+// lanes that hold the same bin are collapsed by a lane match, so one add per
+// distinct bin per step replaces up to a full warp of serialized ones.  The
+// replicas stay on chip; only the folded per-bin totals reach global memory.
+constexpr int64_t kWarpHistBudgetBytes = 16 * 1024;
+constexpr int kWarpAggregateMaxBins = 96;
+
+// Only the collision-dense regime takes the warp replicas; a wide bin space
+// already spreads its adds, and replicas there would cost more in clearing and
+// folding than they save.
+template <typename B>
+inline int bincount_warp_replicas(int64_t nbins) {
+    if (nbins <= 0 || nbins > kWarpAggregateMaxBins) return 0;
+    const int64_t budget =
+        kWarpHistBudgetBytes / (nbins * static_cast<int64_t>(sizeof(B)));
+    const int warps = kThreads / TP_WARP_SIZE;
+    if (budget < 1 || warps < 1) return 0;
+    return static_cast<int>(std::min<int64_t>(budget, warps));
+}
+
+template <typename T>
+__global__ void bincount_warp_hist_kernel(int64_t n, const T* __restrict__ x,
+                                          int64_t* __restrict__ bins, int nbins,
+                                          int replicas) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    int64_t* hist = reinterpret_cast<int64_t*>(smem_raw);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lanes = static_cast<int>(blockDim.x);
+    const int slot_total = nbins * replicas;
+    for (int b = tid; b < slot_total; b += lanes) hist[b] = int64_t(0);
+    __syncthreads();
+
+    const int warp = tid / TP_WARP_SIZE;
+    const int lane = tid % TP_WARP_SIZE;
+    int64_t* mine = hist + static_cast<int64_t>(warp % replicas) * nbins;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + tid; i < n;
+         i += stride) {
+        const int64_t v = static_cast<int64_t>(x[i]);
+        const unsigned active = __activemask();
+        const unsigned same = __match_any_sync(active, static_cast<unsigned>(v));
+        if (lane == __ffs(same) - 1) {
+            atomic_add_rel(mine + v, static_cast<int64_t>(__popc(same)));
+        }
+    }
+    __syncthreads();
+    // Fold the replicas and add each bin once.
+    for (int b = tid; b < nbins; b += lanes) {
+        int64_t total = int64_t(0);
+        for (int r = 0; r < replicas; ++r) {
+            total += hist[static_cast<int64_t>(r) * nbins + b];
+        }
+        if (total != int64_t(0)) atomic_add_rel(&bins[b], total);
+    }
+}
+
 inline int bincount_shared_blocks(int64_t n) {
     const int64_t blocks = (n + kThreads - 1) / kThreads;
     return static_cast<int>(std::min<int64_t>(std::max<int64_t>(blocks, 1), 512));
+}
+
+// The bin pass is atomic-bound rather than bandwidth-bound, and every extra
+// block pays to clear its on-chip histogram and to reach the global bins once
+// per bin.  Two blocks per SM already saturates the adds for a long input.
+inline int bincount_hist_blocks(int64_t n) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int sm_count = 0;
+    cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
+    const int64_t by_work = (n + kThreads * 8 - 1) / (kThreads * 8);
+    int64_t cap = static_cast<int64_t>(sm_count) * 2;
+    if (cap < 1) cap = 1;
+    const int64_t want = std::min<int64_t>(std::max<int64_t>(by_work, 1), cap);
+    return static_cast<int>(want);
 }
 
 template <typename B>
@@ -310,9 +383,19 @@ Tensor bincount_cuda(const Tensor& self, const std::optional<Tensor>& weights_op
         return rf;
     }
     Tensor result = Tensor::zeros({nbins}, DType::Int64, self.device());
-    if (bincount_shared_ok<int64_t>(nbins)) {
+    const int replicas = bincount_warp_replicas<int64_t>(nbins);
+    const int hist_blocks = bincount_hist_blocks(n);
+    if (replicas >= 1) {
+        bincount_warp_hist_kernel<int64_t>
+            <<<hist_blocks, kThreads,
+               static_cast<size_t>(replicas) * static_cast<size_t>(nbins) *
+                   sizeof(int64_t),
+               stream>>>(n, inp.data_ptr<int64_t>(),
+                         result.data_ptr<int64_t>(), static_cast<int>(nbins),
+                         replicas);
+    } else if (bincount_shared_ok<int64_t>(nbins)) {
         bincount_shared_kernel<int64_t, int64_t>
-            <<<bincount_shared_blocks(n), kThreads,
+            <<<hist_blocks, kThreads,
                static_cast<size_t>(nbins) * sizeof(int64_t), stream>>>(
                 n, inp.data_ptr<int64_t>(), nullptr, result.data_ptr<int64_t>(),
                 static_cast<int>(nbins));
