@@ -5313,6 +5313,9 @@
 - func: _nvfp4_gemv(Tensor self, Tensor packed, Tensor block_scales, Tensor global_scale) -> Tensor
   variants: function
 
+- func: _fp8_kv_attention(Tensor query, Tensor key, Tensor value, Tensor k_scale, Tensor v_scale, float scale=-1.0) -> Tensor
+  variants: function
+
 - func: dequantize.self(Tensor self) -> Tensor
   variants: function, method
   dispatch:
