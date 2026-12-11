@@ -261,6 +261,157 @@ Tensor pad_mode_backward(const Tensor& grad_output, const Tensor& self,
     return lowp ? gi.to(go.dtype()) : gi;
 }
 
+// Everything outside the outermost padded dimension is untouched by the pad, so
+// the destination is the source's inner block written once per run with a fixed
+// stride between runs.  Filling only the gaps and moving each run as one wide
+// span is the cheapest shape this call takes; the general walk below reads and
+// writes every element of the output through a per-dimension quotient chain.
+template <typename StoreT>
+__global__ void pad_zero_gaps_kernel(void* dst, int64_t runs, int64_t gap,
+                                     int64_t head, int64_t inner) {
+    const int64_t total = runs * gap;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    StoreT* base = static_cast<StoreT*>(dst);
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < total; k += step) {
+        const int64_t run = k / gap;
+        const int64_t rem = k - run * gap;
+        base[run * (inner + gap) + (rem < head ? rem : rem + inner)] = StoreT(0);
+    }
+}
+
+bool constant_pad_zero_slab(const Tensor& self, const std::vector<int64_t>& pad,
+                            Tensor& output) {
+    if (output.numel() == 0) return true;
+    if (!self.is_contiguous() || !output.is_contiguous()) return false;
+    // A quantized element's padding byte is the zero point, not the all-zero
+    // pattern that a plain store leaves behind.
+    if (isQuantizedType(self.dtype())) return false;
+    for (int64_t p : pad) {
+        if (p < 0) return false;
+    }
+    const int64_t rank = self.dim();
+    if (rank == 0 || static_cast<int64_t>(pad.size()) > 2 * rank) return false;
+
+    // Sizes of the padded output, and the outermost dimension the pad moves: a
+    // run starts at each step of every dimension outside it, which is what makes
+    // the interior one uniform stride in the flattened layout.  A second padded
+    // dimension inside that run would put a gap in the middle of the interior,
+    // so such a pad stays with the general walk.
+    std::vector<int64_t> out_size(rank, 0);
+    std::vector<int64_t> lead_pad(rank, 0);
+    int64_t dst_numel = 1;
+    int64_t outermost_padded = rank;
+    bool nested_pad = false;
+    for (int64_t d = rank - 1; d >= 0; --d) {
+        const int64_t pair = 2 * (rank - 1 - d);
+        const int64_t before = pair < static_cast<int64_t>(pad.size()) ? pad[pair] : 0;
+        const int64_t after =
+            pair + 1 < static_cast<int64_t>(pad.size()) ? pad[pair + 1] : 0;
+        lead_pad[d] = before;
+        out_size[d] = self.size(d) + before + after;
+        dst_numel *= out_size[d];
+        if (before != 0 || after != 0) {
+            if (outermost_padded < rank) nested_pad = true;
+            outermost_padded = d;
+        }
+    }
+    if (outermost_padded >= rank || nested_pad) return false;
+    if (output.numel() != dst_numel) return false;
+
+    int64_t inner = 1;    // source elements in one run
+    int64_t dst_run = 1;  // output elements from one run's start to the next
+    int64_t offset = 0;   // output elements before a run's interior
+    for (int64_t d = rank - 1; d >= outermost_padded; --d) {
+        offset += lead_pad[d] * dst_run;
+        inner *= self.size(d);
+        dst_run *= out_size[d];
+    }
+    if (inner <= 0) return false;
+    const int64_t runs = self.numel() / inner;
+    if (runs <= 0 || runs * dst_run != output.numel()) return false;
+
+    const int64_t es = static_cast<int64_t>(self.itemsize());
+    const int64_t gap = dst_run - inner;
+    char* dst = static_cast<char*>(output.data_ptr());
+    auto stream = getCurrentCUDAStream().stream();
+    if (runs == 1) {
+        // A single run: the border before the interior and the border after it
+        // are the whole fill, so each becomes one memset and the interior one
+        // memcpy.  Every byte of the output is touched exactly once.
+        const size_t head = static_cast<size_t>(offset * es);
+        const size_t body = static_cast<size_t>(inner * es);
+        const size_t tail = static_cast<size_t>((dst_run - offset - inner) * es);
+        if (head > 0) {
+            cudaError_t err = cudaMemsetAsync(dst, 0, head, stream);
+            if (err != cudaSuccess)
+                TP_THROW(RuntimeError, std::string("pad CUDA border: ") + cudaGetErrorString(err));
+        }
+        if (body > 0) {
+            cudaError_t err = cudaMemcpyAsync(dst + head, self.data_ptr(), body,
+                                              cudaMemcpyDeviceToDevice, stream);
+            if (err != cudaSuccess)
+                TP_THROW(RuntimeError,
+                         std::string("pad CUDA interior: ") + cudaGetErrorString(err));
+        }
+        if (tail > 0) {
+            cudaError_t err = cudaMemsetAsync(dst + head + body, 0, tail, stream);
+            if (err != cudaSuccess)
+                TP_THROW(RuntimeError, std::string("pad CUDA tail: ") + cudaGetErrorString(err));
+        }
+        return true;
+    }
+
+    // More than one run only pays off when every run start keeps the sixteen-byte
+    // grid: the interior copy then leaves in wide moves, and the run-to-run
+    // stride is what the copy kernel addresses.
+    {
+        const auto src_addr = reinterpret_cast<uintptr_t>(self.data_ptr());
+        const auto dst_addr = reinterpret_cast<uintptr_t>(output.data_ptr()) +
+                              static_cast<uintptr_t>(offset * es);
+        if ((inner * es) % 16 != 0 || (dst_run * es) % 16 != 0 ||
+            (offset * es) % 16 != 0 || ((src_addr | dst_addr) & 15u) != 0) {
+            return false;
+        }
+    }
+
+    if (gap > 0) {
+        const int64_t total = runs * gap;
+        const int64_t chunks = (total + 255) / 256;
+        const unsigned grid = static_cast<unsigned>(std::min<int64_t>(chunks, 65535));
+        switch (es) {
+            case 1:
+                pad_zero_gaps_kernel<uint8_t><<<grid, 256, 0, stream>>>(
+                    dst, runs, gap, offset, inner);
+                break;
+            case 2:
+                pad_zero_gaps_kernel<uint16_t><<<grid, 256, 0, stream>>>(
+                    dst, runs, gap, offset, inner);
+                break;
+            case 4:
+                pad_zero_gaps_kernel<uint32_t><<<grid, 256, 0, stream>>>(
+                    dst, runs, gap, offset, inner);
+                break;
+            case 8:
+                pad_zero_gaps_kernel<uint64_t><<<grid, 256, 0, stream>>>(
+                    dst, runs, gap, offset, inner);
+                break;
+            default:
+                return false;
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+            TP_THROW(RuntimeError, std::string("pad CUDA border: ") + cudaGetErrorString(err));
+    }
+
+    // The interior is the same strided span on both sides, so the run copy
+    // picks its own width; a single run is a plain contiguous move.
+    Tensor src_view = self.as_strided({runs, inner}, {inner, 1}, 0);
+    Tensor dst_view = output.as_strided({runs, inner}, {dst_run, 1}, offset);
+    dst_view.copy_(src_view);
+    return true;
+}
+
 // Launch the one-pass zero fill over the whole output.  Returns false when the
 // width has no instantiation or the plan disagrees with the caller's shape, so
 // the caller keeps the general fill-and-copy body.
@@ -429,7 +580,20 @@ static Tensor constant_pad_nd_cuda(const Tensor& self, const std::vector<int64_t
     const bool zero_fill = fill_value == 0.0 && !std::signbit(fill_value);
     const bool plain_pads = l_pad <= 4 && l_inp <= 8 &&
         std::all_of(pad.begin(), pad.end(), [](int64_t p) { return p >= 0; });
-    if (zero_fill && plain_pads && constant_pad_zero_forward(self, pad, output)) {
+    // The whole-output walk below only pays off when the pad sits on the
+    // innermost dimension alone: it then reads each source row once and writes
+    // the padded row once.  With a pad further out the fill and the interior
+    // copy are two wide moves and together write less than that walk does.
+    bool innermost_pad_only = true;
+    for (size_t i = 2; i < pad.size(); ++i) {
+        if (pad[i] != 0) {
+            innermost_pad_only = false;
+            break;
+        }
+    }
+    if (zero_fill && plain_pads &&
+        (constant_pad_zero_slab(self, pad, output) ||
+         (innermost_pad_only && constant_pad_zero_forward(self, pad, output)))) {
         return output;
     }
 
