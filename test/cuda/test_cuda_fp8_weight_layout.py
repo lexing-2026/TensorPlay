@@ -26,6 +26,27 @@ def _to_tp(array, dtype):
     return tp.tensor(np.ascontiguousarray(array), dtype=dtype).cuda()
 
 
+def _reference_mm(wide_input, wide_weight, narrow_input, weight):
+    """The same product over the rounded operands, on any card.
+
+    The reference framework's fp8 matrix pipe is only reachable on devices
+    with compute capability 8.9 or newer.  Where it is, use it; elsewhere
+    multiply the rounded operands in bf16 — an fp8 value needs only three
+    mantissa bits, so bf16 holds it exactly and the accumulation is the same
+    reference math the fp8 kernel answers.
+    """
+    if torch.cuda.get_device_capability() >= (8, 9):
+        return torch._scaled_mm(
+            torch.from_numpy(wide_input).cuda().to(torch.float8_e4m3fn),
+            torch.from_numpy(wide_weight).cuda().to(torch.float8_e4m3fn).t(),
+            scale_a=torch.tensor(1.0, device="cuda"),
+            scale_b=torch.tensor(1.0, device="cuda"),
+            out_dtype=torch.bfloat16)
+    a = torch.from_numpy(narrow_input.float().cpu().numpy()).cuda().to(torch.bfloat16)
+    b = torch.from_numpy(weight.float().cpu().numpy()).cuda().to(torch.bfloat16)
+    return torch.matmul(a, b.t())
+
+
 @pytest.mark.parametrize("reduction,out_features", SHAPES)
 @pytest.mark.parametrize("rows", ROWS)
 def test_the_two_weight_layouts_agree(reduction, out_features, rows):
@@ -47,12 +68,7 @@ def test_the_two_weight_layouts_agree(reduction, out_features, rows):
                                      out_dtype=tp.bfloat16)
     second = tp.functional._scaled_mm(narrow_input, reduction_major, one, one,
                                       out_dtype=tp.bfloat16)
-    reference = torch._scaled_mm(
-        torch.from_numpy(wide_input).cuda().to(torch.float8_e4m3fn),
-        torch.from_numpy(wide_weight).cuda().to(torch.float8_e4m3fn).t(),
-        scale_a=torch.tensor(1.0, device="cuda"),
-        scale_b=torch.tensor(1.0, device="cuda"),
-        out_dtype=torch.bfloat16)
+    reference = _reference_mm(wide_input, wide_weight, narrow_input, output_major)
 
     first_np = torch.from_numpy(first.float().cpu().numpy())
     second_np = torch.from_numpy(second.float().cpu().numpy())
