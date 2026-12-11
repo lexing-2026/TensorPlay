@@ -309,6 +309,16 @@ def _rand(shape, seed):
 
 
 class TestConvolutionCuda:
+    @pytest.fixture(autouse=True)
+    def _full_precision(self):
+        # These cases compare a float32 CUDA kernel with a float32 CPU kernel.
+        # A tensor-core engine allowed to use TF32 lands about 1e-3 away from
+        # the full-precision result, which is a precision setting rather than
+        # a difference between the two implementations.  Compare the same
+        # arithmetic on both sides.
+        with tp.backends.cudnn.flags(allow_tf32=False):
+            yield
+
     @pytest.mark.parametrize("case", DIRECT, ids=[c[0] for c in DIRECT])
     def test_forward_direct(self, case):
         name, xs, ws, stride, padding, dilation, output_padding, groups = case
