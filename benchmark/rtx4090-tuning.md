@@ -49,6 +49,7 @@ bytes moved, not arithmetic.
 | `b59889c6` | the sampler's prefix sum is scanned across the block instead of by thread zero |
 | `cef7ed1c` | an unmasked draw spreads one row over many blocks through per-chunk statistics |
 | `3d4ae3da` | the top-k and top-p boundaries come from replayed byte histograms instead of rescanning the row |
+| `e71ca15c` | a short scan runs in one block with a warp-shuffle tree instead of a cast-scan-cast chain |
 | `30ab3f72` | the normalization backward reads the statistics the forward derived; its per-channel accumulate prefetches a group of elements |
 
 ## bf16, operator level
@@ -686,3 +687,29 @@ issue-starved no matter how the tiles are cut. Splitting the key tile between tw
 warp groups inside one block keeps the same footprint and doubles the warps that
 can reach the cores, which is the next move here; nothing about the element type
 or the grouping has to change.
+
+## Short scans
+
+`cumsum`, `cumprod`, `cummax` and `logcumsumexp` share one entry point, and a
+row short enough to finish inside a single launch had been going through the
+tree route: cast to float, scan, cast back. Three launches to move 32 KB.
+
+One block now scans rows up to sixteen thousand elements, with thread totals
+folded by warp shuffle and the sixteen warp totals folded by the first warp --
+two barriers per tile, and whole tiles keep their running prefixes in registers
+so only the partial tile takes the predicated path. bf16 on the 4090:
+
+| case | tp | reference | ratio |
+|---|---|---|---|
+| 1x4096 | 6.0 us | 11.2 us | 1.86x |
+| 1x8192 | 6.2 | 11.1 | 1.80x |
+| 1x16000 | 7.5 | 11.1 | 1.48x |
+| 64x4096 | 9.4 | 17.7 | 1.89x |
+| 1x32000 | 16.6 | 11.1 | 0.67x |
+| 1x128256 | 23.6 | 15.5 | 0.66x |
+
+Wider rows still lose, and for a stated reason: one multiprocessor drains a row
+at a fixed instruction rate, so the three-launch wide route is cheaper past
+sixteen thousand elements. The two things that would move that limit are a
+single-launch scan with a decoupled lookback, and sixteen-byte loads in the
+block pass. Until one of them lands, vocabulary-sized scans stay behind.
