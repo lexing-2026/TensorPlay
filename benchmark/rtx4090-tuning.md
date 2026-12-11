@@ -67,7 +67,10 @@ bytes moved, not arithmetic.
 | `b7c79b81` | a channel upscale writes each destination row as whole packets of an interleaved run |
 | `2e461c4c` | a repeated broadcast fills whole packets, and the block repeat is reachable from an expanded view |
 | `021020c6` | a two-dimension pad fills whole packets, pricing the row map once per row |
-| `-` | a block orders a run of up to 8192 elements by writing values and positions straight from the registers |
+| `6399966e` | a block orders a run of up to 8192 elements by writing values and positions straight from the registers |
+| `2aa666ef` | a join takes inputs whose outer axes carry a stride, not only packed ones |
+| `33a6948f` | a copy of whole runs puts the two outer axes on the grid, so a permuted pair of leading axes moves at the bus ceiling |
+| `6923fd35` | a flip mirrors rows and runs instead of walking every axis per element |
 
 ## bf16, operator level
 
@@ -275,6 +278,44 @@ reaches it.
 Correctness: 1701 broadcast, copy and repeat combinations, 462 pad combinations
 (three modes, six widths, seven pad lists, ranks one to four, non-contiguous
 sources) and 56 upscale combinations compare equal to the reference.
+
+## Runs at an outer coordinate
+
+A copy whose trailing axes are packed on both sides is a list of runs, one per
+outer position, and the run start is uniform along each outer axis. The one-stride
+case — a slice out of a wider buffer, a middle-axis pad — was already served by a
+sixteen-byte run copy. Everything that *permutes* the outer axes went to the
+elementwise walker instead, which addresses two bytes per step: a batch/sequence
+swap, a join along a middle axis, and the flip of an axis that is not the
+innermost.
+
+The layout is now read as a run length plus at most two outer axes, and those two
+axes ride on the grid, so a run start costs two multiplies and no division. The
+first version instead resolved the run with a rank walk inside the kernel, and the
+integer division made the launch latency-bound: 186 GB/s, four times slower than
+the one-stride copy it replaced. Putting the axes in the grid restores 810 GB/s,
+and a block then walks one run in sixteen-byte lanes.
+
+A join takes the same route, and no longer needs packed inputs: the step to the
+next run is read from the layout, so the two column halves a `split`-then-`cat`
+pair produces stop paying for the per-element batched walker. A flip names which
+axes are mirrored, so one axis that is not the innermost is a run mirror (only the
+source run index changes), reversing every axis is the reversal of the row-major
+sequence — one mirror row — and naming no axis is the contiguous input.
+
+| case (3090, bf16, 8192×4096 unless noted) | before | after | reference | before / after |
+|---|---|---|---|---|
+| two column halves joined | 333 µs | 162 µs | 213 µs | 0.67× / 1.31× |
+| outermost axis swap, 1024×8×4096 | 277 µs | 162 µs | 172 µs | 0.62× / 1.06× |
+| flip axis 0 | 192 µs | 162 µs | 169 µs | 0.88× / 1.04× |
+| flip both axes | 226 µs | 165 µs | 167 µs | 0.74× / 1.01× |
+| flip no axis | 227 µs | 161 µs | 161 µs | 0.71× / 1.00× |
+
+Correctness: 72 join combinations over four widths and
+ranks one to four (packed, strided, interleaved and uneven inputs), 644 flip
+combinations (every axis list over eight shapes and seven widths, including
+lengths that miss the sixteen-byte lane) and 462 pad combinations compare equal to
+the reference.
 
 ## Nearest upsampling
 
