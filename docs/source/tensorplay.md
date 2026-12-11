@@ -1299,13 +1299,11 @@
     to_sparse_bsr
     to_sparse_csc
     to_sparse_csr
-    tp_cosine_embedding_loss
-    tp_hinge_embedding_loss
-    tp_kl_div
-    tp_l1_loss
-    tp_margin_ranking_loss
-    tp_poisson_nll_loss
-    tp_soft_margin_loss
+    cosine_embedding_loss
+    hinge_embedding_loss
+    kl_div
+    margin_ranking_loss
+    poisson_nll_loss
     transpose_
     tril_
     triu_
