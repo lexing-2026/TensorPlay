@@ -713,3 +713,29 @@ at a fixed instruction rate, so the three-launch wide route is cheaper past
 sixteen thousand elements. The two things that would move that limit are a
 single-launch scan with a decoupled lookback, and sixteen-byte loads in the
 block pass. Until one of them lands, vocabulary-sized scans stay behind.
+
+### The narrow walk is at the floor of its own pattern
+
+The weight walk reads a short run out of each of the four thousand weight rows,
+with the row stride in between, so it never reaches the sequential roof. A
+standalone kernel that only sums those bytes, cold, reads 86 MB in 134.1 us --
+672 GB/s -- and takes the same time whether a block covers 128 bytes of each row
+or 4096:
+
+| bytes per row | us | GB/s |
+|---|---|---|
+| 1024 (cols4) | 134.1 | 672 |
+| 2048 (cols8) | 135.2 | 667 |
+| 4096 (cols16) | 138.2 | 652 |
+
+Adding the decode, the multiply and the shared-memory combine to that gather
+costs four microseconds: 134.1 to 138.2. The arithmetic is free at this width;
+the pattern is the bill. The real call reads 141.3 us for the same 86 MB, which
+is 610 GB/s once three launches and a partial buffer are inside the number.
+
+The eight-columns-per-lane variant therefore buys almost nothing: it fits the
+register budget at four rows or fewer, moves the two-row walk from 164.9 to
+150.5 us and leaves the one-row walk where it was, at 141 to 142 us. It was not
+kept. What follows is that this stage can only get faster by moving fewer weight
+bytes -- which is what the four-bit packing already does -- not by tiling the
+read differently.
