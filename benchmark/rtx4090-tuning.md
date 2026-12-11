@@ -832,3 +832,60 @@ register budget at four rows or fewer, moves the two-row walk from 164.9 to
 kept. What follows is that this stage can only get faster by moving fewer weight
 bytes -- which is what the four-bit packing already does -- not by tiling the
 read differently.
+
+### Wide rows: packets first, then a lookback
+
+The one-block walk above stops paying at sixteen thousand elements because a
+single multiprocessor drains a row at a fixed instruction rate. Two changes
+remove that ceiling without adding a launch.
+
+The first is a packed walk: a thread moves a whole sixteen-byte packet per pass
+instead of one element, so a pass costs one load and one store for sixteen
+bytes rather than eight of each. Prefixes stay in registers, and each tile
+folds its total into a block-wide carry, so the accumulation order is still the
+element order.
+
+The second covers the rows the packed walk cannot reach. A row past the packed
+ceiling is cut into one tile per block; each block folds its tile, publishes
+the tile total, and then walks backwards over the predecessors that have
+published, stopping at the first inclusive prefix. The whole row costs one
+launch and one pass over its own bytes, where the three-launch route spends two
+widening copies on a half precision source. Each published word carries a
+stamp, so a leftover from an earlier launch is never read as this one's.
+
+The packed ceiling is per type. A type the three-launch route widens packs up
+to sixteen thousand elements, a type it scans directly only up to eight
+thousand, where its single launch is already at the floor; above that the flat
+route is left to it. Measured on the 3090, bf16 rows, long loop per call:
+
+| case | tp | reference | ratio |
+|---|---|---|---|
+| 1x4096 | 3.1 us | 5.8 us | 1.87x |
+| 1x8192 | 3.1 | 5.8 | 1.86x |
+| 1x16000 | 3.9 | 6.0 | 1.55x |
+| 1x32000 | 4.8 | 5.9 | 1.22x |
+| 1x65536 | 5.8 | 6.1 | 1.04x |
+| 1x128256 | 6.7 | 6.6 | 0.98x |
+
+and fp32, where the flat route is one launch already:
+
+| case | tp | reference | ratio |
+|---|---|---|---|
+| 1x4096 | 3.0 us | 4.3 us | 1.42x |
+| 1x8192 | 3.9 | 4.4 | 1.15x |
+| 1x16000 | 4.3 | 4.3 | 1.00x |
+| 1x32000 | 4.5 | 4.5 | 1.01x |
+| 1x65536 | 4.9 | 5.0 | 1.00x |
+| 1x128256 | 5.6 | 5.6 | 1.00x |
+
+Before the lookback the same bf16 rows read 0.94x at 32000, 0.63x at 65536 and
+0.69x at 128256: one block could not keep up, and the three launches with two
+casts could not be avoided. The lookback moves those rows to 1.22x, 1.04x and
+0.98x. What is left at vocabulary length is the launch itself, not the walk:
+the row is 256 KB in and 256 KB out, a quarter of a microsecond of traffic
+behind a five to six microsecond call, so both sides sit on the same floor.
+
+The microbenchmark behind the ceiling is worth keeping in mind: a single block
+scanning in place measures 25 to 31 GB/s of traffic, while a cold copy of the
+same bytes runs at 900. One processor is the whole constraint, which is why the
+answer to a wide row is more blocks and not wider loads.
