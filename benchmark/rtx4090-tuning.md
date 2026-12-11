@@ -260,10 +260,10 @@ packet sequence directly.
 | reflect pad, 16×128×56×56 | ≈120 µs | 52 µs | 78 µs | 0.66× / 1.52× |
 | replicate pad, 16×128×56×56 | ≈120 µs | 52 µs | 62 µs | 0.51× / 1.20× |
 
-Float32 rows were already at the copy roof and land at parity: the upscale is
-1.00×, the inner repeat 1.01×, the two-dimension pad 0.93× on reflection and
-0.80× on replication, where the reference assembles the whole row in registers
-before it stores.
+Float32 rows were already at the copy roof and stay there: the upscale is 1.00×,
+the inner repeat 1.01×, the two-dimension pad 0.93× on reflection and 0.80× on
+replication, where the reference assembles the whole row in registers before it
+stores.
 
 The leading broadcast is the same block written over and over, and the block
 repeat kernel already existed — it was only unreachable, because the copy asked
