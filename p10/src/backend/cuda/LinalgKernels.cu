@@ -231,6 +231,11 @@ struct CusolverTraits<float> {
                                   int lda, float* work, int lwork, int* info) {
         return cusolverDnSpotrf(h, fill_mode(uplo), n, a, lda, work, lwork, info);
     }
+    static cusolverStatus_t potrf_batched(cusolverDnHandle_t h, char uplo, int n,
+                                          float** a, int lda, int* info,
+                                          int batch) {
+        return cusolverDnSpotrfBatched(h, fill_mode(uplo), n, a, lda, info, batch);
+    }
     static cusolverStatus_t potrs(cusolverDnHandle_t h, cublasFillMode_t uplo,
                                   int n, int nrhs, const float* a, int lda,
                                   float* b, int ldb, int* info) {
@@ -329,6 +334,11 @@ struct CusolverTraits<double> {
     static cusolverStatus_t potrf(cusolverDnHandle_t h, char uplo, int n, double* a,
                                   int lda, double* work, int lwork, int* info) {
         return cusolverDnDpotrf(h, fill_mode(uplo), n, a, lda, work, lwork, info);
+    }
+    static cusolverStatus_t potrf_batched(cusolverDnHandle_t h, char uplo, int n,
+                                          double** a, int lda, int* info,
+                                          int batch) {
+        return cusolverDnDpotrfBatched(h, fill_mode(uplo), n, a, lda, info, batch);
     }
     static cusolverStatus_t potrs(cusolverDnHandle_t h, cublasFillMode_t uplo,
                                   int n, int nrhs, const double* a, int lda,
@@ -912,6 +922,15 @@ __global__ void zero_potrf_opposite_triangle_kernel(
     }
 }
 
+// The batched factorisation takes an array of matrix addresses; the array is
+// filled on the device so no pointer list has to round-trip through the host.
+template <typename scalar_t>
+__global__ void potrf_pointer_array_kernel(scalar_t** dst, scalar_t* base,
+                                           int64_t stride, int64_t batch) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < batch) dst[i] = base + i * stride;
+}
+
 template <typename scalar_t>
 void apply_potrf(const Tensor& L, const Tensor& info, char uplo) {
     using Tr = CusolverTraits<scalar_t>;
@@ -922,15 +941,28 @@ void apply_potrf(const Tensor& L, const Tensor& info, char uplo) {
     const int n = static_cast<int>(L.size(-1));
     const int lda = std::max(1, n);
     const auto handle = CUDAContext::getCusolverDnHandle();
-    int lwork = 0;
-    CUSOLVER_CHECK(Tr::potrf_bufferSize(handle, uplo, n, a, lda, &lwork));
-    Tensor work = Tensor::empty({std::max(lwork, 1)}, L.dtype(), L.device());
-    scalar_t* work_ptr =
-        Tr::is_float ? reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<float>()))
-                     : reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<double>()));
-    for (int64_t i = 0; i < batch; ++i) {
-        CUSOLVER_CHECK(Tr::potrf(handle, uplo, n, &a[i * ms], lda, work_ptr,
-                                 lwork, &info_data[i]));
+    // One call over the whole batch lets the library overlap the factorisations;
+    // a single matrix has nothing to overlap and takes the plain entry point.
+    if (batch > 1 && batch <= INT_MAX) {
+        Tensor ptrs = Tensor::empty({batch}, DType::Int64, L.device());
+        potrf_pointer_array_kernel<scalar_t>
+            <<<static_cast<unsigned>((batch + 255) / 256), 256, 0,
+               getCurrentCUDAStream().stream()>>>(
+                reinterpret_cast<scalar_t**>(ptrs.data_ptr()), a, ms, batch);
+        CUSOLVER_CHECK(Tr::potrf_batched(
+            handle, uplo, n, reinterpret_cast<scalar_t**>(ptrs.data_ptr()), lda,
+            info_data, static_cast<int>(batch)));
+    } else {
+        int lwork = 0;
+        CUSOLVER_CHECK(Tr::potrf_bufferSize(handle, uplo, n, a, lda, &lwork));
+        Tensor work = Tensor::empty({std::max(lwork, 1)}, L.dtype(), L.device());
+        scalar_t* work_ptr =
+            Tr::is_float ? reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<float>()))
+                         : reinterpret_cast<scalar_t*>(static_cast<void*>(work.data_ptr<double>()));
+        for (int64_t i = 0; i < batch; ++i) {
+            CUSOLVER_CHECK(Tr::potrf(handle, uplo, n, &a[i * ms], lda, work_ptr,
+                                     lwork, &info_data[i]));
+        }
     }
     const int64_t total = batch * ms;
     if (total > 0) {
