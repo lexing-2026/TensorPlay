@@ -205,6 +205,17 @@ Tensor resize_last_dim(const Tensor& contig, int64_t want) {
 
 namespace {
 
+// A line is spread over the y grid so that a long transform keeps the whole
+// card busy; with only one block per line a lone long line would run on a
+// single block.  The column loop strides by the full tile width, so a line
+// longer than the launched tiles is still covered.
+inline dim3 line_grid(int64_t lines, int64_t cols) {
+    const int64_t tiles = (cols + kThreads - 1) / kThreads;
+    return dim3(static_cast<unsigned>(lines),
+                static_cast<unsigned>(
+                    std::min<int64_t>(65535, std::max<int64_t>(1, tiles))));
+}
+
 template <typename T>
 __global__ void gather_pad_r2r_kernel(int64_t lines, int64_t n_src, int64_t n_dst,
                                       const T* __restrict__ src, T* __restrict__ dst) {
@@ -212,7 +223,9 @@ __global__ void gather_pad_r2r_kernel(int64_t lines, int64_t n_src, int64_t n_ds
     if (line >= lines) return;
     const T* s = src + line * n_src;
     T* d = dst + line * n_dst;
-    for (int64_t i = threadIdx.x; i < n_dst; i += blockDim.x) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.y;
+    for (int64_t i = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+         i < n_dst; i += step) {
         d[i] = (i < n_src) ? s[i] : T(0);
     }
 }
@@ -224,7 +237,9 @@ __global__ void gather_pad_c2c_kernel(int64_t lines, int64_t n_src, int64_t n_ds
     if (line >= lines) return;
     const C* s = src + line * n_src;
     C* d = dst + line * n_dst;
-    for (int64_t i = threadIdx.x; i < n_dst; i += blockDim.x) {
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.y;
+    for (int64_t i = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+         i < n_dst; i += step) {
         d[i] = (i < n_src) ? s[i] : C();
     }
 }
@@ -346,12 +361,12 @@ Tensor core_c2c_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode, bool fo
         const C* src = static_cast<const C*>(x.data_ptr());
         C* dst = static_cast<C*>(packed.data_ptr());
         if constexpr (IsDouble) {
-            gather_pad_c2c_kernel<cufftDoubleComplex><<<li.lines, kThreads, 0, stream>>>(
+            gather_pad_c2c_kernel<cufftDoubleComplex><<<line_grid(li.lines, n_eff), kThreads, 0, stream>>>(
                 li.lines, li.len, n_eff,
                 reinterpret_cast<const cufftDoubleComplex*>(src),
                 reinterpret_cast<cufftDoubleComplex*>(dst));
         } else {
-            gather_pad_c2c_kernel<cufftComplex><<<li.lines, kThreads, 0, stream>>>(
+            gather_pad_c2c_kernel<cufftComplex><<<line_grid(li.lines, n_eff), kThreads, 0, stream>>>(
                 li.lines, li.len, n_eff,
                 reinterpret_cast<const cufftComplex*>(src),
                 reinterpret_cast<cufftComplex*>(dst));
@@ -418,10 +433,10 @@ Tensor core_r2c_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode) {
         const R* src = static_cast<const R*>(x.data_ptr());
         R* dst = static_cast<R*>(packed.data_ptr());
         if constexpr (IsDouble) {
-            gather_pad_r2r_kernel<double><<<li.lines, kThreads, 0, stream>>>(
+            gather_pad_r2r_kernel<double><<<line_grid(li.lines, n_eff), kThreads, 0, stream>>>(
                 li.lines, li.len, n_eff, src, dst);
         } else {
-            gather_pad_r2r_kernel<float><<<li.lines, kThreads, 0, stream>>>(
+            gather_pad_r2r_kernel<float><<<line_grid(li.lines, n_eff), kThreads, 0, stream>>>(
                 li.lines, li.len, n_eff, src, dst);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -466,8 +481,10 @@ __global__ void copy_strided_c2c_kernel(int64_t lines, int64_t cols, int64_t src
     if (line >= lines) return;
     const C* s = src + line * src_stride;
     C* d = dst + line * cols;
+    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.y;
     // Bins past the input's end are zero, as if the input had been zero-padded.
-    for (int64_t i = threadIdx.x; i < cols; i += blockDim.x) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+         i < cols; i += step) {
         if (i < src_stride) {
             d[i] = s[i];
         } else {
@@ -489,12 +506,12 @@ Tensor core_c2r_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode) {
     Tensor cols({li.lines, bins_needed}, x.dtype(), x.device());
     {
         if constexpr (IsDouble) {
-            copy_strided_c2c_kernel<cufftDoubleComplex><<<li.lines, kThreads, 0, stream>>>(
+            copy_strided_c2c_kernel<cufftDoubleComplex><<<line_grid(li.lines, bins_needed), kThreads, 0, stream>>>(
                 li.lines, bins_needed, bins_in,
                 reinterpret_cast<const cufftDoubleComplex*>(x.data_ptr()),
                 reinterpret_cast<cufftDoubleComplex*>(cols.data_ptr()));
         } else {
-            copy_strided_c2c_kernel<cufftComplex><<<li.lines, kThreads, 0, stream>>>(
+            copy_strided_c2c_kernel<cufftComplex><<<line_grid(li.lines, bins_needed), kThreads, 0, stream>>>(
                 li.lines, bins_needed, bins_in,
                 reinterpret_cast<const cufftComplex*>(x.data_ptr()),
                 reinterpret_cast<cufftComplex*>(cols.data_ptr()));
