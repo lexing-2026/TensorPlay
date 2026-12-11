@@ -124,6 +124,9 @@ def test_pool_stats_and_reset_accumulated_memory_stats():
 
 def test_cross_stream_event_pool_stress():
     _reset_allocator()
+    # Other suites may still hold live tensors; only the allocations this
+    # test makes have to come back to their starting point.
+    allocated_before = tp.cuda.memory_allocated(0)
     s1 = tp.cuda.Stream(device=0)
     s2 = tp.cuda.Stream(device=0)
     for _ in range(100):
@@ -136,14 +139,15 @@ def test_cross_stream_event_pool_stress():
         del y
     tp.cuda.synchronize(0)
     tp.cuda.empty_cache()
-    assert tp.cuda.memory_allocated(0) == 0
+    assert tp.cuda.memory_allocated(0) == allocated_before
 
 
 def test_expandable_segments_grow_and_unmap_partially_live_segment():
     _reset_allocator()
     try:
         cuda_mem._set_allocator_settings("expandable_segments:True")
-
+        allocated_before = tp.cuda.memory_allocated(0)
+        reserved_before = tp.cuda.memory_reserved(0)
         # Anchor a 2 MiB live tensor and expand the same segment with a 40 MiB tensor.
         anchor = tp.full((512 * 1024,), 3.0, dtype=tp.float32, device="cuda:0")
         big = tp.full((10 * 1024 * 1024,), 2.0, dtype=tp.float32, device="cuda:0")
@@ -178,8 +182,8 @@ def test_expandable_segments_grow_and_unmap_partially_live_segment():
         del regrown
         del anchor
         tp.cuda.empty_cache()
-        assert tp.cuda.memory_allocated(0) == 0
-        assert tp.cuda.memory_reserved(0) == 0
+        assert tp.cuda.memory_allocated(0) == allocated_before
+        assert tp.cuda.memory_reserved(0) == reserved_before
     finally:
         _reset_allocator()
 

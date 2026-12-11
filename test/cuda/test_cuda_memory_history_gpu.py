@@ -45,16 +45,22 @@ def test_record_history_attaches_frames():
             for entry in trace
         ]
         assert "alloc" in actions
-        assert "segment_alloc" in actions
+        # A segment_alloc event only appears when no cached slice fits the
+        # request: earlier suites may leave reusable segments behind, so a
+        # single small allocation cannot guarantee one here.  New segments and
+        # their map/unmap events are covered by the expandable-segment tests.
 
-        # At least one live slice carries the call site that allocated it.
+        # At least this test's live slice carries the call site that
+        # allocated it.  Other suites may leave live slices behind, and
+        # slices allocated before history recording has no frames to find.
         live = [
             block
             for segment in snapshot["segments"]
             for block in segment["blocks"]
-            if block["state"] == "active_allocated" and block["frames"]
+            if block["state"] == "active_allocated" and block["address"] == ptr
         ]
-        assert live, "no live block carried stack frames"
+        assert live, "no live block for this test's allocation"
+        assert live[0]["frames"], "live block lost its call site"
         assert live[0]["frames"][0]["filename"]
 
         traceback = cuda_memory._allocation_traceback(ptr)
@@ -94,14 +100,16 @@ def test_state_mode_keeps_context_without_events():
     )
     try:
         x = tp.randn((32, 32), device=device)
+        ptr = int(x.untyped_storage().data_ptr())
         snapshot = cuda_memory._snapshot()
 
-        # Live slices keep the call site that allocated them.
+        # This test's live slice keeps the call site that allocated it;
+        # slices left behind by earlier suites are not part of the contract.
         live = [
             block
             for segment in snapshot["segments"]
             for block in segment["blocks"]
-            if block["state"] == "active_allocated"
+            if block["state"] == "active_allocated" and block["address"] == ptr
         ]
         assert live and all(block["frames"] for block in live)
 
