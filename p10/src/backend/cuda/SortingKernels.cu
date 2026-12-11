@@ -423,6 +423,11 @@ void launch_sort_block_radix(
 #undef TP_SORT_BLOCK_CASE
 }
 
+}  // namespace
+
+// A run wide enough to hold every slot a caller asked for is simply ordered;
+// the top-k entry point routes that case here instead of selecting and then
+// ordering the selection.
 void sort_block_radix_entry(const Tensor& self_c, Tensor& values, Tensor& indices,
                             int64_t slices, int64_t d_size, int64_t inner,
                             bool descending) {
@@ -437,6 +442,8 @@ void sort_block_radix_entry(const Tensor& self_c, Tensor& values, Tensor& indice
         default: TP_THROW(TypeError, "sort: unsupported dtype");
     }
 }
+
+namespace {
 
 template <typename T>
 __global__ void sort_radix_pack_kernel(int64_t n, int64_t d_size, int64_t inner,

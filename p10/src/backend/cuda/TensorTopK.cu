@@ -30,6 +30,13 @@
 namespace tensorplay {
 namespace cuda {
 
+// Orders one run per block, writing the position beside each value.  Shared
+// with the sorting entry point; declared here because a full-width top-k is
+// exactly that call.
+void sort_block_radix_entry(const Tensor& self_c, Tensor& values,
+                            Tensor& indices, int64_t slices, int64_t d_size,
+                            int64_t inner, bool descending);
+
 namespace {
 using namespace topk_detail;
 
@@ -1062,6 +1069,16 @@ void launch_topk_cuda(const Tensor& input, Tensor& values, Tensor& indices,
               input.data_ptr<T>(), values.data_ptr<T>(),
               indices.data_ptr<int64_t>(), rows, cols, k, inner, largest);
     }
+    TP_CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+
+  // Taking every slot of a run is its ordering, and one block per run
+  // already does that with the position beside each value; selecting first
+  // and then ordering the whole selection costs a pass over the run for
+  // nothing.  A run wider than one block's capacity keeps the general route.
+  if (sorted && k == cols && cols <= 4096) {
+    sort_block_radix_entry(input, values, indices, rows, cols, inner, largest);
     TP_CUDA_CHECK(cudaGetLastError());
     return;
   }
