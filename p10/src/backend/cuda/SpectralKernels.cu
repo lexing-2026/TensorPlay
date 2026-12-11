@@ -356,8 +356,14 @@ Tensor core_c2c_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode, bool fo
     const LineInfo li = last_dim_lines(sizes_of(x));
 
     auto stream = getCurrentCUDAStream().stream();
+    // The transform reads its input and writes a separate buffer, so a line
+    // already at the transform width needs no staging: cuFFT reads it where it
+    // lies.  Only a resized or strided operand is gathered first.
+    const bool direct =
+        li.len == n_eff && x.is_contiguous() &&
+        reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0;
     Tensor packed({li.lines, n_eff}, x.dtype(), x.device());
-    {
+    if (!direct) {
         const C* src = static_cast<const C*>(x.data_ptr());
         C* dst = static_cast<C*>(packed.data_ptr());
         if constexpr (IsDouble) {
@@ -373,18 +379,19 @@ Tensor core_c2c_impl(const Tensor& x, int64_t n_eff, fft_norm_mode mode, bool fo
         }
         CUDA_CHECK(cudaGetLastError());
     }
+    void* input_ptr = direct ? x.data_ptr() : packed.data_ptr();
 
     // Guard zero-length transforms before creating a plan.
     if (n_eff > 0 && li.lines > 0) {
         cufftHandle plan = acquire_plan(IsDouble ? CUFFT_Z2Z : CUFFT_C2C, n_eff, li.lines);
         if (IsDouble) {
             CUFFT_CHECK(cufftExecZ2Z(plan,
-                reinterpret_cast<cufftDoubleComplex*>(packed.data_ptr()),
+                reinterpret_cast<cufftDoubleComplex*>(input_ptr),
                 reinterpret_cast<cufftDoubleComplex*>(packed.data_ptr()),
                 forward ? CUFFT_FORWARD : CUFFT_INVERSE));
         } else {
             CUFFT_CHECK(cufftExecC2C(plan,
-                reinterpret_cast<cufftComplex*>(packed.data_ptr()),
+                reinterpret_cast<cufftComplex*>(input_ptr),
                 reinterpret_cast<cufftComplex*>(packed.data_ptr()),
                 forward ? CUFFT_FORWARD : CUFFT_INVERSE));
         }
