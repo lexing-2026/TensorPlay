@@ -1215,33 +1215,6 @@ def _foreach_clamp_max_(input, *args, **kwargs):
             return _captured
     return _C._foreach_clamp_max_(input, *args, **kwargs)
 
-def _foreach_steer(name):
-    """Wrap an exported foreach entry so it names its form outright.
-
-    The exported entry tries its overloads in a fixed order and reports a miss
-    by throwing, which costs two exceptions (about 15us) whenever the shape of
-    the argument does not match the form tried first -- a lone constant where
-    the constant-list form is tried first, or the reverse.  Both forms are
-    reachable by name, so the one the arguments actually ask for is chosen
-    here and the probing never runs.
-    """
-    plain = globals()[name]
-    target = getattr(_C, name)
-
-    def steered(input, *args, **kwargs):
-        if len(args) == 1 and not kwargs:
-            if _foreach_numbers(args[0]):
-                return target(input, scalar=args[0])
-            if _foreach_number_list(args[0]):
-                return target(input, scalars=list(args[0]))
-        return plain(input, *args, **kwargs)
-
-    steered.__name__ = name
-    steered.__qualname__ = name
-    steered.__doc__ = plain.__doc__
-    return steered
-
-
 def _foreach_maximum(input, *args, **kwargs):
     if _graph_state._TRACE_DEPTH:
         _captured = _capture_call(_foreach_maximum, (input, *args), kwargs)
@@ -4426,19 +4399,15 @@ def unfold_backward(grad_output, input_sizes, dim, size, step, *, out=None):
 def threshold(input, threshold, value, *, out=None):
     if out is not None:
         if _graph_state._TRACE_DEPTH:
-            _captured = _capture_call(_threshold_op, (input, threshold, value), {'out': out})
+            _captured = _capture_call(threshold, (input, threshold, value), {'out': out})
             if _captured is not None:
                 return _captured
         return _C.threshold(self=input, threshold=threshold, value=value, out=out)
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(_threshold_op, (input, threshold, value), {})
+        _captured = _capture_call(threshold, (input, threshold, value), {})
         if _captured is not None:
             return _captured
     return _C.threshold(self=input, threshold=threshold, value=value)
-
-# The threshold parameter shadows the module attribute of the same name, so the
-# capture target has to be named separately once the definition exists.
-_threshold_op = threshold
 
 def relu6(input, *, out=None):
     if out is not None:
@@ -7566,6 +7535,13 @@ def _int8_mm_rescale(out, row_scale, col_scale):
         if _captured is not None:
             return _captured
     return _C._int8_mm_rescale(out, row_scale, col_scale)
+
+def _nvfp4_gemv(input, packed, block_scales, global_scale):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_nvfp4_gemv, (input, packed, block_scales, global_scale), {})
+        if _captured is not None:
+            return _captured
+    return _C._nvfp4_gemv(input, packed, block_scales, global_scale)
 
 def dequantize(input, *, out=None):
     if out is not None:
@@ -15513,16 +15489,12 @@ def _pad_enum(input, pad, mode, value=None):
 
 def pad(input, pad, mode='constant', value=None):
     if _graph_state._TRACE_DEPTH:
-        _captured = _capture_call(_pad_op, (input, pad, mode, value), {})
+        _captured = _capture_call(pad, (input, pad, mode, value), {})
         if _captured is not None:
             return _captured
     if isinstance(pad, int) and not isinstance(pad, bool):
         pad = [pad]
     return _C.pad(input, pad, mode, value)
-
-# The pad argument shadows the module attribute of the same name, so the capture
-# target has to be named separately once the definition exists.
-_pad_op = pad
 
 def _upsample_bilinear2d_aa(input, output_size, align_corners, scale_factors, *, out=None):
     if out is not None:
@@ -17810,6 +17782,34 @@ try:
     full_like = _C.full_like_fast
 except (AttributeError, TypeError):
     pass
+
+def _foreach_steer(name):
+    """Wrap an exported foreach entry so it names its form outright.
+
+    The exported entry tries its overloads in a fixed order and reports a miss
+    by throwing, which costs two exceptions (about 15us) whenever the shape of
+    the argument does not match the form tried first -- a lone constant where
+    the constant-list form is tried first, or the reverse.  Both forms are
+    reachable by name, so the one the arguments actually ask for is chosen
+    here and the probing never runs.
+    """
+    plain = globals()[name]
+    target = getattr(_C, name)
+
+    def steered(input, *args, **kwargs):
+        if len(args) == 1 and not kwargs:
+            if _foreach_numbers(args[0]):
+                return target(input, scalar=args[0])
+            if _foreach_number_list(args[0]):
+                return target(input, scalars=list(args[0]))
+        return plain(input, *args, **kwargs)
+
+    steered.__name__ = name
+    steered.__qualname__ = name
+    steered.__doc__ = plain.__doc__
+    return steered
+
+
 
 # The bounds operators carry both rails; the arithmetic ones were steered in
 # place above because their ``alpha`` handling sits in the same entry.  The

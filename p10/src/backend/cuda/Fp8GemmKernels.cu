@@ -98,7 +98,13 @@ __device__ __forceinline__ void accumulateColumns(
     int64_t end,
     int64_t columns,
     int warp,
+    bool active,
     float acc[kRows][kFp8ColumnsPerLane]) {
+    // A lane past the end of the output width sits out the walk.  It must stay
+    // in the block: every thread takes part in clearing the shared sum below.
+    if (!active) {
+        return;
+    }
     // The warps of a block take interleaved reduction steps, so the block reads
     // one contiguous run of the weight rather than eight strided streams.
     int64_t k = begin + warp;
@@ -162,9 +168,7 @@ __global__ void fp8WeightGemmSplitKernel(const uint8_t* __restrict__ activation,
     const int64_t columns =
         static_cast<int64_t>(blockIdx.x) * kFp8ColumnsPerBlock +
         lane * kFp8ColumnsPerLane;
-    if (columns >= out_features) {
-        return;
-    }
+    const bool active = columns < out_features;
     const int64_t begin = static_cast<int64_t>(blockIdx.y) * chunk;
     const int64_t end = begin + chunk < reduction ? begin + chunk : reduction;
 
@@ -177,7 +181,7 @@ __global__ void fp8WeightGemmSplitKernel(const uint8_t* __restrict__ activation,
         }
     }
     accumulateColumns<kRows, kE5M2>(activation, weight, reduction, out_features,
-                                    begin, end, columns, warp, acc);
+                                    begin, end, columns, warp, active, acc);
 
     // The warps of a block split the reduction, so their partial products meet
     // in shared memory before anything leaves the block.
@@ -188,11 +192,13 @@ __global__ void fp8WeightGemmSplitKernel(const uint8_t* __restrict__ activation,
     }
     __syncthreads();
     const int lane_column = lane * kFp8ColumnsPerLane;
+    if (active) {
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
+        for (int r = 0; r < kRows; ++r) {
 #pragma unroll
-        for (int c = 0; c < kFp8ColumnsPerLane; ++c) {
-            atomicAdd(&reduced[r][lane_column + c], acc[r][c]);
+            for (int c = 0; c < kFp8ColumnsPerLane; ++c) {
+                atomicAdd(&reduced[r][lane_column + c], acc[r][c]);
+            }
         }
     }
     __syncthreads();
@@ -226,9 +232,7 @@ __global__ void fp8WeightGemmDirectKernel(
     const int64_t columns =
         static_cast<int64_t>(blockIdx.x) * kFp8ColumnsPerBlock +
         lane * kFp8ColumnsPerLane;
-    if (columns >= out_features) {
-        return;
-    }
+    const bool active = columns < out_features;
     float acc[kRows][kFp8ColumnsPerLane];
 #pragma unroll
     for (int r = 0; r < kRows; ++r) {
@@ -238,7 +242,7 @@ __global__ void fp8WeightGemmDirectKernel(
         }
     }
     accumulateColumns<kRows, kE5M2>(activation, weight, reduction, out_features,
-                                    0, reduction, columns, warp, acc);
+                                    0, reduction, columns, warp, active, acc);
 
     __shared__ float reduced[kRows][kFp8ColumnsPerBlock];
     float* flat = &reduced[0][0];
@@ -247,11 +251,13 @@ __global__ void fp8WeightGemmDirectKernel(
     }
     __syncthreads();
     const int lane_column = lane * kFp8ColumnsPerLane;
+    if (active) {
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
+        for (int r = 0; r < kRows; ++r) {
 #pragma unroll
-        for (int c = 0; c < kFp8ColumnsPerLane; ++c) {
-            atomicAdd(&reduced[r][lane_column + c], acc[r][c]);
+            for (int c = 0; c < kFp8ColumnsPerLane; ++c) {
+                atomicAdd(&reduced[r][lane_column + c], acc[r][c]);
+            }
         }
     }
     __syncthreads();
@@ -425,6 +431,11 @@ bool try_fp8_weight_gemv(const Tensor& self,
         return false;
     }
     if (reduction < 256 || out_features < kFp8ColumnsPerBlock) {
+        return false;
+    }
+    // Each lane reads four weight bytes at once, so a width that is not a
+    // multiple of four would have the last lane read past the end of its row.
+    if (out_features % kFp8ColumnsPerLane != 0) {
         return false;
     }
     if (scale_a.numel() != 1 || scale_b.numel() != 1) {
