@@ -103,6 +103,32 @@ sits at sixteen rows and why a wider cap measured slower.
 Error against an exact decode of the same packed weight is 0.095 in the L2 norm
 of the output, which is the four-bit quantization level, not a kernel defect.
 
+## Whole decoder layer
+
+One Llama-shaped block (hidden 4096, 32 heads over 8 key/value heads, head dim
+128, intermediate 11008, key/value cache 4096 tokens) end to end, which is what
+a serving loop pays per layer rather than per operator:
+
+| rows | wide bf16 | ours, bf16 | ours, eight-bit weight | ours, four-bit weight |
+|---|---|---|---|---|
+| 1 | 0.545 ms | 0.461 ms (1.18×) | 0.305 ms (1.78×) | 0.196 ms (2.78×) |
+| 8 | 1.041 ms | 0.494 ms (2.11×) | 0.401 ms (2.60×) | 0.277 ms (3.77×) |
+| 16 | 0.609 ms | 0.499 ms (1.22×) | 0.493 ms (1.24×) | 0.386 ms (1.58×) |
+| 512 | 1.685 ms | 1.550 ms (1.09×) | 1.397 ms (1.21×) | — |
+| 2048 | 6.043 ms | 5.543 ms (1.09×) | 3.831 ms (1.58×) | — |
+
+A batch of one walks 366 MiB of bf16 weight per layer, which is 400 µs at the
+measured copy rate; four-bit takes that to 91 MiB, and that is the whole of the
+2.8× at that batch. The eight-bit column carries a dynamic activation
+quantisation in front of every product, so its 1.2× to 1.8× is after paying for
+that pass. At 2048 rows the call turns compute bound and eight-bit wins 1.58×
+on tensor throughput instead of on bytes.
+
+The eight-row row of that table overstates the gap: the wide product picks a
+1.04 ms kernel at eight rows while the same call takes 0.61 ms at sixteen, so
+the 2.11× and 3.77× there are as much the library's shape choice as our work.
+`benchmark/bench_4090_layer.py` reproduces the table.
+
 ## Open
 
 * Eight-bit between sixteen and a hundred and twenty-eight rows. A tensor-core
