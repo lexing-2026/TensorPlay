@@ -49,6 +49,7 @@ bytes moved, not arithmetic.
 | `b59889c6` | the sampler's prefix sum is scanned across the block instead of by thread zero |
 | `cef7ed1c` | an unmasked draw spreads one row over many blocks through per-chunk statistics |
 | `3d4ae3da` | the top-k and top-p boundaries come from replayed byte histograms instead of rescanning the row |
+| `30ab3f72` | the normalization backward reads the statistics the forward derived; its per-channel accumulate prefetches a group of elements |
 
 ## bf16, operator level
 
@@ -93,6 +94,43 @@ launch; a plane past 32768 elements is cut into stretches so that one or two
 large planes cannot leave the machine with nothing to run. The split adds a
 launch and a partial buffer, so it only turns on where the plane is long enough
 to pay for both.
+
+## Normalization in training
+
+A training pass derives the per-channel mean and reciprocal deviation in its
+forward and then needs the same pair in its backward. The backward used to
+reduce the operand again, so a 16×128×56×56 batch paid for that pass twice. The
+forward now leaves the pair where the backward looks for it, keyed on the
+operand, its version, the stream and epsilon; a lookup replaces any older entry
+for the same operand, so it always answers with the most recent derivation, and
+anything that does not match still reduces.
+
+The entry has to be replaced rather than accumulated. A double-precision
+gradient check perturbs an input's storage without touching the version, so an
+older entry for the same operand keeps matching and the backward silently reuses
+statistics that no longer describe the perturbed data; the finite-difference
+Jacobian then loses every term that couples two samples of a channel. With one
+entry per operand the check passes again.
+
+The per-channel accumulate that builds sum(dY) and sum(dY×(X−mean)) also read
+one element at a time, leaving a single load in flight per thread. Fetching a
+group of eight before folding them, in the same order, took the bfloat16 pass
+from 63 µs to 33 µs.
+
+| case (16×128×56×56, training) | tp | reference | ratio |
+|---|---|---|---|
+| bf16 forward | 34.5 µs | 32.9 µs | 0.95× |
+| bf16 backward | 56.2 µs | 60.8 µs | 1.08× |
+| bf16 forward + backward | 122 µs | 160 µs | 1.30× |
+| f32 forward | 25.7 µs | 23.5 µs | 0.91× |
+| f32 backward | 46.4 µs | 92.2 µs | 1.99× |
+| f32 forward + backward | 125 µs | 215 µs | 1.72× |
+
+Forward arithmetic is bit-identical to the reference on both widths and the
+backward agrees to round-off. The forward is the part still behind on this
+shape, where it spends its time in the Welford pass: the plane is 3136 elements
+wide, which is shorter than one prefetch group per thread at the block width the
+pass uses, so nothing is fetched ahead of the recurrence yet.
 
 ## Nearest upsampling
 
