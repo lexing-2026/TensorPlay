@@ -46,7 +46,9 @@ comes from the single-pass moments rather than from residency.
 | 2048×128256 | 1889 / 2396 us = 1.27× | 1888 / 2377 us = 1.26× |
 | 8192×32000 | 1254 / 1793 us = 1.43× | 1249 / 1690 us = 1.35× |
 | 1×4096 | 6.2 / 7.2 us = 1.15× | 6.1 / 7.0 us = 1.14× |
-| 1×128256 | 26.6 / 34.8 us = 1.31× | 24.6 / 23.6 us = 0.96× |
+| 1×128256 | 12.1 / 30.9 us = 2.56× | 10.7 / 20.9 us = 1.95× |
+| 4×128256 | 12.9 / 31.0 us = 2.40× | 11.7 / 21.0 us = 1.81× |
+| 8×128256 | 14.4 / 31.2 us = 2.16× | 13.1 / 21.2 us = 1.62× |
 
 The block width used to be a function of the row count alone: a launch with
 fewer than two rows per SM asked for 1024 threads. An accumulation in double
@@ -78,13 +80,20 @@ Ratios against the reference, 2048×4096 and 1×4096.
 
 At the vocabulary width, 2048 rows: cross entropy 1894 / 2394 us = 1.26×,
 softmax 1.27×, masked fill 1.50×, topk(64) 1.02×, argmax 625 / 615 us = 0.98×.
-With a single row: softmax 1.27×, topk(64) 1.28×, argmax 1.04×, cross entropy
-29.7 / 26.6 us = 0.90×.
+With a single row: softmax 2.56×, topk(64) 1.28×, argmax 1.04×, cross entropy
+17.4 / 26.0 us = 1.49×.
 
-The one-row cross entropy is the only piece behind: a row over the vocabulary is
-one block draining one SM, and 256 kB at a single SM's share of memory bandwidth
-is about 23 us, which is the whole measurement. Splitting the row across column
-blocks with a combine would put it near 5 us.
+A row over the vocabulary used to be one block draining one SM: 256 kB at a
+single SM's share of memory bandwidth is about 23 us, and that was the whole
+measurement. The row is now cut into up to 32 tiles over blocks. Two launches
+carry it — the first folds each tile's online pair and leaves the tile's
+unnormalized values in the output, the second folds the tiles' pairs into the row
+pair and rescales each tile by its own factor. Every block derives the same row
+pair from the same few hundred bytes of cached statistics, so no cross-block
+handshake is needed, and the rescale pass reads the output back warm in L2 rather
+than re-reading the input. The split only engages when a row is at least 128 kB
+of input, below which one block already saturates its own share of the bus and
+the extra launch costs more than it saves.
 
 ## Eight-bit weight-only product
 
@@ -133,8 +142,8 @@ block would leave four lanes in five idle.
 
 ## Open
 
-- One-row cross entropy over the vocabulary: 0.90×, one block on one SM. A
-  column split with a combine is the fix.
+- One-row cross entropy over the vocabulary is at 1.49×; the residual is the
+  launch pair plus the vocabulary read, and only one passes above 128 kB of row.
 - The eight-bit product still forms the bf16 tile on every call. A weight held
   across tokens pays that pass once per call today.
 - `cumsum` rows above are the 2048×4096 case only: the working tree was carrying
