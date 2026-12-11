@@ -58,16 +58,52 @@ Tensor norm_same_dtype(
 // then allocate/finalize a partial buffer.  That overhead is visible in the
 // hot Muon path, which normalizes one matrix per optimizer step.  Keep a
 // native norm kernel: one coalesced grid pass and one small final reduction.
+
+// Sums the squares of the spans this thread owns.  A thread walks the array in
+// sixteen-byte spans when the base is aligned, so one read feeds eight
+// bfloat16 values instead of one; a length the spans cannot divide is folded by
+// the first thread, and an unaligned base keeps the element-at-a-time walk.
 template <typename InputT, typename AccT>
-__global__ void norm2_partial_kernel(
-        int64_t n, const InputT* input, AccT* partials) {
+__device__ __forceinline__ AccT norm2_thread_sum(
+        int64_t n, const InputT* input, int64_t first, int64_t stride) {
+    constexpr int kSpan = 16 / static_cast<int>(sizeof(InputT));
+    union Span {
+        uint4 raw;
+        InputT elems[kSpan];
+    };
     AccT value = AccT(0);
-    const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    if ((reinterpret_cast<uintptr_t>(input) & 15u) == 0) {
+        const int64_t spans = n / kSpan;
+        for (int64_t span = first; span < spans; span += stride) {
+            Span loaded;
+            loaded.raw = *reinterpret_cast<const uint4*>(input + span * kSpan);
+#pragma unroll
+            for (int j = 0; j < kSpan; ++j) {
+                const AccT v = static_cast<AccT>(loaded.elems[j]);
+                value += v * v;
+            }
+        }
+        if (first == 0) {
+            for (int64_t i = spans * kSpan; i < n; ++i) {
+                const AccT v = static_cast<AccT>(input[i]);
+                value += v * v;
+            }
+        }
+        return value;
+    }
     for (int64_t i = first; i < n; i += stride) {
         const AccT v = static_cast<AccT>(input[i]);
         value += v * v;
     }
+    return value;
+}
+
+template <typename InputT, typename AccT>
+__global__ void norm2_partial_kernel(
+        int64_t n, const InputT* input, AccT* partials) {
+    const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    AccT value = norm2_thread_sum<InputT, AccT>(n, input, first, stride);
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -122,19 +158,8 @@ __global__ void norm2_finalize_kernel(
 template <typename InputT, typename AccT, typename OutputT>
 __global__ void norm2_single_block_kernel(
         int64_t n, const InputT* input, OutputT* output) {
-    AccT value = AccT(0);
-    for (int64_t base = static_cast<int64_t>(threadIdx.x) * 4;
-         base < n;
-         base += static_cast<int64_t>(blockDim.x) * 4) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int64_t i = base + j;
-            if (i < n) {
-                const AccT v = static_cast<AccT>(input[i]);
-                value += v * v;
-            }
-        }
-    }
+    AccT value = norm2_thread_sum<InputT, AccT>(
+        n, input, threadIdx.x, blockDim.x);
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -164,21 +189,10 @@ __global__ void norm2_single_block_kernel(
 template <typename InputT, typename AccT>
 __global__ void norm2_atomic_kernel(
         int64_t n, const InputT* input, AccT* accumulator) {
-    AccT value = AccT(0);
-    for (int64_t base =
-             static_cast<int64_t>(blockIdx.x) * blockDim.x * 4 +
-             static_cast<int64_t>(threadIdx.x) * 4;
-         base < n;
-         base += static_cast<int64_t>(gridDim.x) * blockDim.x * 4) {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int64_t i = base + j;
-            if (i < n) {
-                const AccT v = static_cast<AccT>(input[i]);
-                value += v * v;
-            }
-        }
-    }
+    const int64_t first =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    AccT value = norm2_thread_sum<InputT, AccT>(n, input, first, stride);
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -245,10 +259,11 @@ Tensor norm2_global_fast_typed(const Tensor& self) {
         static_cast<int64_t>(block_size * elements_per_thread);
     // Keep the launch geometry out of the hot host path.  Querying
     // cudaGetDeviceProperties for every Muon step costs roughly 0.9 ms on
-    // the target GPU, dwarfing the reduction itself.  256 CTAs is a safe
-    // upper bound for this one-output reduction across the supported CUDA
-    // devices; the grid-stride loop handles smaller tensors naturally.
-    constexpr int64_t target = 256;
+    // the target GPU, dwarfing the reduction itself.  A bound that fills every
+    // multiprocessor of the supported devices is enough: the grid-stride loop
+    // handles smaller tensors naturally, and a resident tensor is read from
+    // cache, where the concurrency of a full grid is what the pass needs.
+    constexpr int64_t target = 1024;
     const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(needed, target)));
 
     const DType accumulator_dtype =
