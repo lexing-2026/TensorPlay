@@ -61,6 +61,7 @@ bytes moved, not arithmetic.
 | `210dee5f` | a scalar addend travels as a kernel argument instead of a one-element device operand |
 | `719f5573` | the float tile transpose only takes a source of the same width and dtype |
 | `293d31e1` | a caller that wants only the order of one run skips the position array, and `quantile` orders through it |
+| `b29c7214` | asking every slot of a run from `topk` takes the ordering route instead of selecting then ordering the selection |
 
 ## bf16, operator level
 
@@ -553,6 +554,27 @@ one axis only.
 `quantile` also stopped rewriting the whole row to plant a NaN: a row that holds
 one is flagged by a reduction, and the flag is applied to the picked values. The
 sweep's flat case reads 0.94× before and 1.70× after.
+
+### Top-k over the whole run
+
+`topk(k = n)` asks for every slot, which is the ordering itself, yet it took the
+general route: a radix selection over the run to find the boundary, then a second
+ordering of what was selected. The ordering entry point already writes the
+position beside each value in one block per run, so the covering `k` goes
+straight there. Only a `k` equal to the run width is affected -- a smaller `k`
+keeps the selection, which is cheaper than ordering slots the caller will not
+read.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| bf16 8192×4096 `topk k=4096` | 6.85 ms | 1.24 ms | 1.90 ms | 0.28× / 1.53× |
+
+The middle of the range is still behind: `k=1024` reads 0.65× and `k=2048` 0.51×,
+where the selection hands back a quarter or half of the run and a second pass
+orders that selection -- 2.29 ms at `k=2048` against 1.24 ms for ordering the
+whole run. Serving those by ordering and writing only the first `k` slots would
+close the gap; that needs a write limit in the ordering kernel, which is not done
+here.
 
 ## A scalar in the launch
 
