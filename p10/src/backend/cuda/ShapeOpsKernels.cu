@@ -454,6 +454,29 @@ __global__ void flip_last_dim_kernel(int64_t size, const T* __restrict__ in,
     }
 }
 
+// Flipping an axis other than the innermost leaves the trailing block whole: a
+// run leaves unchanged in one pass of sixteen-byte lanes, and only the run's
+// source index is mirrored.  The row index costs one division per run, not per
+// element, so the launch stays bound to the memory pipes.
+__global__ void flip_axis_runs_vec16_kernel(int64_t size, int64_t inner_lanes,
+                                            int64_t rows,
+                                            const uint4* __restrict__ in,
+                                            uint4* __restrict__ out) {
+    const int64_t lane_start =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (lane_start >= inner_lanes) return;
+    const int64_t lane_step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+        const int64_t outer = row / size;
+        const int64_t src_row = outer * size + (size - 1 - (row - outer * size));
+        const uint4* from = in + src_row * inner_lanes;
+        uint4* to = out + row * inner_lanes;
+        for (int64_t c = lane_start; c < inner_lanes; c += lane_step) {
+            to[c] = from[c];
+        }
+    }
+}
+
 } // anonymous namespace
 
 Tensor flip_cuda(const Tensor& self, const std::vector<int64_t>& dims) {
@@ -482,6 +505,14 @@ Tensor flip_cuda(const Tensor& self, const std::vector<int64_t>& dims) {
                                self.dtype(), self.device());
     int64_t n = sc.numel();
     if (n == 0) return out;
+    // Nothing is mirrored: the answer is the contiguous input, which the copy
+    // lane moves at the bus ceiling instead of walking every axis per element.
+    bool mirrored = false;
+    for (int64_t f : h_flips) mirrored = mirrored || f != 0;
+    if (!mirrored) {
+        out.copy_(sc);
+        return out;
+    }
     if (dims.size() == 1 && nd > 0) {
         const int64_t dim = wrap_dim_scalar(dims[0], nd);
         const int64_t size = sc.size(dim);
@@ -508,6 +539,32 @@ Tensor flip_cuda(const Tensor& self, const std::vector<int64_t>& dims) {
                 default: TP_THROW(TypeError, "flip: unsupported dtype");
             }
 #undef TP_FL0
+            CUDA_CHECK(cudaGetLastError());
+            return out;
+        }
+        // A flip on an axis that keeps the trailing block whole: the run
+        // lengths are the elements past that axis, and the copy moves them as
+        // sixteen-byte lanes.  Elements of any width travel this way, so the
+        // launch needs the byte length rather than the element type.
+        const int64_t inner = sc.stride(dim);
+        const int64_t inner_bytes = inner * sc.itemsize();
+        const int64_t outer = inner > 0 ? n / (size * inner) : 0;
+        const int64_t runs = outer * size;
+        if (inner_bytes % 16 == 0 && runs > 0 && inner_bytes > 0) {
+            constexpr int64_t kFlipWork = 4;
+            const int64_t inner_lanes = inner_bytes / 16;
+            const dim3 block(kThreads);
+            const dim3 grid(
+                static_cast<unsigned>(std::min<int64_t>(
+                    (inner_lanes + kThreads * kFlipWork - 1) /
+                        (kThreads * kFlipWork),
+                    65535)),
+                static_cast<unsigned>(std::min<int64_t>(runs, 65535)));
+            flip_axis_runs_vec16_kernel<<<grid, block, 0,
+                                          getCurrentCUDAStream().stream()>>>(
+                size, inner_lanes, runs,
+                static_cast<const uint4*>(sc.const_data_ptr()),
+                static_cast<uint4*>(out.data_ptr()));
             CUDA_CHECK(cudaGetLastError());
             return out;
         }
@@ -538,6 +595,29 @@ Tensor flip_cuda(const Tensor& self, const std::vector<int64_t>& dims) {
             default: TP_THROW(TypeError, "flip: unsupported dtype");
         }
 #undef TP_FL1
+        CUDA_CHECK(cudaGetLastError());
+        return out;
+    }
+    // Reversing every axis reverses the row-major sequence: the whole tensor is
+    // one mirror row, which the row-reversal kernel serves with a single
+    // mirrored column index instead of a rank walk per element.
+    if (nd > 0 && static_cast<int64_t>(dims.size()) == nd) {
+        constexpr int64_t kFlipWork = 4;
+        const dim3 block(kThreads);
+        const dim3 grid(static_cast<unsigned>((n + kThreads * kFlipWork - 1) /
+                                              (kThreads * kFlipWork)));
+        const cudaStream_t stream = getCurrentCUDAStream().stream();
+#define TP_FL3(ctype, name_) \
+    case DType::name_: \
+        flip_last_dim_kernel<ctype><<<grid, block, 0, stream>>>( \
+            n, sc.data_ptr<ctype>(), out.data_ptr<ctype>()); \
+        break;
+        switch (sc.dtype()) {
+            TENSORPLAY_FORALL_SCALAR_TYPES_WITH_COMPLEX(TP_FL3)
+            TENSORPLAY_FORALL_QINT_TYPES(TP_FL3)
+            default: TP_THROW(TypeError, "flip: unsupported dtype");
+        }
+#undef TP_FL3
         CUDA_CHECK(cudaGetLastError());
         return out;
     }
