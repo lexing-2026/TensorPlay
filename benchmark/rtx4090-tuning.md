@@ -295,3 +295,72 @@ kernel tweak.
 * `bench_4090_llm.py` still reports the decomposed `silu(a) * b * u` chain as
   `swiglu`; the fused operator has its own row. The chain is three kernels by
   construction, so that row measures the decomposition, not the operator.
+
+## A decode step against an eight-bit key and value cache
+
+A decode step reads the cached sequence once and does two products per byte, so
+its intensity is four flops per byte when four query heads share one cache head,
+against the hundred and sixty-four the card pays for. It is bound by cache bytes
+by a factor of forty, and the bytes are the thing to shrink: with 32 heads over 8
+cache heads, 4096 cached keys are 16.8 MB as half precision and 8.4 MB as E4M3,
+and 32768 keys are 134 MB against 67 MB, which is the difference between fitting
+a long context on a 24 GB card and not.
+
+Composing that out of an eight-bit product, a softmax and a weighted sum costs
+about ten launches per layer, and at this size the fixed cost of those launches
+is larger than the bytes they save through the narrow cache. So the reading has
+to happen in one pass, which means one fused operator.
+
+`_fp8_kv_attention` takes a query row `[batch, heads, 1, 128]`, E4M3 key and
+value caches `[batch, heads/4, keys, 128]` and one float scale per cache head. A
+block owns one cache head and a slice of the sequence, and its four warps are the
+four query heads sharing that cache head, so a byte loaded once serves four
+queries. Inside a tile the two products want opposite ownership -- a score is a
+dot product over the head width, a weighted sum is a sum over keys per output dim
+-- so the score pass gives a lane two whole keys and the accumulation pass gives
+it four dims, the tile scores meeting in shared memory where two warp reductions
+take the maximum and the total instead of one reduction per key. Key rows are
+staged with a four-byte pad, which is what keeps two keys off the same bank;
+value rows are staged tight, since the accumulation reads one contiguous row per
+step.
+
+Single calls, cache flushed from L2 before each, smallest of fifteen rounds:
+
+| cached keys | narrow | GB/s | half precision | GB/s | ratio |
+|---|---|---|---|---|---|
+| 1024 | 13.3 µs | 158 | 17.4 µs | 241 | 1.31× |
+| 4096 | 25.6 µs | 328 | 38.9 µs | 432 | 1.52× |
+| 8192 | 38.9 µs | 431 | 63.5 µs | 529 | 1.63× |
+| 16384 | 63.5 µs | 529 | 111.6 µs | 601 | 1.76× |
+| 32768 | 112.6 µs | 596 | 209.9 µs | 639 | 1.86× |
+
+Fitting the two ends gives a fixed cost of about 10 µs and a marginal 654 GB/s,
+against 900 for a pure copy and 675 for the half-precision path, which reads
+twice the bytes. The fixed part is the price of one call through the binding, not
+of the kernel; in a layer it is already being paid by every other operator, so a
+layer sees the marginal part alone.
+
+The first version of this kernel reduced every score across the warp -- one
+reduction per key, five shuffles each, no reuse -- and reached 456 GB/s marginal.
+Giving the score pass whole keys per lane and leaving two reductions per tile is
+what moved it to 654.
+
+What that is worth inside a layer, at the 4096-key cache the decoder benchmark
+holds: attention there is a shade over 24 µs, of which the cache read is 12.8 µs
+once narrow, so a layer drops 2.6% from 461 µs at half precision, 3.9% from
+307 µs at eight-bit weights and 6.2% from 195 µs at four-bit weights. The order
+stands as before -- weights first, cache second -- because a narrow cache only
+pays once the weights are already narrow.
+
+Accuracy against a dequantized cache stays within 0.004 in bf16 from 1 to 4096
+keys, and a memcheck run over the same lengths reports no errors. The test pins
+the four cases a single length hides: a length that is not a whole number of
+tiles, one long enough to be split and folded, one split where folding is the
+identity, and a length shorter than a tile.
+
+* The one-scale-per-head layout is what the kernel reads, so the quantizer that
+  produces the cache has to give up per-key scales. A per-block layout would
+  cost a multiply per score group; it is the obvious next step if accuracy on
+  outliers turns out to matter.
+* Not yet in the layer benchmark: the cache write of a new token is itself a
+  narrow cast, so the end-to-end gain above is an accounting of the read alone.
