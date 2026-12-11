@@ -67,6 +67,7 @@ bytes moved, not arithmetic.
 | `b7c79b81` | a channel upscale writes each destination row as whole packets of an interleaved run |
 | `2e461c4c` | a repeated broadcast fills whole packets, and the block repeat is reachable from an expanded view |
 | `021020c6` | a two-dimension pad fills whole packets, pricing the row map once per row |
+| `-` | a block orders a run of up to 8192 elements by writing values and positions straight from the registers |
 
 ## bf16, operator level
 
@@ -602,6 +603,37 @@ one axis only.
 `quantile` also stopped rewriting the whole row to plant a NaN: a row that holds
 one is flagged by a reduction, and the flag is applied to the picked values. The
 sweep's flat case reads 0.94× before and 1.70× after.
+
+### A run wider than the staged tile
+
+A run that is not the last axis is not contiguous: its elements sit one inner
+stride apart. The block ordering nonetheless served it, reading and writing
+straight through the stride, and that is why one block per run wins on a
+column sort. What capped the run at 4096 elements was not the ordering itself
+but the tile the transposed store stages in shared memory -- eight bytes per
+element for the permutation alone -- which is pure overhead when the destination
+is strided anyway.
+
+The values and the permutation now leave straight from the registers. With the
+staging gone, only the ordering table is allocated, and a thousand threads with
+eight items each cover 8192 elements. A sixty-four-bit key doubles that table
+and keeps the narrower width, where the segmented walk still serves the shape.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| bf16, sort dim 0, 8192×4096 | 6.50 ms | 3.50 ms | 5.26 ms | 0.83× / 1.50× |
+| bf16, argsort dim 0, 8192×4096 | 6.44 ms | 3.49 ms | 5.26 ms | 0.83× / 1.51× |
+| bf16, sort dim 0, 8192×2048 | 3.22 ms | 1.56 ms | 2.58 ms | 0.80× / 1.66× |
+| bf16, sort dim 0, 8192×1024 | 1.61 ms | 0.81 ms | 1.29 ms | 0.81× / 1.59× |
+| f32, sort dim 0, 8192×4096 | — | 4.47 ms | 10.49 ms | — / 2.35× |
+
+Runs longer than 8192 elements still take the segmented radix walk, and that
+remains the one slow shape of this family: a bfloat16 16384×1024 column sort
+reads 0.58×. The regression check is a 1312-case sweep (eight widths, eleven
+shapes, every axis, both orders, duplicate-heavy data) that compares the
+ordered values, reads the input back through the returned positions, and checks
+that each run's positions are a permutation of its slots; plus the 169 sort,
+argsort, top-k and histogram tests.
 
 ### Top-k over the whole run
 
