@@ -619,22 +619,31 @@ __global__ void repeat_rows_vec16_kernel(uint4* __restrict__ dst,
     }
 }
 
-// A copy whose runs are contiguous on both sides and separated by a uniform
-// stride: the shape a slice out of a padded or otherwise wider buffer has, and
-// the shape any view keeps when it leaves the inner dimensions whole.  Each run
-// leaves in one pass of sixteen-byte moves; the strided walker below issues one
-// element-sized store per step for the same layout.
-struct SlabRuns {
-    int64_t inner = 0;       // elements per run
-    int64_t runs = 0;        // runs on each side
-    int64_t src_stride = 0;  // elements between the start of two source runs
-    int64_t dst_stride = 0;  // elements between the start of two destination runs
+// A copy of whole runs: the trailing axes are packed on both sides, so the
+// work is one contiguous run per outer position, and each axis ahead of the run
+// keeps a uniform step.  That covers a slice out of a wider buffer and a
+// permutation of the two outermost axes — a join along a middle axis, a
+// batch/sequence swap — while the strided walker below issues one element-sized
+// access per step for the same layouts.
+constexpr int kRunRank = 2;
+
+struct RunBlockShape {
+    int rank = 0;
+    int64_t size[kRunRank] = {};      // outer axes, fastest first
+    int64_t dst_step[kRunRank] = {};  // steps in sixteen-byte lanes
+    int64_t src_step[kRunRank] = {};
 };
 
-bool slab_runs_layout(const Tensor& dst, const Tensor& src, SlabRuns& out) {
+// Reads the layout as a run length in lanes plus the outer axes that index the
+// runs.  Returns false when the trailing block is not packed on both sides, an
+// outer step is not a whole number of lanes, or a run or an axis is too short
+// or too long for the launch.
+bool run_block_layout(const Tensor& dst, const Tensor& src, RunBlockShape& out,
+                      int64_t& lanes, int64_t& runs) {
     const int64_t rank = dst.dim();
     if (rank < 1 || dst.numel() == 0) return false;
     if (src.shape() != dst.shape() || src.dtype() != dst.dtype()) return false;
+    const int64_t itemsize = dst.itemsize();
     int64_t inner = 1;
     int64_t d = rank - 1;
     for (; d >= 0; --d) {
@@ -642,38 +651,76 @@ bool slab_runs_layout(const Tensor& dst, const Tensor& src, SlabRuns& out) {
         inner *= dst.size(d);
     }
     if (d >= rank - 1) return false;  // not even the innermost dimension runs
-    if (d < 0) return false;         // both sides are contiguous
-    const int64_t dst_stride = dst.stride(d);
-    const int64_t src_stride = src.stride(d);
-    if (dst_stride < inner || src_stride < inner) return false;
-    int64_t span = 1;
-    for (int64_t q = d; q >= 0; --q) {
-        if (dst.stride(q) != dst_stride * span ||
-            src.stride(q) != src_stride * span) {
-            return false;
+    if (d < 0) return false;          // both sides are already packed
+    if (d + 1 > kRunRank) return false;
+    if ((inner * itemsize) % 16 != 0) return false;
+    lanes = inner * itemsize / 16;
+    // One lane per thread means a block would have a single member working;
+    // short runs are better served by the elementwise walker.
+    if (lanes < 4) return false;
+    out.rank = static_cast<int>(d + 1);
+    runs = 1;
+    for (int k = 0; k < kRunRank; ++k) {
+        if (k >= out.rank) {
+            out.size[k] = 1;
+            out.dst_step[k] = 0;
+            out.src_step[k] = 0;
+            continue;
         }
-        span *= dst.size(q);
+        const int64_t axis = d - k;
+        const int64_t dst_bytes = dst.stride(axis) * itemsize;
+        const int64_t src_bytes = src.stride(axis) * itemsize;
+        if (dst_bytes % 16 != 0 || src_bytes % 16 != 0) return false;
+        if (dst.size(axis) > 65535) return false;
+        out.size[k] = dst.size(axis);
+        out.dst_step[k] = dst_bytes / 16;
+        out.src_step[k] = src_bytes / 16;
+        runs *= out.size[k];
     }
-    out.inner = inner;
-    out.runs = span;
-    out.src_stride = src_stride;
-    out.dst_stride = dst_stride;
-    return true;
+    const uintptr_t dst_base = reinterpret_cast<uintptr_t>(dst.data_ptr());
+    const uintptr_t src_base = reinterpret_cast<uintptr_t>(src.data_ptr());
+    return ((dst_base | src_base) & 15u) == 0;
 }
 
-__global__ void copy_slab_runs_vec16_kernel(uint4* __restrict__ dst,
-                                            const uint4* __restrict__ src,
-                                            int64_t inner_vec,
-                                            int64_t src_stride_vec,
-                                            int64_t dst_stride_vec) {
-    const int64_t run = blockIdx.y;
-    const uint4* from = src + run * src_stride_vec;
-    uint4* to = dst + run * dst_stride_vec;
-    const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
-    for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         c < inner_vec; c += step) {
+// One block walks one run, sixteen bytes per move.  The two outer axes ride in
+// the grid, so a run start is a pair of multiplies with no division and no
+// table in memory: the kernel stays a streaming load and store.
+__global__ void copy_run_blocks_vec16_kernel(uint4* __restrict__ dst,
+                                             const uint4* __restrict__ src,
+                                             int64_t lanes, int64_t dst_step0,
+                                             int64_t dst_step1,
+                                             int64_t src_step0,
+                                             int64_t src_step1) {
+    const int64_t lane_start =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (lane_start >= lanes) return;
+    const uint4* from =
+        src + static_cast<int64_t>(blockIdx.z) * src_step1 +
+        static_cast<int64_t>(blockIdx.y) * src_step0;
+    uint4* to = dst + static_cast<int64_t>(blockIdx.z) * dst_step1 +
+                static_cast<int64_t>(blockIdx.y) * dst_step0;
+    const int64_t lane_step = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t c = lane_start; c < lanes; c += lane_step) {
         to[c] = from[c];
     }
+}
+
+// Launch the run-block copy, or report that the layout is not one.
+bool try_copy_run_blocks(Tensor& self, const Tensor& src, cudaStream_t stream) {
+    RunBlockShape shape;
+    int64_t lanes = 0, runs = 0;
+    if (!run_block_layout(self, src, shape, lanes, runs)) return false;
+    constexpr int kThreads = 256;
+    const int64_t lane_blocks = (lanes + kThreads - 1) / kThreads;
+    const dim3 grid(static_cast<unsigned>(std::min<int64_t>(lane_blocks, 65535)),
+                    static_cast<unsigned>(shape.size[0]),
+                    static_cast<unsigned>(shape.size[1]));
+    copy_run_blocks_vec16_kernel<<<grid, kThreads, 0, stream>>>(
+        static_cast<uint4*>(self.data_ptr()),
+        static_cast<const uint4*>(src.data_ptr()), lanes, shape.dst_step[0],
+        shape.dst_step[1], shape.src_step[0], shape.src_step[1]);
+    checkCuda(cudaGetLastError(), "CUDA run-block copy");
+    return true;
 }
 
 }  // namespace
@@ -835,36 +882,14 @@ Tensor& copy_kernel(Tensor& self, const Tensor& src_in, bool non_blocking) {
         }
     }
 
-    // Contiguous runs on both sides, separated by a uniform stride: the shape a
-    // slice leaves when it keeps the inner dimensions whole and only its outer
-    // offset differs from a packed layout.  One pass of sixteen-byte moves per
+    // Contiguous runs on both sides: the copy is a list of runs whose starts
+    // are uniform along each outer axis.  One pass of sixteen-byte moves per
     // run replaces the iterator's element-wide schedule, which is what makes a
-    // middle-axis pad copy (fill plus interior) land near the bus ceiling.
-    if (src_cuda && self.dtype() == src.dtype()) {
-        SlabRuns slab;
-        if (slab_runs_layout(self, src, slab)) {
-            const int64_t es = self.itemsize();
-            const int64_t inner_bytes = slab.inner * es;
-            // The kernel steps between runs in sixteen-byte units, so both run
-            // strides must be whole ones; a layout whose rows are not is left to
-            // the iterator below, which addresses in elements.
-            if (inner_bytes % 16 == 0 && (slab.src_stride * es) % 16 == 0 &&
-                (slab.dst_stride * es) % 16 == 0 && slab.runs <= 65535 &&
-                ((reinterpret_cast<uintptr_t>(self.data_ptr()) |
-                  reinterpret_cast<uintptr_t>(src.data_ptr())) & 15u) == 0) {
-                constexpr int kThreads = 256;
-                const int64_t inner_vec = inner_bytes / 16;
-                const int64_t chunks = (inner_vec + kThreads - 1) / kThreads;
-                const dim3 grid(static_cast<unsigned>(std::min<int64_t>(chunks, 65535)),
-                                static_cast<unsigned>(slab.runs), 1);
-                copy_slab_runs_vec16_kernel<<<grid, kThreads, 0, stream.stream()>>>(
-                    static_cast<uint4*>(self.data_ptr()),
-                    static_cast<const uint4*>(src.data_ptr()), inner_vec,
-                    slab.src_stride * es / 16, slab.dst_stride * es / 16);
-                checkCuda(cudaGetLastError(), "CUDA slab-run copy");
-                return self;
-            }
-        }
+    // middle-axis pad copy (fill plus interior) and an outer-axis permutation
+    // land near the bus ceiling.
+    if (src_cuda && self.dtype() == src.dtype() &&
+        try_copy_run_blocks(self, src, stream.stream())) {
+        return self;
     }
 
     // Transposed 2-D views: a column-major destination over a row-major
