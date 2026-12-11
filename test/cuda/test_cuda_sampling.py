@@ -116,6 +116,33 @@ def test_degenerate_rows(vocab):
     assert _draw(neg_inf).shape == (2,)
 
 
+@pytest.mark.parametrize("vocab", [32000])
+@pytest.mark.parametrize("top_k,top_p", [(5, 0.9), (50, 0.3), (3, 0.99)])
+def test_top_k_and_top_p_compose(vocab, top_k, top_p):
+    rng = np.random.RandomState(29)
+    x = rng.randn(4, vocab).astype(np.float32)
+    probs = np.exp(x - x.max(axis=1, keepdims=True))
+    probs /= probs.sum(axis=1, keepdims=True)
+    top = np.argsort(-x, axis=1)[:, :top_k]
+    out = _draw(_logits(x), 1.0, top_k, top_p)
+    for row in range(4):
+        order = np.argsort(-probs[row])
+        cum = np.cumsum(probs[row][order])
+        keep = int(np.searchsorted(cum, top_p)) + 1
+        assert out[row] in set(order[:keep].tolist()) & set(top[row].tolist())
+
+
+@pytest.mark.parametrize("top_k", [1024, 20000])
+def test_wide_top_k_membership(top_k):
+    vocab = 32000
+    rng = np.random.RandomState(31)
+    x = rng.randn(2, vocab).astype(np.float32)
+    allowed = np.argsort(-x, axis=1)[:, :top_k]
+    out = _draw(_logits(x), 1.0, top_k, 1.0)
+    for row in range(2):
+        assert out[row] in allowed[row]
+
+
 def test_fused_impl_small_vocab():
     rng = np.random.RandomState(23)
     x, peaks = _peaked(rng, 4, 4096)
