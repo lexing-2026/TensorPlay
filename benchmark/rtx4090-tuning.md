@@ -55,6 +55,9 @@ bytes moved, not arithmetic.
 | `60d6e2ce` | an interleaved repeat writes whole destination rows with sixteen-byte moves instead of one element per step |
 | `acc5a54c` | a copy whose runs are contiguous on both sides and separated by a uniform stride moves sixteen bytes per step |
 | `e202b882` | a zero pad fills only the gaps between runs and copies the interior as one span per run |
+| `8c6995f9` | a value that fits in sixteen bits keeps a sixteen-bit key through the sort's digit passes |
+| `17885319` | a run is ordered once and its position read back out, instead of one block per slice selecting inside each |
+| `2e615e79` | top-k's selected radix sort carries eight items per thread in smaller blocks |
 
 ## bf16, operator level
 
@@ -450,6 +453,83 @@ new operator means an entry in `config/native_functions.yaml`, which regenerates
 every dispatch unit and rebuilds the whole tree -- about two and a half hours of
 machine time.  That is a scheduled change, not an experiment to run alongside a
 kernel tweak.
+
+## Ordering a run
+
+A radix sort moves one key per element per digit through shared memory and, for
+a full sort, an eight-byte position beside it. Two things in that walk were
+paying for width the data does not have: the key was widened to one common form
+for every dtype, and a caller that only wants the ordered values still carried
+the permutation through every pass. Both are gone below; the third change routes
+the order statistics -- `median(dim)`, `kthvalue`, `nanmedian(dim)` -- between
+this ordering and the per-slice selector according to the shape.
+
+### The key only needs the value's width
+
+The stored key was always thirty-two bits, so a bfloat16 sort moved twice the
+bytes its values need on every digit pass. Values that fit in sixteen bits are
+now stored as sixteen-bit keys -- the value itself, bit-mapped for ordering --
+and the wider dtypes keep the thirty-two-bit form. The position still travels
+when the caller asked for it.
+
+| case (3090) | before | after | reference | after ratio |
+|---|---|---|---|---|
+| bf16 8192×4096 sort | 1.99 ms | 1.20 ms | 1.65 ms | 1.38× |
+| bf16 8192×4096 descending | 1.99 ms | 1.22 ms | 1.66 ms | 1.36× |
+| bf16 8192×4096 argsort | 1.99 ms | 1.20 ms | 1.65 ms | 1.38× |
+| f32 8192×4096 sort | 2.66 ms | 1.96 ms | 2.63 ms | 1.34× |
+| f32 8192×4096 argsort | 2.66 ms | 1.98 ms | 2.64 ms | 1.33× |
+
+The same table before the change read 0.83× on the bfloat16 rows, i.e. the sort
+was spending a third more time than the reference. Ordered values reproduce
+element for element over the sweep; the only rows that differ are argsort
+positions for equal values, where the two frameworks legitimately break the tie
+in a different order.
+
+### Reading a position out of the ordered run
+
+The selector walks each slice once per radix digit from the single block that
+owns it. On one long slice that leaves the rest of the device idle; on many
+short slices it fills the device but still pays one block's worth of per-digit
+work per slice. Ordering the values once and reading the middle out of the
+result is the other route, and for a caller that does not need the permutation
+it is much cheaper than a full sort: the keys stay alone in shared memory, no
+index is written, and the position is recovered by a first-match scan over the
+original tensor, which finds the same start of the run a stable sort would.
+
+The ordering path now exists for short slices too (one block per slice, up to
+4096 elements), and a measured cross-over decides between the two routes:
+
+* one slice: the ordering wins as soon as the single selector block stops
+  filling the device, from 32k elements up (64k when a wide element also has to
+  carry its position through the passes);
+* several slices: the ordering only beats the selector on a two-byte key with
+  the run between 256 and 4096 elements, i.e. while one block per slice is still
+  small enough to keep the schedule busy. Float32 multi-slice shapes stay on the
+  selector, where the two routes measure the same.
+
+| case (3090) | before | after | reference | before / after |
+|---|---|---|---|---|
+| bf16 8192×4096 median dim=-1 | 1.53 ms | 0.99 ms | 1.44 ms | 0.95× / 1.45× |
+| bf16 4096×4096 median dim=-1 | 0.73 ms | 0.50 ms | 0.73 ms | 1.00× / 1.45× |
+| bf16 65536×256 median dim=-1 | 0.98 ms | 0.62 ms | 0.98 ms | 1.00× / 1.58× |
+| bf16 2048×512 median dim=-1 | 67 µs | 36 µs | 67 µs | 1.00× / 1.84× |
+| bf16 1×131072 median dim=-1 | 402 µs | 45 µs | 402 µs | 1.00× / 8.9× |
+| f32 1×65536 kthvalue k=n/2 | ≈0.24 ms | 62 µs | 277 µs | ≈1.0× / 4.5× |
+| bf16 8192×4096 kthvalue k=n/2 | 1.45 ms | 1.23 ms | 1.45 ms | 1.00× / 1.18× |
+| bf16 32768×512 kthvalue k=n/2 | 1.01 ms | 0.50 ms | 1.01 ms | 1.00× / 2.02× |
+| f32 16384×256 kthvalue k=n/2 | 0.23 ms | 0.23 ms | 0.23 ms | 1.01× / 1.00× |
+| bf16 8192×4096 flat median | 1.53 ms | unchanged | 3.41 ms | 2.2× / 2.2× |
+
+A slice longer than 4096 elements with several slices to serve has no ordering
+route -- that path holds a block's worth of keys in static shared memory -- so
+it stays on the selector. The flat `median` and `nanmedian` were already on a
+single ordering pass and are untouched.
+
+Correctness holds on a 386-case sweep: four float widths and five integer
+widths, ranks one to three, `dim` first and last with an inner stride above one,
+NaN-sprinkled and duplicate-heavy data, and every `k` from both ends of the
+range; plus 350 sort, median, kthvalue and reduction tests.
 
 ## Open
 
