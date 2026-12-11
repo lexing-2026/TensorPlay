@@ -8,6 +8,7 @@ Reproduce with:
 
 ```
 python benchmark/bench_4090_llm.py --dtype bf16 --budget 0.03
+python benchmark/bench_4090_sweep.py
 python benchmark/bench_4090_fp8.py
 python benchmark/bench_4090_nvfp4.py --rows 1,2,4,8,16
 ```
@@ -40,6 +41,7 @@ bytes moved, not arithmetic.
 | `28a4ac28` | gated activations walk 16-byte spans instead of one element per thread |
 | `4a724868` | eight-bit weight-only product for batches of one to eight rows |
 | `86caa8aa` | both narrow weight passes carry sixteen activation rows |
+| `ecd2572d` | plane-wide pool and reduced squared loss fold in one block at the caller's width |
 
 ## bf16, operator level
 
@@ -56,6 +58,34 @@ bytes moved, not arithmetic.
 
 The fused gated activation sits at the copy-bandwidth roof (918 GB/s measured,
 915 GB/s for a plain copy), so it has no headroom left.
+
+## Plane reductions
+
+Both operators turn a whole plane into one number, and both used to spend their
+time on something other than the reduction. The pool gave one thread the whole
+window, so a 16×128×56×56 input ran at 80 µs against the reference's 11 µs; the
+reduced squared loss promoted both operands to float first and then folded a
+buffer nothing else read, which cost 351 µs against 102 µs on a 4096 square.
+The card can do better than either. A block folds a stretch of the plane with
+sixteen-byte loads, a long plane is cut into stretches that are folded
+afterwards, and the squared difference is folded at the width it arrived in.
+
+| case | tp | reference | ratio |
+|---|---|---|---|
+| pool to 1×1, 16×128×56×56 bf16 | 6.4 µs (2.0 TB/s, cached) | 10.8 µs | 1.70× |
+| pool to 1×1, 1×3×1024×1024 bf16 | 11.3 µs | 38.6 µs | 3.41× |
+| pool to 1×1, 2×1×4096×4096 bf16 | 20.0 µs (3.35 TB/s, cached) | 20.5 µs | 1.02× |
+| pool to 1×1, 1×1×8192×8192 bf16 | 150 µs (894 GB/s) | 147 µs | 0.98× |
+| pool to 1×1, 1×2048×7×7 bf16 | 8.2 µs | 11.9 µs | 1.44× |
+| `mse_loss` mean, 4096×4096 bf16 | 20.0 µs (3.3 TB/s, cached) | 102 µs | 5.07× |
+| `mse_loss` mean, 8192×11008 bf16 | 384 µs (940 GB/s) | 773 µs | 2.01× |
+| `mse_loss` mean, 4096×4096 f32 | 144 µs | 265 µs | 1.84× |
+
+A short plane stays one block per plane, which is why 1×2048×7×7 costs a single
+launch; a plane past 32768 elements is cut into stretches so that one or two
+large planes cannot leave the machine with nothing to run. The split adds a
+launch and a partial buffer, so it only turns on where the plane is long enough
+to pay for both.
 
 ## Eight-bit weight, narrow batch
 
