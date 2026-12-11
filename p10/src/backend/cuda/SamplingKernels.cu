@@ -93,11 +93,50 @@ __device__ inline T blockReduceMax(T val, T* smem) {
 // kernel (renormRowsL1 + cumsum fused), so the input tensor is never mutated.
 // ---------------------------------------------------------------------------
 
+// Inclusive scan of one value per thread. A thread carries a contiguous run
+// of kItems positions of the row chunk; its local prefix feeds a warp scan of
+// the thread totals, then the warp totals are scanned by the first warp.
+template <int kItems>
+__device__ __forceinline__ void block_inclusive_scan(
+    float (&v)[kItems], float* warp_sums) {
+#pragma unroll
+  for (int i = 1; i < kItems; ++i) v[i] += v[i - 1];
+
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  float x = v[kItems - 1];
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    float y = __shfl_up_sync(0xffffffffu, x, off);
+    if (lane >= off) x += y;
+  }
+  if (lane == 31) warp_sums[warp] = x;
+  __syncthreads();
+
+  const int nwarps = blockDim.x >> 5;
+  if (warp == 0) {
+    float w = (lane < nwarps) ? warp_sums[lane] : 0.f;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      float y = __shfl_up_sync(0xffffffffu, w, off);
+      if (lane >= off) w += y;
+    }
+    if (lane < nwarps) warp_sums[lane] = w;
+  }
+  __syncthreads();
+
+  const float prior = (warp == 0) ? 0.f : warp_sums[warp - 1];
+  const float exclusive = prior + x - v[kItems - 1];
+#pragma unroll
+  for (int i = 0; i < kItems; ++i) v[i] += exclusive;
+}
+
 __global__ void prefix_renorm_kernel(
     const float* __restrict__ in, float* __restrict__ out,
     int64_t rows, int64_t cols) {
   extern __shared__ float smem[];  // blockDim floats
-  int64_t row = blockIdx.x;
+  constexpr int kItems = 8;
+  const int64_t row = blockIdx.x;
   const float* row_in = in + row * cols;
   float* row_out = out + row * cols;
 
@@ -105,24 +144,36 @@ __global__ void prefix_renorm_kernel(
   for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
     total += row_in[c];
   total = blockReduceSum(total, smem);
+  __syncthreads();
 
+  if (!(total > 0.f)) {
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+      row_out[c] = static_cast<float>(c + 1) / static_cast<float>(cols);
+    return;
+  }
+
+  const float inv_total = 1.f / total;
+  const int64_t chunk = static_cast<int64_t>(blockDim.x) * kItems;
   float carry = 0.f;
-  for (int64_t base = 0; base < cols; base += blockDim.x) {
-    int64_t chunk = min((int64_t)blockDim.x, cols - base);
-    __syncthreads();
-    smem[threadIdx.x] = (threadIdx.x < chunk) ? row_in[base + threadIdx.x] : 0.f;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      float acc = carry;
-      for (int64_t i = 0; i < chunk; ++i) {
-        acc += smem[i];
-        smem[i] = acc;
-      }
-      carry = acc;
+  for (int64_t base = 0; base < cols; base += chunk) {
+    // Threads own consecutive runs so the block scan's (thread, item) order
+    // matches the row's memory order.
+    const int64_t thread_base = base + static_cast<int64_t>(threadIdx.x) * kItems;
+    float v[kItems];
+#pragma unroll
+    for (int i = 0; i < kItems; ++i) {
+      const int64_t idx = thread_base + i;
+      v[i] = idx < cols ? row_in[idx] : 0.f;
     }
+    block_inclusive_scan<kItems>(v, smem);
+    const float chunk_total = smem[(blockDim.x >> 5) - 1];
+#pragma unroll
+    for (int i = 0; i < kItems; ++i) {
+      const int64_t idx = thread_base + i;
+      if (idx < cols) row_out[idx] = (v[i] + carry) * inv_total;
+    }
+    carry += chunk_total;
     __syncthreads();
-    for (int64_t i = threadIdx.x; i < chunk; i += blockDim.x)
-      row_out[base + i] = total > 0.f ? smem[i] / total : (float)(base + i + 1) / (float)cols;
   }
 }
 
