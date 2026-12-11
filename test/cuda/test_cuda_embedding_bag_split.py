@@ -44,11 +44,17 @@ def _compare(host, dev, msg):
 
 def _run(weight, indices, offsets, mode, padding_idx=-1, include_last_offset=False,
          per_sample_weights=None):
-    kwargs = (False, mode, False, per_sample_weights, include_last_offset, padding_idx)
+    # The two sides of the comparison are separate calls and every operand
+    # has to live on that call's device.  The weights argument is the one
+    # callers hand over as a single tensor, so place a copy for each side.
+    host_psw = per_sample_weights.to(tp.device("cpu")) if per_sample_weights is not None else None
+    dev_psw = per_sample_weights.to(tp.device("cuda")) if per_sample_weights is not None else None
+    host_kwargs = (False, mode, False, host_psw, include_last_offset, padding_idx)
+    dev_kwargs = (False, mode, False, dev_psw, include_last_offset, padding_idx)
     host = _C._embedding_bag(_tensor(weight, False), _tensor(indices, False),
-                             _tensor(offsets, False), *kwargs)
+                             _tensor(offsets, False), *host_kwargs)
     dev = _C._embedding_bag(_tensor(weight, True), _tensor(indices, True),
-                            _tensor(offsets, True), *kwargs)
+                            _tensor(offsets, True), *dev_kwargs)
     return host, dev
 
 
