@@ -7543,6 +7543,13 @@ def _nvfp4_gemv(input, packed, block_scales, global_scale):
             return _captured
     return _C._nvfp4_gemv(input, packed, block_scales, global_scale)
 
+def _fp8_kv_attention(query, key, value, k_scale, v_scale, scale=-1.0):
+    if _graph_state._TRACE_DEPTH:
+        _captured = _capture_call(_fp8_kv_attention, (query, key, value, k_scale, v_scale, scale), {})
+        if _captured is not None:
+            return _captured
+    return _C._fp8_kv_attention(query, key, value, k_scale, v_scale, scale)
+
 def dequantize(input, *, out=None):
     if out is not None:
         if _graph_state._TRACE_DEPTH:
