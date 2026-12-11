@@ -202,6 +202,129 @@ __global__ void binary_search_sample_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Fast path for the unmasked sampler. The row is split into fixed-size chunks;
+// the first kernel records each chunk's maximum and exponential sum, and the
+// second rebuilds the row's normalizer and chunk offsets from those records,
+// normalizes, prefix-sums and samples in one pass. Every block derives the same
+// chunk offsets from the same records, so exactly one block owns the draw.
+// ---------------------------------------------------------------------------
+
+constexpr int kSampleChunkItems = 8;
+
+// One block per (row, chunk); records max(x) and sum(exp((x - max) / T)).
+__global__ void chunk_sample_stats_kernel(
+    const float* __restrict__ in, float2* __restrict__ stats,
+    int64_t cols, int64_t nchunks, float inv_temp) {
+  extern __shared__ float smem[];  // blockDim floats
+  const int64_t rc = blockIdx.x;
+  const int64_t row = rc / nchunks;
+  const int64_t chunk = rc - row * nchunks;
+  const int64_t start = chunk * static_cast<int64_t>(blockDim.x) * kSampleChunkItems;
+  const float* base = in + row * cols + start;
+  const int64_t n =
+      min(static_cast<int64_t>(blockDim.x) * kSampleChunkItems, cols - start);
+
+  float x[kSampleChunkItems];
+  float m = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < kSampleChunkItems; ++i) {
+    const int64_t idx = static_cast<int64_t>(threadIdx.x) * kSampleChunkItems + i;
+    x[i] = idx < n ? base[idx] : -INFINITY;
+    m = max(m, x[i]);
+  }
+  m = blockReduceMax(m, smem);
+  __syncthreads();
+
+  float s = 0.f;
+  if (m > -INFINITY) {
+#pragma unroll
+    for (int i = 0; i < kSampleChunkItems; ++i)
+      s += expf((x[i] - m) * inv_temp);
+  }
+  s = blockReduceSum(s, smem);
+  if (threadIdx.x == 0) stats[rc] = make_float2(m, s);
+}
+
+// One block per (row, chunk); normalizes, prefix-sums and samples. The block
+// whose chunk interval contains the draw writes the index for its row.
+__global__ void chunk_sample_kernel(
+    const float* __restrict__ in, const float2* __restrict__ stats,
+    const float* __restrict__ uniforms, int64_t* __restrict__ dest,
+    int64_t cols, int64_t nchunks, float inv_temp) {
+  extern __shared__ float smem[];  // blockDim floats + (nchunks + 1) floats
+  float* cum = smem + blockDim.x;
+  const int64_t rc = blockIdx.x;
+  const int64_t row = rc / nchunks;
+  const int64_t chunk = rc - row * nchunks;
+  const int64_t start = chunk * static_cast<int64_t>(blockDim.x) * kSampleChunkItems;
+  const float* base = in + row * cols + start;
+  const int64_t n =
+      min(static_cast<int64_t>(blockDim.x) * kSampleChunkItems, cols - start);
+  const float2* rs = stats + row * nchunks;
+
+  float m = -INFINITY;
+  for (int64_t c = threadIdx.x; c < nchunks; c += blockDim.x)
+    m = max(m, rs[c].x);
+  m = blockReduceMax(m, smem);
+  __syncthreads();
+
+  for (int64_t c = threadIdx.x; c < nchunks; c += blockDim.x) {
+    cum[c + 1] = (rs[c].x > -INFINITY)
+        ? rs[c].y * expf((rs[c].x - m) * inv_temp) : 0.f;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    cum[0] = 0.f;
+    for (int64_t c = 0; c < nchunks; ++c) cum[c + 1] += cum[c];
+  }
+  __syncthreads();
+
+  const float total = cum[nchunks];
+  if (!(total > 0.f)) {
+    if (threadIdx.x == 0 && chunk == 0) dest[row] = 0;
+    return;
+  }
+  const float inv_total = 1.f / total;
+  const float off = cum[chunk] * inv_total;
+  const float end = cum[chunk + 1] * inv_total;
+
+  float v[kSampleChunkItems];
+#pragma unroll
+  for (int i = 0; i < kSampleChunkItems; ++i) {
+    const int64_t idx = static_cast<int64_t>(threadIdx.x) * kSampleChunkItems + i;
+    v[i] = idx < n ? expf((base[idx] - m) * inv_temp) * inv_total : 0.f;
+  }
+  block_inclusive_scan<kSampleChunkItems>(v, smem);
+
+  const float u = uniforms[row];
+  const bool last = (chunk == nchunks - 1);
+  const bool owner = (u >= off && u < end) || (last && u >= end);
+
+  __shared__ unsigned long long found;
+  if (threadIdx.x == 0) found = ~0ull;
+  __syncthreads();
+
+  if (owner) {
+    unsigned long long cand = ~0ull;
+#pragma unroll
+    for (int i = 0; i < kSampleChunkItems; ++i) {
+      const int64_t idx = static_cast<int64_t>(threadIdx.x) * kSampleChunkItems + i;
+      if (idx < n && v[i] + off >= u) {
+        cand = static_cast<unsigned long long>(idx);
+        break;
+      }
+    }
+    if (cand != ~0ull) atomicMin(&found, cand);
+  }
+  __syncthreads();
+
+  // Only the owning block knows the draw's position, and the index is local to
+  // the chunk; the other blocks must not touch the row's slot.
+  if (owner && threadIdx.x == 0)
+    dest[row] = (found == ~0ull) ? start + n - 1 : start + static_cast<int64_t>(found);
+}
+
+// ---------------------------------------------------------------------------
 // One block per row; supports num_samples == 1 (the LLM decode hot path).
 // ---------------------------------------------------------------------------
 
@@ -666,6 +789,31 @@ Tensor sample_kernel_cuda(const Tensor& logits, double temperature, int64_t top_
   constexpr int kThreads = 256;
 
   if (impl == 0) {
+    // Unmasked rows take the two-pass chunk path: per-chunk statistics, then
+    // normalize, prefix-sum and search in parallel across the row's chunks.
+    constexpr int64_t kChunkElems = static_cast<int64_t>(kThreads) * kSampleChunkItems;
+    const int64_t nchunks = (cols + kChunkElems - 1) / kChunkElems;
+    const bool plain = (top_k <= 0 || top_k >= cols) && top_p >= 1.0;
+    const size_t smem_fast = static_cast<size_t>(kThreads + nchunks + 1) * sizeof(float);
+    if (plain && nchunks <= 512 && smem_fast <= 48 * 1024) {
+      const float inv_temp = static_cast<float>(1.0 / temperature);
+      Tensor stats = Tensor::empty({rows * nchunks * 2}, DType::Float32, input.device());
+      chunk_sample_stats_kernel<<<rows * nchunks, kThreads, kThreads * sizeof(float),
+                                  getCurrentCUDAStream().stream()>>>(
+          input.data_ptr<float>(),
+          reinterpret_cast<float2*>(stats.data_ptr<float>()),
+          cols, nchunks, inv_temp);
+      TP_CUDA_CHECK(cudaGetLastError());
+      chunk_sample_kernel<<<rows * nchunks, kThreads, smem_fast,
+                            getCurrentCUDAStream().stream()>>>(
+          input.data_ptr<float>(),
+          reinterpret_cast<const float2*>(stats.data_ptr<float>()),
+          uniforms.data_ptr<float>(), result.data_ptr<int64_t>(),
+          cols, nchunks, inv_temp);
+      TP_CUDA_CHECK(cudaGetLastError());
+      return result;
+    }
+
     // Reference pipeline on a scratch copy (never mutate the caller's tensor).
     Tensor work = input.clone();
     size_t smem = kThreads * sizeof(float);
