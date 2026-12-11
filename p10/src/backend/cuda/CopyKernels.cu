@@ -405,8 +405,9 @@ bool transpose_layout_is_tiled_copy_vec(const Tensor& self, const Tensor& src) {
     (void)src;
     return false;
 #else
+    // The tile moves raw four-byte packets, so both sides must hold float32.
     if (self.dim() != 2 || src.dim() != 2 ||
-        self.dtype() != DType::Float32)
+        self.dtype() != DType::Float32 || src.dtype() != DType::Float32)
         return false;
     if (!self.is_contiguous()) return false;
     if (self.size(0) != src.size(0) || self.size(1) != src.size(1))
@@ -472,7 +473,7 @@ bool transpose_layout_is_tiled_copy_vec3(const Tensor& self, const Tensor& src) 
     return false;
 #else
     if (self.dim() != 3 || src.dim() != 3 ||
-        self.dtype() != DType::Float32)
+        self.dtype() != DType::Float32 || src.dtype() != DType::Float32)
         return false;
     if (!self.is_contiguous()) return false;
     if (self.size(0) != src.size(0) || self.size(1) != src.size(1) ||
