@@ -13,6 +13,7 @@
 #include <thrust/iterator/transform_iterator.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -1044,10 +1045,12 @@ __global__ void scan_register_block_kernel(int64_t n_rows, int64_t d_size,
 // pointer alignment before entering here.
 //
 // The walk stays inside one block, so its ceiling is one processor's share of
-// the memory system: measured on both test cards the packed walk holds the
-// lead up to about thirty-two thousand elements and loses past that, where the
-// three-launch flat route's many blocks read faster than one block can.
-constexpr int64_t kPacketRowLimit = 32768;
+// the memory system.  A type the flat route widens gets further: that route
+// carries two extra copies, so it only catches up once it can spread a row over
+// many blocks, while a type it scans directly is one launch and reaches the
+// launch floor at about eight thousand elements.
+template <typename T>
+constexpr int64_t scan_packet_row_limit_v = is_widen_cub_scan_v<T> ? 16384 : 8192;
 
 __host__ __device__ __forceinline__ bool scan_packet_aligned(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
@@ -1059,30 +1062,39 @@ constexpr bool scan_packet_type_v =
     std::is_same_v<T, Half> || std::is_same_v<T, BFloat16> ||
     std::is_same_v<T, int32_t> || std::is_same_v<T, int64_t>;
 
+// One block's share of a row, walked in sixteen-byte packets.  A thread keeps
+// its own prefixes in registers and the block folds the thread totals twice,
+// so a tile costs two barriers however long it is.  `before` is the exclusive
+// prefix inside the tile and `total` is the whole tile, both excluding whatever
+// runs ahead of the tile.
 template <typename T, typename Op, int kBlockThreads, int kPackets>
-__global__ void __launch_bounds__(kBlockThreads)
-scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
-                       T* __restrict__ out, T init_val, Op op) {
+struct ScanPacketTile {
     using AccT = scan_accum_t<T>;
-    constexpr int kCount = static_cast<int>(16 / sizeof(T));
-    constexpr int kWarps = kBlockThreads / 32;
-    constexpr unsigned int kFullMask = 0xffffffffu;
-    __shared__ AccT warp_totals[kWarps];
+    static constexpr int kCount = static_cast<int>(16 / sizeof(T));
+    static constexpr int kWarps = kBlockThreads / 32;
+    static constexpr int64_t kSpan =
+        static_cast<int64_t>(kBlockThreads) * kPackets * kCount;
 
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const AccT identity = static_cast<AccT>(init_val);
-    // Each thread owns kPackets consecutive packets of the pass, so a pass
-    // advances the row by kBlockThreads * kPackets packets.
-    const int64_t span = static_cast<int64_t>(kBlockThreads) * kPackets * kCount;
-    AccT carry = identity;
+    int64_t base = 0;
+    bool whole[kPackets];
+    AccT prefix[kPackets * kCount];
+    AccT before = AccT(0);
+    AccT total = AccT(0);
 
-    for (int64_t tile = 0; tile < d_size; tile += span) {
-        const int64_t base = tile + static_cast<int64_t>(tid) * kPackets * kCount;
-        AccT local_prefix[kPackets * kCount];
+    __device__ __forceinline__ void read(int64_t tile, int64_t d_size,
+                                         const T* __restrict__ in, T init_val,
+                                         Op op) {
+        const int tid = static_cast<int>(threadIdx.x);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        constexpr unsigned int kFullMask = 0xffffffffu;
+        __shared__ AccT warp_totals[kWarps];
+        const AccT identity = static_cast<AccT>(init_val);
+        // A thread owns kPackets consecutive packets of the pass, so a pass
+        // advances the row by kBlockThreads * kPackets packets.
+        base = tile + static_cast<int64_t>(tid) * kPackets * kCount;
+
         AccT local_total = identity;
-        bool whole[kPackets];
         #pragma unroll
         for (int k = 0; k < kPackets; ++k) {
             const int64_t eb = base + static_cast<int64_t>(k) * kCount;
@@ -1094,7 +1106,7 @@ scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
                 for (int j = 0; j < kCount; ++j) {
                     local_total = scan_combine<T>(
                         op, local_total, static_cast<AccT>(e[j]));
-                    local_prefix[k * kCount + j] = local_total;
+                    prefix[k * kCount + j] = local_total;
                 }
             } else {
                 #pragma unroll
@@ -1102,9 +1114,9 @@ scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
                     if (eb + j < d_size) {
                         local_total = scan_combine<T>(
                             op, local_total, static_cast<AccT>(in[eb + j]));
-                        local_prefix[k * kCount + j] = local_total;
+                        prefix[k * kCount + j] = local_total;
                     } else {
-                        local_prefix[k * kCount + j] = identity;
+                        prefix[k * kCount + j] = identity;
                     }
                 }
             }
@@ -1134,9 +1146,13 @@ scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
         }
         __syncthreads();
 
-        AccT before = carry;
-        if (warp > 0) before = scan_combine<T>(op, before, warp_totals[warp - 1]);
-        before = scan_combine<T>(op, before, within_warp);
+        total = warp_totals[kWarps - 1];
+        before = (warp > 0) ? scan_combine<T>(op, warp_totals[warp - 1], within_warp)
+                            : within_warp;
+    }
+
+    __device__ __forceinline__ void write(T* __restrict__ out, int64_t d_size,
+                                          Op op, AccT carry) const {
         #pragma unroll
         for (int k = 0; k < kPackets; ++k) {
             const int64_t eb = base + static_cast<int64_t>(k) * kCount;
@@ -1145,7 +1161,7 @@ scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
                 #pragma unroll
                 for (int j = 0; j < kCount; ++j) {
                     packed[j] = static_cast<T>(scan_combine<T>(
-                        op, before, local_prefix[k * kCount + j]));
+                        op, carry, prefix[k * kCount + j]));
                 }
                 *reinterpret_cast<uint4*>(out + eb) =
                     *reinterpret_cast<const uint4*>(packed);
@@ -1154,12 +1170,26 @@ scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
                 for (int j = 0; j < kCount; ++j) {
                     if (eb + j < d_size) {
                         out[eb + j] = static_cast<T>(scan_combine<T>(
-                            op, before, local_prefix[k * kCount + j]));
+                            op, carry, prefix[k * kCount + j]));
                     }
                 }
             }
         }
-        carry = scan_combine<T>(op, carry, warp_totals[kWarps - 1]);
+    }
+};
+
+template <typename T, typename Op, int kBlockThreads, int kPackets>
+__global__ void __launch_bounds__(kBlockThreads)
+scan_row_packet_kernel(int64_t d_size, const T* __restrict__ in,
+                       T* __restrict__ out, T init_val, Op op) {
+    using Tile = ScanPacketTile<T, Op, kBlockThreads, kPackets>;
+    using AccT = typename Tile::AccT;
+    AccT carry = static_cast<AccT>(init_val);
+    for (int64_t tile = 0; tile < d_size; tile += Tile::kSpan) {
+        Tile walk;
+        walk.read(tile, d_size, in, init_val, op);
+        walk.write(out, d_size, op, scan_combine<T>(op, carry, walk.before));
+        carry = scan_combine<T>(op, carry, walk.total);
         __syncthreads();
     }
 }
@@ -1177,6 +1207,155 @@ bool launch_row_packet_scan(int64_t d_size, const T* in, T* out, T init_val,
         if (!scan_packet_aligned(in) || !scan_packet_aligned(out)) return false;
         scan_row_packet_kernel<T, Op, kScanBlockThreads, kScanPackets>
             <<<1, kScanBlockThreads, 0, stream>>>(d_size, in, out, init_val, op);
+        return true;
+    } else {
+        return false;
+    }
+}
+
+// Past the packed walk's ceiling one block can no longer keep the memory system
+// busy, and the flat route pays three launches and two widening copies for a
+// half precision source.  A row this long is instead cut into one tile per
+// block: each block folds its tile, publishes the tile total, and then walks
+// backwards over the predecessors that have already published, stopping at the
+// first inclusive prefix.  One launch and one pass over the bytes replaces the
+// flat route whatever the element type, and the accumulation order stays the
+// element order.
+constexpr int kLookbackBlockThreads = 1024;
+constexpr int kLookbackPackets = 2;
+constexpr int kLookbackMaxBlocks = 256;
+
+// The published word is a stamp plus what it holds: a launch stamps every tile
+// it publishes, so a predecessor's leftover word is never mistaken for this
+// launch's.  Stamps never repeat and the scratch is kept per stream.
+enum : unsigned long long { kLookbackTotal = 1, kLookbackPrefix = 2 };
+
+unsigned long long next_lookback_stamp() {
+    static std::atomic<unsigned long long> launches{1};
+    return launches.fetch_add(1, std::memory_order_relaxed) * 4;
+}
+
+struct LookbackKey {
+    int device;
+    std::uintptr_t stream;
+
+    bool operator==(const LookbackKey& other) const {
+        return device == other.device && stream == other.stream;
+    }
+};
+
+struct LookbackKeyHash {
+    size_t operator()(const LookbackKey& key) const {
+        size_t hash = std::hash<int>{}(key.device);
+        hash ^= std::hash<std::uintptr_t>{}(key.stream) + 0x9e3779b9 +
+            (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+struct LookbackBuffer {
+    DataPtr storage;
+    size_t capacity = 0;
+};
+
+struct LookbackWorkspace {
+    std::mutex mutex;
+    std::unordered_map<LookbackKey, LookbackBuffer, LookbackKeyHash> buffers;
+};
+
+LookbackWorkspace& lookback_workspace() {
+    static auto* cache = new LookbackWorkspace();
+    return *cache;
+}
+
+template <typename T, typename Op, int kBlockThreads, int kPackets>
+__global__ void __launch_bounds__(kBlockThreads)
+scan_row_lookback_kernel(
+    int64_t d_size, const T* __restrict__ in, T* __restrict__ out, T init_val,
+    Op op, typename ScanPacketTile<T, Op, kBlockThreads, kPackets>::AccT* values,
+    unsigned long long* __restrict__ stamps, unsigned long long stamp) {
+    using Tile = ScanPacketTile<T, Op, kBlockThreads, kPackets>;
+    using AccT = typename Tile::AccT;
+    __shared__ AccT tile_carry;
+
+    const int block = static_cast<int>(blockIdx.x);
+    Tile walk;
+    walk.read(static_cast<int64_t>(block) * Tile::kSpan, d_size, in, init_val, op);
+
+    if (threadIdx.x == 0) {
+        const AccT identity = static_cast<AccT>(init_val);
+        AccT running = identity;
+        bool seen = false;
+        if (block > 0) {
+            values[2 * block] = walk.total;
+            __threadfence();
+            stamps[block] = stamp + kLookbackTotal;
+            int j = block - 1;
+            for (;;) {
+                unsigned long long held;
+                do {
+                    held = *reinterpret_cast<volatile unsigned long long*>(
+                        stamps + j);
+                } while (held < stamp + kLookbackTotal);
+                __threadfence();
+                const AccT value =
+                    (held == stamp + kLookbackPrefix) ? values[2 * j + 1]
+                                                      : values[2 * j];
+                running = seen ? scan_combine<T>(op, value, running) : value;
+                seen = true;
+                if (held == stamp + kLookbackPrefix) break;
+                if (--j < 0) break;
+            }
+            values[2 * block + 1] = scan_combine<T>(op, running, walk.total);
+            __threadfence();
+            stamps[block] = stamp + kLookbackPrefix;
+        } else {
+            // The first tile's total already is an inclusive prefix, and the
+            // tiles behind it stop looking back as soon as they see it.
+            values[1] = walk.total;
+            __threadfence();
+            stamps[0] = stamp + kLookbackPrefix;
+        }
+        tile_carry = seen ? running : identity;
+    }
+    __syncthreads();
+    walk.write(out, d_size, op, scan_combine<T>(op, tile_carry, walk.before));
+}
+
+// Host gate for the multi-block walk: two blocks at least, a packable element
+// type, whole packets, 16-byte bases, and scratch that the stream keeps.
+template <typename T, typename Op>
+bool launch_row_lookback_scan(int64_t d_size, const T* in, T* out, T init_val,
+                              Op op, cudaStream_t stream) {
+    if constexpr (scan_packet_type_v<T>) {
+        using Tile = ScanPacketTile<T, Op, kLookbackBlockThreads, kLookbackPackets>;
+        using AccT = typename Tile::AccT;
+        constexpr int kCount = static_cast<int>(16 / sizeof(T));
+        if (d_size % kCount != 0) return false;
+        if (!scan_packet_aligned(in) || !scan_packet_aligned(out)) return false;
+        const int64_t blocks = (d_size + Tile::kSpan - 1) / Tile::kSpan;
+        if (blocks < 2 || blocks > kLookbackMaxBlocks) return false;
+
+        const size_t value_bytes = sizeof(AccT) * 2 * static_cast<size_t>(blocks);
+        const size_t bytes =
+            value_bytes + sizeof(unsigned long long) * static_cast<size_t>(blocks);
+        LookbackKey key{currentDevice(), reinterpret_cast<std::uintptr_t>(stream)};
+        auto& cache = lookback_workspace();
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        auto& entry = cache.buffers[key];
+        if (entry.capacity < bytes) {
+            entry.storage = getAllocator(DeviceType::CUDA)->allocate(
+                bytes, Device(DeviceType::CUDA, currentDevice()));
+            entry.capacity = bytes;
+            CUDA_CHECK(cudaMemsetAsync(entry.storage.get(), 0, bytes, stream));
+        }
+        AccT* values = static_cast<AccT*>(entry.storage.get());
+        unsigned long long* stamps = reinterpret_cast<unsigned long long*>(
+            reinterpret_cast<char*>(entry.storage.get()) + value_bytes);
+        scan_row_lookback_kernel<T, Op, kLookbackBlockThreads, kLookbackPackets>
+            <<<static_cast<unsigned>(blocks), kLookbackBlockThreads, 0, stream>>>(
+                d_size, in, out, init_val, op, values, stamps,
+                next_lookback_stamp());
         return true;
     } else {
         return false;
@@ -1245,14 +1424,31 @@ void scan_entry_into(const Tensor& self, int64_t dim, T init_val, Op op, Tensor&
     // A packable row is walked sixteen bytes at a time by one block up to the
     // length where a single processor's share of the memory system, not its
     // instruction issue, becomes the cost.
-    if (inner == 1 && outer == 1 && d_size >= 512 && d_size <= kPacketRowLimit &&
+    if (inner == 1 && outer == 1 && d_size >= 512 &&
+        d_size <= scan_packet_row_limit_v<T> &&
         launch_row_packet_scan<T, Op>(d_size, self_c.data_ptr<T>(),
                                       result.data_ptr<T>(), init_val, op,
                                       stream)) {
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (inner == 1 && outer == 1 && d_size >= 512 && d_size <= kOneBlockRowLimit) {
+    // A row past the packed walk's ceiling is cut into one tile per block; the
+    // blocks fold their predecessors instead of paying the flat route's casts.
+    if (inner == 1 && outer == 1 && d_size > scan_packet_row_limit_v<T> &&
+        is_widen_cub_scan_v<T> &&
+        launch_row_lookback_scan<T, Op>(d_size, self_c.data_ptr<T>(),
+                                       result.data_ptr<T>(), init_val, op,
+                                       stream)) {
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    // The one-block elementwise walk is a fallback for the lengths the packed
+    // walk declines (an unaligned base), and the only route for types no
+    // packet covers: for a packable type above its packed ceiling the flat
+    // route's single launch is the faster one.
+    if (inner == 1 && outer == 1 && d_size >= 512 &&
+        d_size <= kOneBlockRowLimit &&
+        (!scan_packet_type_v<T> || d_size <= scan_packet_row_limit_v<T>)) {
         // One block is one launch, and at this length the launch is what the
         // call costs; the wide route would spend three of them on a half
         // precision source, one cast either side of the scan.
