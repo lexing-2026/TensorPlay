@@ -64,6 +64,9 @@ bytes moved, not arithmetic.
 | `b29c7214` | asking every slot of a run from `topk` takes the ordering route instead of selecting then ordering the selection |
 | `2ed2a15c` | `atan2` walks the packed body instead of a per-element iterator |
 | `166464a9` | a remainder or `fmod` divisor is folded into the launch in either direction |
+| `b7c79b81` | a channel upscale writes each destination row as whole packets of an interleaved run |
+| `2e461c4c` | a repeated broadcast fills whole packets, and the block repeat is reachable from an expanded view |
+| `021020c6` | a two-dimension pad fills whole packets, pricing the row map once per row |
 
 ## bf16, operator level
 
@@ -208,7 +211,8 @@ The run form keeps sixteen-byte moves: a middle-axis pad on a bfloat16 plane use
 to spend 2.15 ms against the reference's 0.96 ms and now takes 0.64 ms, which is
 the copy roof for the bytes it moves. A pad that adds a second padded dimension
 inside the run leaves a gap in the middle of the interior, so it still fills and
-copies; that case reaches parity in float32 and stays below it in bfloat16.
+copies; that case is served by the packet walk of the next section, which takes
+a two-dimension pad from 0.51× and 0.66× to 1.20× and 1.52× in bfloat16.
 
 | case (3090) | before | after | reference | before / after |
 |---|---|---|---|---|
@@ -228,6 +232,48 @@ against the reference's 0.67 ms.
 Correctness holds for every rank from one to three, both endiannesses of the pad
 list, non-zero fill values, negative pads that slice the input, and empty
 sources; 516 shape and pad combinations compare equal to the reference.
+
+## Whole packets under a row map
+
+Three operators place a destination value by a row identity and a column
+identity: a channel upscale writes a destination row as the interleave of `r`
+source rows, a repeated broadcast writes each source element some number of
+times, and an image pad writes a destination row from one reflected, clamped or
+wrapped source row. All three used to walk the destination one element per step
+and recompute both coordinates for it — two quotients per element on the upscale,
+four on the general pad walk.
+
+Each of them now fills one sixteen-byte packet per step. A warp carries one row,
+so the row identity is priced once per row rather than once per element, the
+column map is a clamp, a reflection or a wrap of a small index, and the store
+leaves at full width. A packet that runs past the end of its row continues into
+the next row, which keeps the walk free of any alignment requirement on the row
+length; the repeated broadcast has no row dimension at all, so it walks the flat
+packet sequence directly.
+
+| case (3090, bf16) | before | after | reference | before / after |
+|---|---|---|---|---|
+| upscale ×2, 16×128×56×56 | 78 µs | 33 µs | 38 µs | 0.49× / 1.14× |
+| upscale ×2, 64×128×56×56 | — | 128 µs | 146 µs | — / 1.14× |
+| repeat ×2 along an inner axis, 8192×4096 | 477 µs | 247 µs | 303 µs | 0.63× / 1.23× |
+| leading broadcast ×2 copy, 8192×4096 | 543 µs | 327 µs | 343 µs | 0.63× / 1.05× |
+| reflect pad, 16×128×56×56 | ≈120 µs | 52 µs | 78 µs | 0.66× / 1.52× |
+| replicate pad, 16×128×56×56 | ≈120 µs | 52 µs | 62 µs | 0.51× / 1.20× |
+
+Float32 rows were already at the copy roof and land at parity: the upscale is
+1.00×, the inner repeat 1.01×, the two-dimension pad 0.93× on reflection and
+0.80× on replication, where the reference assembles the whole row in registers
+before it stores.
+
+The leading broadcast is the same block written over and over, and the block
+repeat kernel already existed — it was only unreachable, because the copy asked
+the source's own shape whether it was a repeat and an expanded view always answers
+that its element count matches the destination. Asking the strides instead
+reaches it.
+
+Correctness: 1701 broadcast, copy and repeat combinations, 462 pad combinations
+(three modes, six widths, seven pad lists, ranks one to four, non-contiguous
+sources) and 56 upscale combinations compare equal to the reference.
 
 ## Nearest upsampling
 
